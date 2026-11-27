@@ -1,148 +1,166 @@
 # KKRunner
 
-Program-independent Python execution, durable run history, file manifests,
-local/MPI processes, SSH transport and optional PSI/J scheduler support.
-The core depends on `platformdirs` and `psutil`; scheduler support is an optional extra.
+**One Python API for running programs on your laptop, a remote machine or a
+computing cluster.**
+
+Run ordinary commands or MPI applications, launch jobs that survive the exit
+of your Python session, reconnect to running jobs, transfer files over SSH
+and keep a persistent history of your calculations.
+
+## Run a command
+
+```python
+from kkrunner import run
+
+result = run(["echo", "Hello"])
+print(result.return_code)
+```
+
+`run()` waits for the command to finish. Output is displayed live, or you can
+save it with `output_file="run.out"`.
+
+## Start a job and reconnect later
+
+```python
+from kkrunner import submit
+
+job = submit(
+    ["sh", "-c", "echo started; sleep 60; echo done"],
+    backend="kkrunner",
+    output_file="run.out",
+)
+print(job.id)
+```
+
+`submit()` returns as soon as the job is submitted. The built-in
+`kkrunner` backend keeps the job running even after you exit Python.
+
+While the job is running, reconnect from another Python session:
+
+```python
+from kkrunner import RunManager
+
+job = RunManager.get_default().attach("RUN_ID")
+result = job.wait()
+```
+
+Use the ID printed above. You can also monitor or cancel jobs from the
+command line (see below).
+
+## Run on a remote machine
+
+```python
+from kkrunner import run
+
+run("hostname", target="user@cluster")
+```
+
+That's all you need to change. Run from a directory under your home directory;
+KKRunner maps it to the corresponding location on the remote host.
+Direct SSH execution requires only Python on the remote machine.
+
+KKRunner can also upload input files and bring back the results:
+
+```python
+run(
+    ["cat", "input.txt"],
+    target="user@cluster",
+    input_files="input.txt",
+    output_file="output.txt",
+)
+```
+
+The local `input.txt` is uploaded and the output is downloaded automatically.
+Use `output_files` for additional result files.
+Combine SSH with `backend="kkrunner"` for reconnectable remote jobs
+(requires KKRunner on the remote machine).
+
+## Run on a computing cluster with PSI/J
+
+```python
+from kkrunner import run
+
+run(["echo", "Hello"], backend="psij", output_file="slurm.out")
+```
+
+This submits a job to Slurm and waits for its completion. As with other
+backends, you can use `submit()` instead, or add `target="user@cluster"`
+to submit remotely.
+
+For example, to run an MPI application through the remote scheduler:
+
+```python
+from kkrunner import submit
+
+job = submit(
+    "my_mpi_program",
+    target="user@cluster",
+    backend="psij",
+    mpi=8,
+    output_file="mpi.out",
+)
+```
+
+Scheduler execution requires KKRunner with the PSI/J extra and a configured
+scheduler on the execution host.
+
+## Keep a history of calculations
+
+Supervised and scheduler jobs are saved automatically. Add
+`persistent=True` to save a directly executed job as well.
+
+Organize calculations into projects:
+
+```python
+from kkrunner import ProjectRepository, ProjectRunManager, submit
+
+project_id = ProjectRepository().create("My project").id
+manager = ProjectRunManager(project=project_id)
+
+job = submit(
+    ["sh", "-c", "echo started; sleep 60; echo done"],
+    backend="kkrunner",
+    output_file="project.out",
+    persistent=manager,
+)
+print(job.id)
+print(manager.store.directory)
+```
+
+Reuse the same project ID for subsequent calculations, including from
+other Python sessions. A project groups their run history and file records.
+
+## Monitor jobs from the command line
+
+Use the run ID and the run store directory printed above:
+
+```sh
+kkrunner --store /path/to/runs follow RUN_ID --from-start
+kkrunner --store /path/to/runs status RUN_ID
+kkrunner --store /path/to/runs cancel RUN_ID
+```
+
+The same commands work for saved local, SSH and scheduler jobs.
+
+## Installation
+
+Python 3.9 or newer. Install from the KKRunner checkout in a virtual environment:
 
 ```sh
 python -m pip install .
-python -m pip install '.[psij]'  # optional scheduler support
-kkrunner --help
+# With scheduler support:
+python -m pip install '.[psij]'
 ```
 
-Run these commands from the KKRunner checkout in a virtual environment.
-Use `python -m pip install --editable .` instead when editing the source.
+## Learn more
 
-## Raw execution
+The [documentation](https://ase2sprkkr.github.io/kkrunner/) and
+[source guide](docs/index.rst) cover custom SSH and scheduler configurations,
+MPI launchers, live output callbacks, file staging and caching, project
+management, recovery and application-specific result processing.
 
-```python
-import sys
-from kkrunner import ExecutionSpec, Run
-from kkrunner.backends import DirectBackend
-from kkrunner.client import EndpointClient
+For repeated commands, configure an `ExecutionClient` once and use its
+`run()` and `submit()` methods. For advanced lifecycle control, use
+`Run.create()` to prepare a job before submission.
 
-run = Run.untracked(EndpointClient(DirectBackend), ExecutionSpec([sys.executable, '-c', 'print(42)']))
-outcome = run.run()
-assert outcome.return_code == 0
-```
-
-Before local or SSH process backends launch a process, they check the selected
-serial or MPI executable on the execution host using its working directory and
-`PATH`. Missing programs and files without execute permission produce explicit
-launch errors instead of relying on MPI's diagnostics. PSI/J does not apply
-this preflight on the submission host, because its filesystem and environment
-can differ from those of the compute nodes.
-
-## Persistent execution
-
-A `RunManager` records runs in a `RunStore` so a later client can reconnect.
-Projects are optional; see the [project guide](docs/projects.rst) for grouping.
-
-```python
-import sys
-from pathlib import Path
-from kkrunner import ExecutionSpec, RunManager, RunStore
-from kkrunner.backends import SupervisedBackend
-from kkrunner.client import EndpointClient
-
-root = Path('example').absolute()
-root.mkdir(exist_ok=True)
-manager = RunManager(RunStore(root / 'runs'))
-run = manager.create_run(
-    EndpointClient(SupervisedBackend),
-    ExecutionSpec([sys.executable, '-c', 'print(42)'],
-                  directory=root, output_file='stdout.txt'),
-    metadata={'example': {'label': 'answer'}},
-)
-outcome = run.run()
-assert manager.store.get(run.id).state.value == 'finished'
-```
-
-`manager.attach(run_id)` resumes monitoring and required transfers. A result
-callback is optional; when supplied it receives an `ExecutionOutcome` and may
-return any Python object. To defer processing, create a run with
-`processing_required=True`, then supply `process_result=` on a later attach.
-Without that callback the durable state remains `postprocessing` and `wait()`
-raises `ProcessingPending`. The same exception tells an application observer
-that another client owns/already performed processing; load the historical
-application result instead of treating a raw outcome as a parsed result.
-
-`manager.retry_postprocessing(run_id, callback)` retries failed/interrupted
-processing against the captured files without submitting another process.
-`manager.resume_download(run_id)` reopens a failed download before attach.
-`run.stop_observation()` detaches observation without cancelling the backend;
-`run.cancel()` requests backend cancellation. Untracked raw local runs have no
-restart/reconnect guarantee; managed local runs use the same supervisor as SSH.
-
-See the [documentation guide](docs/index.rst) and [architecture](docs/architecture.md)
-for usage, ownership, recovery and format rules.
-
-## Development and distribution
-
-For development, install an editable checkout with test dependencies:
-
-```sh
-python -m pip install --editable '.[test]'
-python -m pytest -q
-```
-
-To produce archives for sharing, install the build tool with
-`python -m pip install build`, then run `python -m build`. This creates a source
-archive and an installable wheel in `dist/`. CI validates these artifacts on
-Linux with Python 3.9, 3.12 and 3.14, plus macOS tests on Apple Silicon and
-Intel with Python 3.12, including durable local supervision and reconnect.
-See [development](docs/development.rst) for test scope and packaging details.
-
-## Publish to PyPI
-
-The `publish-pypi.yml` workflow runs on a `v<version>` tag from any branch.
-The tag must exactly match `[project].version` in `pyproject.toml`; publication
-is independent of branch names.
-The version is defined in `pyproject.toml`; `kkrunner.__version__` reads the
-installed distribution metadata automatically.
-
-Configure a PyPI Trusted Publisher for project `kkrunner`, GitHub owner
-`ase2sprkkr`, repository `kkrunner`, workflow `publish-pypi.yml` and environment
-`pypi`. Protect the GitHub `pypi` environment with required reviewers and `v*`
-tag rules. If hosted under another owner, use that owner in
-the publisher configuration. No PyPI API token is needed.
-
-The workflow verifies the tag, builds one source archive and wheel,
-then tests that wheel on Python 3.9, 3.12 and 3.14 and builds/tests the documentation.
-Only after all checks pass does the publish job upload those exact artifacts
-using the `pypi` environment and GitHub's OIDC token.
-
-For nonpublic evaluation, use a prerelease version and do not push a version tag.
-Branch CI retains wheel/sdist artifacts for evaluation. Use access-controlled
-storage when sharing with testers: GitHub artifacts in a public repository are
-not private, and an upload to PyPI is public even for a development version.
-
-## Documentation
-
-Documentation is published at <https://ase2sprkkr.github.io/kkrunner/> after
-successful release-tag documentation checks.
-
-The user guide and API reference use Sphinx with the Read the Docs theme.
-Install the documentation extra and build the HTML and examples:
-
-```sh
-python -m venv .venv
-.venv/bin/python -m pip install -e '.[docs]'
-make docs PYTHON=.venv/bin/python
-make docs-test PYTHON=.venv/bin/python
-```
-
-Use the same Python for dependency installation and Makefile targets; the
-`docs` extra includes MyST and the theme. Open `build/docs/html/index.html`. See [the guide](docs/index.rst) for raw and
-persistent execution, manifests, projects, schedulers, remote execution and the
-CLI; [development](docs/development.rst) covers builds and releases. Generated
-API pages and HTML are not committed. CI validates documentation against the
-installed wheel and uploads the HTML artifact. The separate documentation
-workflow checks the same wheel and documentation, omits the runtime test
-matrices, and deploys to GitHub Pages when a release is published or on manual runs. Enable
-**Settings → Pages → Build and deployment → GitHub Actions** and allow release
-tags and manually selected source branches in the `github-pages` environment
-deployment rules.
-
-Source provenance is recorded in [development remarks](docs/remarks/source-provenance.md);
-the license is in [LICENCE](LICENCE).
+[Development and tests](docs/development.rst) · [Architecture](docs/architecture.md) · [MIT license](LICENCE)
