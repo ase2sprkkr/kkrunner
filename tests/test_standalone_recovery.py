@@ -94,7 +94,8 @@ def test_corrupt_record_is_not_hidden_during_enumeration(tmp_path):
         manager.store.runs()
 
 
-def test_processing_claim_excludes_other_clients(tmp_path):
+@pytest.mark.parametrize("by_id", [False, True])
+def test_processing_claim_excludes_other_clients(tmp_path, monkeypatch, by_id):
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
     record = pending(manager, tmp_path)
@@ -111,8 +112,13 @@ def test_processing_claim_excludes_other_clients(tmp_path):
     assert entered.wait(5)
     try:
         other = RunManager(RunStore(store.directory))
-        with pytest.raises(ProcessingPending):
-            other.retry_postprocessing(record.id, lambda outcome: pytest.fail("duplicate callback"))
+        with monkeypatch.context() as patch:
+            if not by_id:
+                patch.setattr(record.store, "get",
+                              lambda _: pytest.fail("An owned bound record needs no preliminary read"))
+            with pytest.raises(ProcessingPending):
+                other.retry_postprocessing(record.id if by_id else record,
+                                           lambda outcome: pytest.fail("duplicate callback"))
     finally:
         release.set()
         thread.join(5)
@@ -137,6 +143,19 @@ manager.retry_postprocessing(sys.argv[2], lambda outcome: os._exit(17))
     assert manager.retry_postprocessing(record.id, lambda outcome: Path(outcome.output_file).read_text()) == "answer"
     completed = manager.store.get(record.id)
     assert completed.state == RunState.FINISHED
+
+
+
+def test_retry_uses_current_processing_eligibility_not_supplied_snapshot(tmp_path):
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    current = pending(manager, tmp_path)
+    stale = replace(current, state=RunState.RUNNING, return_code=None)
+    assert manager.retry_postprocessing(stale, lambda outcome: "parsed") == "parsed"
+    completed = manager.store.get(current.id)
+    assert completed.state == RunState.FINISHED
+    with pytest.raises(ValueError, match="Only postprocessing failures"):
+        manager.retry_postprocessing(current, lambda outcome: pytest.fail("Already processed"))
+    assert manager.store.get(current.id) == completed
 
 
 def test_modified_artifacts_are_not_reprocessed(tmp_path):

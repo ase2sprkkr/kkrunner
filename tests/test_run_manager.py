@@ -172,8 +172,11 @@ def test_refresh_batches_status_queries(tmp_path):
         )
         record = manager.transition(record, state=RunState.QUEUED, execution=record.execution.submitted(str(index)))
         records.append(record)
-    refreshed = manager.refresh(records)
-    assert [record.state for record in refreshed] == [RunState.RUNNING, RunState.RUNNING]
+    # Duplicate input occurrences retain their positions in the result, but
+    # must not trigger repeated queries or completion of the same execution.
+    refreshed = manager.refresh((*records, records[0]))
+    assert [record.state for record in refreshed] == [RunState.RUNNING] * 3
+    assert refreshed[0] == refreshed[2]
     assert executor.status_calls == [tuple(JobAttachment(record.execution, record.files) for record in records)]
 
 
@@ -244,6 +247,26 @@ def test_failed_status_query_does_not_replace_a_newer_observation(tmp_path, monk
     (refreshed,) = manager.refresh((record,))
     assert refreshed.state == RunState.RUNNING
     assert refreshed.message is None
+
+
+
+def test_refresh_observes_job_submitted_after_preprocessing_snapshot(tmp_path):
+    manager = _manager(tmp_path)
+    executor = _Executor()
+    manager.register_client(executor)
+    record = manager.new_record(
+        directory=tmp_path, target=executor.target, backend=executor.backend_config,
+    )
+    stale = manager.reserve(record, preprocessing=True)
+    submitting = manager.begin_submission(stale)
+    queued = manager.transition(
+        submitting, state=RunState.QUEUED,
+        execution=submitting.execution.submitted("native"),
+    )
+
+    refreshed, = manager.refresh((stale,))
+    assert refreshed.state == RunState.RUNNING
+    assert executor.status_calls == [(JobAttachment(queued.execution, queued.files),)]
 
 
 def test_refresh_uses_backend_identity_assigned_after_snapshot(tmp_path):

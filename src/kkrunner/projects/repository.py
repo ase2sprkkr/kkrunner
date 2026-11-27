@@ -174,7 +174,7 @@ class ProjectRepository:
     def __init__(self, directory: str | Path | None = None, *, run_store=None) -> None:
         from kkrunner.runs.records import RunStore
 
-        self.directory = Path(directory) if directory is not None else default_projects_directory()
+        self.directory = (Path(directory) if directory is not None else default_projects_directory()).expanduser().resolve()
         self._run_store = (RunStore(self.directory.parent / "projects_runs")
                            if run_store is None else run_store)
         self._state_lock = RLock()
@@ -258,9 +258,8 @@ class ProjectRepository:
             directory=directory,
         )
         with self._hierarchy_lock():
-            projects = self._read_projects()
-            if parent is not None and all(item.id != parent for item in projects):
-                raise KeyError(parent)
+            if parent is not None:
+                self.project(parent)
             with self._project_lock(project.id):
                 path = self._json_path(project.id)
                 if path.exists():
@@ -315,8 +314,9 @@ class ProjectRepository:
                 validate_hierarchy(snapshot)
                 saved = self._save_locked(project, current)
 
-        self._remember_one(saved)
-        self._notify(saved.id)
+        if saved is not current:
+            self._remember_one(saved)
+            self._notify(saved.id)
         return saved
 
     def reassign_runs(
@@ -412,6 +412,8 @@ class ProjectRepository:
         return projects
 
     def _save_locked(self, project: Project, current: Project) -> Project:
+        if replace(project, generation=current.generation) == current:
+            return current
         updated = replace(project, generation=current.generation + 1)
         self._write(updated)
         return updated
@@ -477,11 +479,15 @@ class ProjectRepository:
 
     @contextmanager
     def _file_lock(self, path: Path) -> Iterator[None]:
+        lock = FileLock(path)
         try:
-            with FileLock(path):
-                yield
+            lock.acquire()
         except OSError as exc:
             raise ProjectRepositoryError(f"Cannot lock project repository at {path}: {exc}") from exc
+        try:
+            yield
+        finally:
+            lock.release()
 
     def _project_lock(self, project_id: str):
         return self._file_lock(self._lock_path(project_id))

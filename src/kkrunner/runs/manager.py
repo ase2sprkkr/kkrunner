@@ -296,7 +296,8 @@ class RunManager:
                     return latest
                 if state == RunState.FINISHED and latest.files.failed_artifacts:
                     raise OSError(latest.files.availability_message or "Artifacts became unavailable during processing")
-            if expected_record is not None and latest != expected_record:
+            # Project reassignment is administrative, not a lifecycle update.
+            if expected_record is not None and latest != replace(expected_record, project_id=latest.project_id):
                 raise RuntimeError("Run changed during postprocessing retry")
             if expected_updated_at is not _UNCHANGED and latest.updated_at != expected_updated_at:
                 # An independent refresh has superseded this observation.
@@ -814,6 +815,18 @@ class RunManager:
         """
         store = self._store_for(record)
         latest = store.get(record.id)
+        if retry:
+            if (
+                not latest.processing_required
+                or latest.return_code != 0
+                or not (
+                    latest.state == RunState.POSTPROCESSING
+                    or (latest.state == RunState.FAILED and latest.failure_phase == FailurePhase.POSTPROCESSING)
+                )
+            ):
+                raise ValueError("Only postprocessing failures or interrupted processing can be retried")
+            if latest.files.captured_at is None:
+                raise ValueError("Postprocessing retry requires captured artifacts")
         if latest.state == RunState.FINISHED and latest.return_code is not None:
             raise ProcessingPending("Result already processed by another observer; load its historical result")
         if latest.state.is_terminal and not (
@@ -823,7 +836,7 @@ class RunManager:
             raise RuntimeError("Run is already terminal")
 
         def activate(current):
-            if current.state.is_terminal and current != latest:
+            if current.state.is_terminal and current != replace(latest, project_id=current.project_id):
                 raise ProcessingPending("Run changed before processing claim")
             return replace(
                 current, state=RunState.POSTPROCESSING,
@@ -874,25 +887,12 @@ class RunManager:
             raise TypeError("Postprocessing retry requires a callable result processor")
         from kkrunner.runs.base import ExecutionOutcome
 
-        record = resolve_record(run, self.store)
+        record = resolve_record(run, self.store) if isinstance(run, str) else run
         lock = self._store_for(record).observation_lock(record)
         if not lock.acquire(blocking=False):
             raise ProcessingPending("Another client owns postprocessing")
         try:
-            record = resolve_record(record, self.store)
-            if (
-                not record.processing_required
-                or record.return_code != 0
-                or not (
-                    record.state == RunState.POSTPROCESSING
-                    or (record.state == RunState.FAILED and record.failure_phase == FailurePhase.POSTPROCESSING)
-                )
-            ):
-                raise ValueError("Only postprocessing failures or interrupted processing can be retried")
-            files = record.files
-            if files.captured_at is None:
-                raise ValueError("Postprocessing retry requires captured artifacts")
-            claimed = self.begin_processing(record, return_code=record.return_code, retry=True)
+            claimed = self.begin_processing(record, return_code=0, retry=True)
             files = claimed.files
             outcome = ExecutionOutcome(
                 input_file=(
@@ -931,13 +931,12 @@ class RunManager:
         # operations or retain a second, process-local history of completions.
         try:
             client = self.client_for(record)
-            client.acknowledge(record)
+            return client.acknowledge(record)
         except (OSError, SubprocessError, RuntimeError, ValueError):
             return False
-        return True
 
     def reconcile_acknowledgements(self, *, on_error=None):
-        """Explicitly retry receipt ACKs; return IDs with acknowledged outcomes."""
+        """Explicitly retry receipt ACKs; return IDs whose outcome receipts were removed."""
         options = {} if on_error is None else {"on_error": on_error}
         acknowledged = []
         for record in self.store.runs(**options):
@@ -983,13 +982,17 @@ class RunManager:
             )
         current = {self._record_key(record): record for record in records}
         groups = {}
-        for record in records:
+        for record in tuple(current.values()):
             if record.state == RunState.PREPROCESSING:
+                key = self._record_key(record)
                 try:
-                    current[self._record_key(record)] = self.recover_preprocessing(record)
+                    record = self.recover_preprocessing(record)
                 except FileNotFoundError:
-                    current.pop(self._record_key(record), None)
-                continue
+                    current.pop(key, None)
+                    continue
+                current[key] = record
+                if record.state == RunState.PREPROCESSING:
+                    continue
             if not record.execution.available:
                 continue  # Browsable history; no supported target implementation.
             if record.execution.backend_id is None and self._is_stale_submitting(record):
@@ -1078,26 +1081,23 @@ class RunManager:
     ):
         """Open a tracked Run without resubmitting its backend job."""
         from kkrunner.runs.run import Run
-        record = resolve_record(run, self.store)
-        if record.state.is_terminal:
-            raise RuntimeError("Run is already terminal; use explicit retry")
-        if process_result is not None and not record.processing_required:
-            raise ValueError("This Run did not request postprocessing")
-        if record.execution.backend_id is None:
-            raise RuntimeError(f"Run {record.id} has no backend reference")
-        client = self.client_for(record) if client is None else client
-        self.register_client(client)
+        record = resolve_record(run, self.store) if isinstance(run, str) else run
         owner = self._claim_client_files(record)
         parts = None
         try:
-            # Check again under ownership, before opening any output streams.
             record = resolve_record(record, self.store)
             if record.state.is_terminal:
                 raise RuntimeError("Run is already terminal; use explicit retry")
+            if process_result is not None and not record.processing_required:
+                raise ValueError("This Run did not request postprocessing")
+            if record.execution.backend_id is None:
+                raise RuntimeError(f"Run {record.id} has no backend reference")
+            client = self.client_for(record) if client is None else client
             parts = client.open_run_parts(
                 JobAttachment(record.execution, record.files),
                 output_listener=output_listener,
             )
+            self.register_client(client)
             attached = Run(
                 parts, client=client, manager=self, record=record,
                 process_result=process_result, callback=callback, owned_resources=owned_resources,

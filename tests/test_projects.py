@@ -53,6 +53,37 @@ def test_project_rejects_invalid_local_edits():
         project.modify(parent_id=project.id)
 
 
+
+def test_relative_repository_keeps_projects_and_run_store_in_same_namespace(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    repository = ProjectRepository("projects")
+    project = repository.create("Original")
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+
+    assert repository.project(project.id) == project
+    saved = repository.save(project.modify(name="Updated"), expected_generation=project.generation)
+    assert ProjectRepository(tmp_path / "projects").project(project.id) == saved
+    assert repository.run_store.directory == tmp_path.resolve() / "projects_runs"
+    assert not (other / "projects").exists()
+
+
+
+def test_create_project_reads_only_its_parent(tmp_path, monkeypatch):
+    repository = ProjectRepository(tmp_path / "projects")
+    parent = repository.create("Parent")
+    def unexpected():
+        pytest.fail("Creating a new project cannot introduce a hierarchy cycle")
+    monkeypatch.setattr(repository, "_read_projects", unexpected)
+    root = repository.create("Another root")
+    child = repository.create("Child", parent_id=parent.id)
+    assert repository.project(root.id) == root
+    assert repository.project(child.id).parent_id == parent.id
+    with pytest.raises(KeyError):
+        repository.create("Orphan", parent_id="123456781234123412341234567890ab")
+
+
 def test_repository_uses_one_generation_checked_json_per_project(tmp_path):
     repository = ProjectRepository(tmp_path / "projects")
     parent = repository.create("Parent")
@@ -64,6 +95,32 @@ def test_repository_uses_one_generation_checked_json_per_project(tmp_path):
     saved = repository.save(edited, expected_generation=parent.generation)
     assert saved.generation == 2
     assert saved.name == "Renamed"
+
+
+
+def test_unchanged_save_preserves_generation_and_does_not_consume_external_change(tmp_path):
+    directory = tmp_path / "projects"
+    repository = ProjectRepository(directory)
+    original = repository.create("Original")
+    changed = []
+    repository.subscribe(changed.append)
+    repository.refresh()
+
+    assert repository.save(original, expected_generation=original.generation) == original
+    assert changed == []
+
+    writer = ProjectRepository(directory)
+    renamed = writer.save(original.modify(name="Renamed"), expected_generation=original.generation)
+    with pytest.raises(ProjectConflictError):
+        repository.save(original, expected_generation=original.generation)
+
+    # Overwriting with the same contents is also a no-op, even when the
+    # caller's generation is older. It must not consume the external change.
+    assert repository.save(original.modify(name="Renamed"),
+                           expected_generation=original.generation, overwrite=True) == renamed
+    assert changed == []
+    assert repository.refresh() == (renamed,)
+    assert changed == [original.id]
 
 
 def test_stale_save_conflicts_and_explicit_overwrite_replaces_snapshot(tmp_path):
