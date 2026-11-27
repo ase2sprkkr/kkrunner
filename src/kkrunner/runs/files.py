@@ -49,7 +49,13 @@ def _missing_result_files(result_files):
     return _unique(
         entry.local_path for entry in entries
         if entry is not None and entry.kind == "file" and entry.local_path is not None
-        and not any(os.path.isfile(path) for path in expand_local_candidates(entry.local_path))
+        and not any(
+            os.path.isfile(path) and not (
+                entry in result_files.outputs and has_file_magic(entry.local_path)
+                and result_files.output_excluded(path)
+            )
+            for path in expand_local_candidates(entry.local_path)
+        )
     )
 
 
@@ -96,7 +102,7 @@ class RunFiles:
         record = resolve_record(run, self.store)
         if record.execution.backend_id is None:
             raise RuntimeError(f"Run {record.id} has not been submitted")
-        if record.execution.directory.remote is not None:
+        if record.execution.directory.remote is not None and not record.files.shared_filesystem:
             return self._client_for(record).snapshot_file(record, file, destination=destination)
 
         from kkrunner.files.snapshots import local_snapshot, snapshot_request
@@ -110,6 +116,8 @@ class RunFiles:
         if not record.state.is_terminal:
             raise RuntimeError(f"Run {record.id} is not finished")
 
+        if record.execution.target.is_local or record.files.shared_filesystem:
+            return record  # There is no separate target copy to restore.
         if record.execution.backend_id is None or not record.execution.available:
             return record
         missing = _missing_result_files(record.files)

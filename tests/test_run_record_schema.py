@@ -102,7 +102,12 @@ def test_run_store_rejects_duplicate_id_across_date_shards(tmp_path):
     with pytest.raises(ValueError, match="already exists"):
         store.save(newest)
     (store.directory / "unrelated-file.txt").write_text("not a shard")
+    backup = store.directory / "backup"
+    backup.mkdir()
+    (backup / "same-id.json").write_text(json.dumps(newest.to_dict()))
+    (backup / "not-a-record.json").write_text("{}")
     assert store.get("same-id") == old
+    assert store.runs() == (old,)
 
 
 def test_run_store_lookup_preserves_missing_directory_error(tmp_path):
@@ -122,3 +127,22 @@ def test_processing_token_is_not_part_of_persisted_history(tmp_path):
     data["processing_attempt"] = "old-client-token"
     path.write_text(json.dumps(data))
     assert store.get(record.id) == record
+
+
+@pytest.mark.parametrize("run_id", ["", "..", "a/b", "a\\b"])
+def test_history_mutations_reject_invalid_run_ids(tmp_path, run_id):
+    store = RunStore(tmp_path / "runs")
+    with pytest.raises(ValueError, match="filename component"):
+        store.reassign_project(run_id, "project", expected_project_id=None)
+    with pytest.raises(ValueError, match="filename component"):
+        store.forget(run_id)
+    assert store.runs() == ()
+
+
+def test_history_mutations_require_existing_record(tmp_path):
+    store = RunStore(tmp_path / "runs")
+    with pytest.raises(FileNotFoundError):
+        store.reassign_project("missing", "project", expected_project_id=None)
+    with pytest.raises(FileNotFoundError):
+        store.forget("missing")
+    assert store.runs() == ()

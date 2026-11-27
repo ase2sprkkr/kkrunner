@@ -143,16 +143,22 @@ def test_failed_snapshot_does_not_replace_previous_copy(tmp_path):
     assert target.read_bytes() == b"previous"
 
 
-def test_snapshot_runner_convenience(tmp_path):
+@pytest.mark.parametrize("tracked", [False, True])
+def test_snapshot_runner_convenience(tmp_path, tracked):
     import sys
     from kkrunner import ExecutionSpec
 
     manager = RunManager(RunStore(tmp_path / "history"))
     run = ExecutionClient(SupervisedBackend).create_run(
-        ExecutionSpec([sys.executable, "-c", "print('done')"], directory=tmp_path, output_file="stdout.txt"), tracked=manager,
+        ExecutionSpec([sys.executable, "-c", "print('done')"], directory=tmp_path, output_file="stdout.txt"),
+        tracked=manager if tracked else False,
     )
+    with pytest.raises(RuntimeError, match="not been submitted"):
+        run.snapshot_file("stdout.txt")
     run.run()
     assert run.snapshot_file("stdout.txt") == b"done\n"
+    if not tracked:
+        assert manager.store.runs() == ()
 
 
 def test_snapshot_destination_cannot_overwrite_declared_directory_contents(tmp_path):
@@ -190,3 +196,16 @@ def test_client_snapshot_respects_manifest_and_preserves_run_files(tmp_path, rem
     destination = tmp_path / "copy.dat"
     assert client.snapshot_file(run, "result.dat", destination=destination) == destination
     assert destination.read_bytes() == b"result"
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_snapshot_rejects_nonregular_source(tmp_path, remote):
+    manager, run, _, source_root = running_run(tmp_path, remote)
+    client = ExecutionClient(SupervisedBackend, target=run.execution.target)
+    (source_root / "result.dat").mkdir()
+    destination = tmp_path / "copy.dat"
+    destination.write_bytes(b"previous")
+    for snapshot in (manager.snapshot_file, client.snapshot_file):
+        with pytest.raises(ValueError, match="not a regular file"):
+            snapshot(run, "result.dat", destination=destination)
+    assert destination.read_bytes() == b"previous"
