@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 from threading import Event, Lock, Thread
 
-from kkrunner.backends.contracts import BackendCapability
 from kkrunner.runs.base import (
     ExecutionOutcome,
     ExecutionResources,
@@ -217,10 +216,14 @@ class Run:
 
     @property
     def failure_message(self):
+        if self._record is not None and self._record.state.is_terminal:
+            return self._record.message
         return self._failure_message or self._job.failure_message
 
     @property
     def return_code(self):
+        if self._record is not None and self._record.state.is_terminal:
+            return self._record.return_code
         return self._job.return_code
 
     @property
@@ -530,12 +533,6 @@ class Run:
             submitted = True
             self._job.submit()
             if manager is not None:
-                if self.backend_id is None and BackendCapability.REATTACH in self.client.backend.supports:
-                    # An attached-only direct Job may have no durable ID.
-                    # Every other tracked backend must confirm an identity
-                    # before the completion monitor can claim its resources.
-                    raise RuntimeError("Backend submit returned without a job identity")
-
                 # Commit accepted identity and observed state before giving
                 # the completion monitor ownership. ACK follows this commit.
                 self._record = manager.transition(
@@ -605,7 +602,8 @@ class Run:
             raise RuntimeError("Run is closed")
         if self._started:
             return
-        if self._record is not None and self._record.state == RunState.NEW:
+        if (self._record is None and self.backend_id is None
+                or self._record is not None and self._record.state == RunState.NEW):
             return self.submit()
         try:
             if self._settled:
@@ -682,7 +680,7 @@ class Run:
             latest = resolve_record(self._record, self.manager.store)
             if latest.state.is_terminal and not (
                 latest.state == RunState.FINISHED and latest.return_code is None
-                and self.return_code is not None and self._state.is_terminal
+                and self._job.return_code is not None and self._state.is_terminal
             ):
                 self._record = latest
                 self._completion_persisted = True
@@ -697,13 +695,14 @@ class Run:
                 return
             if not self._state.is_terminal:
                 return
-            phase = self.failure_phase
+            phase = self._failure_phase or self._job.failure_phase
             if self._state == RunState.FAILED and phase is None:
                 phase = FailurePhase.EXECUTION
             try:
                 self._complete_record(
                     latest, state=self._state, execution=self.execution,
-                    return_code=self.return_code, message=self.failure_message,
+                    return_code=self._job.return_code,
+                    message=self._failure_message or self._job.failure_message,
                     failure_phase=phase,
                     artifacts_available=phase not in NO_ARTIFACTS_FAILURES,
                     files=self.files,
@@ -735,10 +734,7 @@ class Run:
 
     def run(self):
         if not self._started:
-            if self._record is None or self._record.state == RunState.NEW:
-                self.submit()
-            else:
-                self.start()
+            self.start()
         return self.wait()
 
     async def run_async(self):
@@ -770,16 +766,12 @@ class Run:
         return self._job.stop_observation()
 
     def close(self):
-        """Release an unstarted or terminal Run's resources; active work must settle first."""
+        """Close the client handle after its own work settles, without cancelling the job."""
         with self._lock:
             if self._closed:
                 return
             unstarted = not self._started and self._job.state in (RunState.NEW, RunState.CANCELLED)
-            completed = (
-                self._settled and self.state.is_terminal
-                and (self.manager is None or self._record.state.is_terminal)
-            )
-            if not completed and (self._submitting or not unstarted):
+            if self._submitting or not (unstarted or self._settled):
                 raise RuntimeError(f"Cannot close resources while Run is {self.state.value}")
             self._closed = True
         from kkrunner.files.streams import _close_distinct

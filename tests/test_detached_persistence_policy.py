@@ -156,7 +156,8 @@ def test_supervised_job_never_owns_client_manifest(tmp_path):
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-def test_single_submission_path_with_and_without_store(tmp_path, tracked):
+@pytest.mark.parametrize("entrypoint", ["run", "start"])
+def test_single_submission_path_with_and_without_store(tmp_path, tracked, entrypoint):
     manager = RunManager(RunStore(tmp_path / "stored"))
     spec = ExecutionSpec(
         (sys.executable, "-c", "print('finished')"),
@@ -164,8 +165,13 @@ def test_single_submission_path_with_and_without_store(tmp_path, tracked):
         directory=str(tmp_path),
     )
     run = ExecutionClient(DirectBackend).create_run(spec, tracked=manager if tracked else False)
-    result = run.run()
+    if entrypoint == "start":
+        run.start()
+        result = run.wait()
+    else:
+        result = run.run()
     assert result.return_code == 0
+    assert run.backend_id is not None
     assert run.state == RunState.FINISHED
     assert (tmp_path / "out.txt").read_text() == "finished\n"
     if tracked:
@@ -192,7 +198,8 @@ def test_detached_local_delivers_named_output_on_request(tmp_path):
     assert (tmp_path / "err.txt").read_text() == "second\n"
 
 
-def test_detached_direct_can_stop_observing_without_stopping_process(tmp_path):
+@pytest.mark.parametrize("tracked", [False, True])
+def test_detached_direct_can_stop_observing_without_stopping_process(tmp_path, tracked):
     from kkrunner import MemoryRunStore
     marker = tmp_path / "completed"
     gate = tmp_path / "continue"
@@ -204,14 +211,24 @@ def test_detached_direct_can_stop_observing_without_stopping_process(tmp_path):
          "pathlib.Path(%r).write_text('done')" % (str(gate), str(marker))),
         directory=str(tmp_path), output_file=str(tmp_path / "out.txt"),
     )
-    manager = RunManager(MemoryRunStore())
+    manager = RunManager(MemoryRunStore()) if tracked else False
     run = ExecutionClient(DirectBackend).create_run(spec, tracked=manager, detached=True)
     run.submit()
     try:
+        with pytest.raises(RuntimeError, match="Cannot close resources"):
+            run.close()
         run.stop_observation()
         assert run.wait().return_code is None
         assert run.state == RunState.UNKNOWN
-        assert manager.store.get(run.id).execution.backend_id
+        if tracked:
+            before = manager.store.get(run.id)
+            assert before.execution.backend_id
+        run.close()
+        run.close()
+        if tracked:
+            assert manager.store.get(run.id) == before
+        with pytest.raises(RuntimeError, match="Run is closed"):
+            run.start()
         assert not marker.exists()
     finally:
         gate.touch()

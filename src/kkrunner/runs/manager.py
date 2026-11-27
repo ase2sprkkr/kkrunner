@@ -125,12 +125,14 @@ class RunManager:
         return store_for(record, self.store)
 
     def _record_key(self, record):
-        return record.key if record.store is not None else (self.store.lock_key, record.id)
+        if record.store is not None or self.store is None:
+            return record.key
+        return (self.store.lock_key, record.id)
 
     def _reservation_stores(self, *additional):
         # Deduplicate disk stores opened through separate objects. The primary
         # store wins, and all managers take locks in the same order.
-        stores = {self.store.lock_key: self.store}
+        stores = {} if self.store is None else {self.store.lock_key: self.store}
         for store in (_TEMPORARY_RESERVATIONS, *self.conflict_stores, *additional):
             stores.setdefault(store.lock_key, store)
         return tuple(stores[key] for key in sorted(stores))
@@ -365,6 +367,11 @@ class RunManager:
         record = resolve_record(record, self.store)
         if not record.execution.available or not self._is_stale_submitting(record):
             return record
+        if BackendCapability.RECOVER not in record.execution.backend.supports:
+            return self.transition(
+                record, state=RunState.UNKNOWN,
+                message="The selected backend has no submission recovery",
+            )
         client = self.client_for(record)
         from kkrunner.runs.model import WorkingDirectory
         from kkrunner.client.contracts import SubmissionContext
@@ -482,7 +489,8 @@ class RunManager:
 
     def conflicts(self, record):
         """Inspect the same reservation domain as reserve(), without reserving."""
-        stores = self._reservation_stores()
+        store = self._store_for(record)
+        stores = self._reservation_stores(*(() if store is None else (store,)))
         with ExitStack() as locks:
             for store in stores:
                 locks.enter_context(store.submission_lock())
@@ -771,8 +779,6 @@ class RunManager:
         authoritative and the attached raw runner replays/synchronizes files
         before task postprocessing can finish.
         """
-        record = resolve_record(run, self.store)
-
         def reopen(latest):
             if (
                 latest.state != RunState.FAILED
@@ -797,7 +803,7 @@ class RunManager:
                 updated_at=_now(),
             )
 
-        with self._history_edit(record) as (store, current):
+        with self._history_edit(run) as (store, current):
             return self._reserve_recovering(current, lambda: store.update(current, reopen))
 
     def begin_processing(self, record, *, return_code, files=None, execution=None, retry=False):
@@ -864,6 +870,8 @@ class RunManager:
 
     def retry_postprocessing(self, run, process_result):
         """Retry a failed or interrupted processing attempt without rerunning a job."""
+        if not callable(process_result):
+            raise TypeError("Postprocessing retry requires a callable result processor")
         from kkrunner.runs.base import ExecutionOutcome
 
         record = resolve_record(run, self.store)
@@ -957,7 +965,22 @@ class RunManager:
         """Refresh statuses; opt in to retrieving ended, unobserved remote output."""
 
         options = {} if on_error is None else {"on_error": on_error}
-        records = tuple(self.store.runs(active=True, **options) if records is None else records)
+        if records is None:
+            records = tuple(self.store.runs(active=True, **options))
+        else:
+            # Postprocessing is client-owned state; only history can refresh it.
+            # Otherwise an assigned backend identity is immutable. Preprocessing
+            # recovery resolves the record under observation ownership.
+            records = tuple(
+                resolve_record(record, self.store)
+                if record.state == RunState.POSTPROCESSING or (
+                    record.execution.backend_id is None
+                    and not record.state.is_terminal
+                    and record.state not in (RunState.NEW, RunState.PREPROCESSING)
+                )
+                else record
+                for record in records
+            )
         current = {self._record_key(record): record for record in records}
         groups = {}
         for record in records:
@@ -1015,7 +1038,9 @@ class RunManager:
         store = store_for(run, self.store)
         if store is None:
             raise RuntimeError("No run store is configured")
-        record = resolve_record(run, self.store)
+        # A supplied record already identifies its observation lock. Read
+        # the current contents only after claiming that lock.
+        record = store.get(run) if isinstance(run, str) else run
         owner = self._claim_client_files(record)
         try:
             yield store, store.get(record.id)
@@ -1037,19 +1062,12 @@ class RunManager:
         record = resolve_record(run, self.store)
         if record.state.is_terminal:
             return record
-        if record.state in (RunState.DOWNLOADING, RunState.POSTPROCESSING):
-            raise RuntimeError("Execution has finished; postprocessing cannot be cancelled as a native job")
+        if record.state in (RunState.FINISHING, RunState.DOWNLOADING, RunState.POSTPROCESSING):
+            raise RuntimeError("Execution has finished; client finalization cannot be cancelled as a native job")
         if record.execution.backend_id is None:
             raise UnsupportedCapability("No durable execution reference is available for cancellation")
         client = self.client_for(record)
-        if BackendCapability.CANCEL not in client.backend.supports:
-            raise UnsupportedCapability("This backend cannot cancel a job after restart")
-        try:
-            status = client.cancel(JobAttachment(record.execution, record.files))
-        except NotImplementedError as exc:
-            # Remote direct execution cannot prove the identity of legacy jobs.
-            # Translate the backend-level limitation at the public manager boundary.
-            raise UnsupportedCapability(f"This backend cannot cancel this run: {exc}") from exc
+        status = client.cancel(JobAttachment(record.execution, record.files))
         return self._apply_observation(
             record, status, self._record_observation, retrieve_ended=True,
         )
@@ -1069,9 +1087,6 @@ class RunManager:
             raise RuntimeError(f"Run {record.id} has no backend reference")
         client = self.client_for(record) if client is None else client
         self.register_client(client)
-        if BackendCapability.REATTACH not in client.backend.supports:
-            from kkrunner.backends.contracts import UnsupportedCapability
-            raise UnsupportedCapability("This backend does not support reattachment")
         owner = self._claim_client_files(record)
         parts = None
         try:
