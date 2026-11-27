@@ -6,12 +6,14 @@ from kkrunner.files import ArtifactAvailabilityState, FileEntry, FileManifest
 from kkrunner.runs import FailurePhase
 from kkrunner import RunState, RunStore
 from kkrunner.runs.manager import RunManager
+from kkrunner.targets import LocalTarget, SshTarget
 
 
 def _record(tmp_path):
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = manager.new_record(
         remote_directory="/remote",
+        target=SshTarget("cluster"),
         directory=tmp_path,
         files=FileManifest(stdout=FileEntry(local_path=str(tmp_path / "run.out"), availability_state="pending")),
         metadata={"test": {"task": "DOS"}},
@@ -236,3 +238,70 @@ def test_diagnostic_capture_error_preserves_native_outcome(tmp_path, monkeypatch
     assert saved.message == "native outcome"
     assert saved.files.captured_at is None
     assert saved.files.stdout.availability_state == "available"
+
+
+@pytest.mark.parametrize("operation", ("update", "refresh"))
+def test_failed_launch_is_terminal_without_result_collection(tmp_path, monkeypatch, operation):
+    from kkrunner.backends import SupervisedBackend
+    from kkrunner.client import ExecutionClient, SshTarget
+    from kkrunner.runs.base import RunStatus
+
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    client = ExecutionClient(SupervisedBackend, target=SshTarget("cluster"))
+    manager.register_client(client)
+    output = tmp_path / "stale.out"
+    output.write_text("old output")
+    record = manager.new_record(
+        directory=tmp_path, remote_directory="/remote",
+        target=client.target, backend=client.backend_config,
+        files=FileManifest(stdout=FileEntry(str(output), "/remote/stale.out")).initialize_availability(),
+    )
+    record = manager.transition(record, state=RunState.RUNNING,
+                                execution=record.execution.submitted("launch-failed"))
+    status = RunStatus(RunState.FAILED, return_code=127, failure_phase=FailurePhase.LAUNCH,
+                       message="Executable not found", backend_id="launch-failed")
+    monkeypatch.setattr(client, "status", lambda *args: (status,))
+    monkeypatch.setattr(client, "acknowledge", lambda *args: None)
+    monkeypatch.setattr(client, "collect_ended_files",
+                        lambda *args: pytest.fail("No execution artifacts to retrieve"))
+    saved = manager.update(record, status) if operation == "update" else manager.refresh((record,), retrieve_ended=True)[0]
+    assert saved.state == RunState.FAILED
+    assert saved.failure_phase == FailurePhase.LAUNCH
+    assert saved.files.stdout.availability_state == "skipped"
+    assert saved.files.captured_at is None
+    assert not saved.files.output_versions
+    assert output.read_text() == "old output"
+    assert not manager.output_file_is_current(saved)
+    output.unlink()
+    from kkrunner.client.file_access import FileAccess
+    monkeypatch.setattr(FileAccess, "resolve_result_files",
+                        lambda *args: pytest.fail("No failed-launch output to restore"))
+    assert manager.retrieve_result_files(saved) == saved
+
+
+@pytest.mark.parametrize("mode, expected_phase", [
+    ("local", FailurePhase.ARTIFACTS),
+    ("shared", FailurePhase.ARTIFACTS),
+    ("ssh", FailurePhase.DOWNLOAD),
+])
+def test_completion_failure_phase_follows_file_transfer_capability(tmp_path, mode, expected_phase):
+    from kkrunner.files.manifest import FileMapping
+
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    target = LocalTarget() if mode == "local" else SshTarget("cluster")
+    mapping = None if mode == "local" else FileMapping(
+        str(tmp_path), "/work", shared_filesystem=mode == "shared",
+    )
+    files = FileManifest(
+        stdout=FileEntry(str(tmp_path / "stdout"), availability_state="failed",
+                         availability_message="output unavailable"),
+        mapping=mapping,
+    )
+    record = manager.new_record(
+        directory=tmp_path, remote_directory=None if mode == "local" else "/work",
+        target=target, files=files,
+    )
+    saved = manager.complete(record, state=RunState.FINISHED, return_code=0, files=files)
+    assert saved.state == RunState.FAILED
+    assert saved.failure_phase == expected_phase
+    assert saved.message == "output unavailable"

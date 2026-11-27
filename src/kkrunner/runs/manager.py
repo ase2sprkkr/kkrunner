@@ -26,10 +26,11 @@ from kkrunner.runs.base import FailurePhase, RunState, RunStatus
 from kkrunner.runs.conflicts import conflicting_files, submission_conflicts
 from kkrunner.files.availability import capture_result_files, file_is_current, sync_result_files
 from kkrunner.runs.files import RunFiles
+from kkrunner.runs.memory_store import MemoryRunStore
 from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
 from kkrunner.runs.processing import ProcessingPending
 from kkrunner.runs.records import RunRecord
-from kkrunner.runs.states import NO_ARTIFACTS_FAILURES, project_run_state
+from kkrunner.runs.states import NO_ARTIFACTS_FAILURES, NO_EXECUTION_FAILURES, project_run_state
 from kkrunner.runs.stores import resolve_record, store_for
 
 _STATE_RANK = {
@@ -46,6 +47,9 @@ _STATE_RANK = {
     RunState.CANCELLED: 8,
 }
 _UNCHANGED = object()
+
+# Internal, process-wide reservations are not application run history.
+_TEMPORARY_RESERVATIONS = MemoryRunStore()
 
 
 def _now():
@@ -114,7 +118,7 @@ class RunManager:
         self.store = store
         self.conflict_stores = tuple(conflict_stores)
         self.client_pool = client_pool if client_pool is not None else default_client_pool()
-        self._files = RunFiles(store=self.store, client_pool=self.client_pool)
+        self._files = RunFiles(store=self.store)
         self.submitting_grace = float(submitting_grace)
 
     def _store_for(self, record):
@@ -123,11 +127,11 @@ class RunManager:
     def _record_key(self, record):
         return record.key if record.store is not None else (self.store.lock_key, record.id)
 
-    def _reservation_stores(self):
+    def _reservation_stores(self, *additional):
         # Deduplicate disk stores opened through separate objects. The primary
         # store wins, and all managers take locks in the same order.
         stores = {self.store.lock_key: self.store}
-        for store in self.conflict_stores:
+        for store in (_TEMPORARY_RESERVATIONS, *self.conflict_stores, *additional):
             stores.setdefault(store.lock_key, store)
         return tuple(stores[key] for key in sorted(stores))
 
@@ -171,7 +175,7 @@ class RunManager:
             # This is a temporary reservation, not a new project calculation.
             # An unbound project manager can restore any historical record.
             scope = RunManager.new_record(
-                self, project_id=record.project_id,
+                self,
                 directory=execution.directory.local,
                 remote_directory=execution.directory.remote,
                 target=execution.target,
@@ -183,8 +187,7 @@ class RunManager:
                     mapping=mapping,
                 ),
             )
-            scope = replace(scope, store=self._store_for(record))
-            with self._scoped_reservation(scope):
+            with self._scoped_reservation(scope, conflict_stores=(self._store_for(record),)):
                 yield
 
         with self._history_edit(run) as (_, record):
@@ -408,6 +411,7 @@ class RunManager:
                 finished_at=now,
                 message="Stale submission was not found by its execution backend",
                 failure_phase=FailurePhase.SUBMISSION,
+                files=latest.files.skip_pending_artifacts(),
             )
 
         return self._store_for(record).update(record, mark_absent)
@@ -438,15 +442,10 @@ class RunManager:
 
     @contextmanager
     def preprocessing_reservation(self, spec):
-        """Protect save-only preprocessing using a caller-owned memory store.
-
-        This deliberately never creates a record or tombstone on disk.
-        Other stores participate only in conflict detection.
-        """
-        from kkrunner.runs.memory_store import MemoryRunStore
-        if not isinstance(self.store, MemoryRunStore):
-            raise TypeError("Save-only preprocessing requires MemoryRunStore")
-        record = self.new_record(directory=spec.directory, files=FileManifest.from_spec(spec))
+        """Protect save-only preprocessing without creating a history entry."""
+        record = RunManager.new_record(
+            self, directory=spec.directory, files=FileManifest.from_spec(spec),
+        )
         with self._scoped_reservation(record) as reserved:
             yield
             sync_result_files((*reserved.files.output_files, *(
@@ -455,13 +454,14 @@ class RunManager:
             )))
 
     @contextmanager
-    def _scoped_reservation(self, record):
-        """Reserve a synchronous scope without recovering other runs."""
-        store = self._store_for(record)
+    def _scoped_reservation(self, record, *, conflict_stores=()):
+        """Reserve a synchronous scope in the internal store, never in run history."""
+        store = _TEMPORARY_RESERVATIONS
+        record = replace(record, store=store)
         with store.observation_lock(record):
             reserved = self._reserve(record, lambda: store.save(
                 replace(record, state=RunState.PREPROCESSING, updated_at=_now()),
-            ))
+            ), conflict_stores=conflict_stores)
             try:
                 yield reserved
             finally:
@@ -504,12 +504,9 @@ class RunManager:
         reserve = self._reserve_recovering if recover_conflicts else self._reserve
         return reserve(record, activate)
 
-    def _reserve(self, record, activate):
+    def _reserve(self, record, activate, *, conflict_stores=()):
         """Check the footprint and activate a record under the same store locks."""
-        stores = self._reservation_stores()
-        owner = self._store_for(record)
-        if all(store.lock_key != owner.lock_key for store in stores):
-            stores = tuple(sorted((*stores, owner), key=lambda store: store.lock_key))
+        stores = self._reservation_stores(self._store_for(record), *conflict_stores)
         with ExitStack() as locks:
             for store in stores:
                 locks.enter_context(store.submission_lock())
@@ -527,7 +524,8 @@ class RunManager:
             except DuplicateSubmissionError as exc:
                 refreshable = tuple(
                     conflict for conflict in exc.conflicts
-                    if self._record_key(conflict) not in attempted_refresh
+                    if conflict.store is not _TEMPORARY_RESERVATIONS
+                    and self._record_key(conflict) not in attempted_refresh
                     and (
                         conflict.state == RunState.PREPROCESSING
                         or conflict.execution.available and (
@@ -593,10 +591,13 @@ class RunManager:
                 )
             elif execution.submission_key != record.execution.submission_key:
                 raise ValueError("Backend status returned another submission key")
+        files = status.files
+        if phase in NO_EXECUTION_FAILURES:
+            files = (record.files if files is None else files).skip_pending_artifacts()
         return dict(
             state=state,
             execution=execution,
-            files=status.files if status.files is not None else _UNCHANGED,
+            files=files if files is not None else _UNCHANGED,
             return_code=return_code,
             message=status.message,
             failure_phase=phase,
@@ -620,10 +621,11 @@ class RunManager:
         # Supplied execution facts alone cannot publish uncaptured diagnostic
         # or successful output. Keep the reservation until finalization.
         files = status.files if status.files is not None else record.files
+        transfers_files = record.execution.target.transfers_files(shared_filesystem=files.shared_filesystem)
         changes = self._observation_changes(
             record, status,
             files_pending=(
-                (not record.execution.target.is_local and status.files is None)
+                (transfers_files and status.files is None)
                 or files.captured_at is None
                 or (status.state == RunState.FINISHED and bool(files.failed_artifacts))
             ),
@@ -636,10 +638,8 @@ class RunManager:
         record, status = self._current_observation(record, status)
         if status is None:
             return record
-        if (
-            (record.execution.target.is_local or record.files.shared_filesystem)
-            and status.state.is_terminal and status.files is None
-        ):
+        transfers_files = record.execution.target.transfers_files(shared_filesystem=record.files.shared_filesystem)
+        if not transfers_files and status.state.is_terminal and status.files is None:
             # Backend status contains execution facts only. The client-side
             # manifest projection owns streams and application artifacts.
             from kkrunner.files.availability import local_manifest
@@ -647,7 +647,7 @@ class RunManager:
         if (
             retrieve_ended
             and BackendCapability.INDEPENDENT_OUTCOME not in record.execution.backend.supports
-            and not record.execution.target.is_local
+            and transfers_files
             and (status.state == RunState.CANCELLED or (
                 status.state == RunState.FINISHED and status.return_code is None
             ))
@@ -672,7 +672,7 @@ class RunManager:
             status = replace(status, files=files)
         changes = self._observation_changes(
             record, status,
-            files_pending=not record.execution.target.is_local and status.files is None,
+            files_pending=transfers_files and status.files is None,
         )
         if changes["state"] == RunState.UNKNOWN:
             # Uncertainty must not replace a more recent observation or cause
@@ -706,6 +706,9 @@ class RunManager:
         state = RunState(state)
         phase = _failure_phase(failure_phase)
         result_files = self._merged_result_files(record, files)
+        if phase in NO_EXECUTION_FAILURES:
+            result_files = result_files.skip_pending_artifacts()
+            artifacts_available = False
 
         if result_files.failed_artifacts and (state == RunState.FINISHED or phase == FailurePhase.POSTPROCESSING):
             artifacts_available = False
@@ -714,7 +717,7 @@ class RunManager:
             state = RunState.FAILED
             phase = (
                 FailurePhase.DOWNLOAD
-                if record.execution.directory.remote is not None and not result_files.shared_filesystem
+                if record.execution.target.transfers_files(shared_filesystem=result_files.shared_filesystem)
                 else FailurePhase.ARTIFACTS
             )
             message = result_files.availability_message or message

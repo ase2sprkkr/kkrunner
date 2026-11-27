@@ -13,8 +13,10 @@ from kkrunner.client.file_session import FileSession
 from kkrunner.runs.base import ExecutionSpec, FailurePhase, RunState, SubmissionNotStarted
 from kkrunner.runs.run import Run
 
+from .transfer_helpers import LoopbackFileTransfer
 
-class _OperationLoopbackTransport(LocalTarget):
+
+class _OperationLoopbackTransport(LoopbackFileTransfer):
     """Local subprocess and file transport viewed as a remote SSH target."""
 
     host = "loopback"
@@ -536,7 +538,7 @@ def test_remote_directory_mapping(tmp_path, root_mode, remote_root, expected):
     else:
         local = Path.home() / "calculations" / "Fe"
         launch = StagingSpec() if remote_root is None else StagingSpec(remote_root=remote_root)
-    context = FileContext(endpoint, launch)
+    context = FileContext(endpoint.target, launch)
     mapped = asyncio.run(context.map_directory(local))
     assert mapped == expected
 
@@ -544,7 +546,7 @@ def test_remote_directory_mapping(tmp_path, root_mode, remote_root, expected):
 def test_remote_directory_mapping_rejects_path_outside_local_root(tmp_path):
     local_root = tmp_path / "local"
     endpoint = _executor()
-    context = FileContext(endpoint, StagingSpec(local_root=local_root, remote_root="/scratch/tester"))
+    context = FileContext(endpoint.target, StagingSpec(local_root=local_root, remote_root="/scratch/tester"))
     with pytest.raises(ValueError, match="outside mapped root"):
         asyncio.run(context.map_directory(tmp_path / "elsewhere"))
 
@@ -699,6 +701,11 @@ def test_remote_directory_input_policy(tmp_path, policy, remote_value, expected,
             super().__init__()
             self.directory_uploads = []
 
+        async def query_files(self, sources, *, root=None, digest=False):
+            if policy == "always":
+                assert remote not in map(Path, sources), "ALWAYS does not inspect the destination before upload"
+            return await super().query_files(sources, root=root, digest=digest)
+
         async def put_directory(self, source, destination):
             self.directory_uploads.append((Path(source), Path(destination)))
             await super().put_directory(source, destination)
@@ -764,3 +771,142 @@ def test_remote_directory_cache_policy(tmp_path, policy, modify, expected, trans
     assert (local / "obsolete").exists() is not transfer
     remote = remote_root / "calculation/cache-tree"
     assert transport.directory_downloads == ([(remote, local)] if transfer else [])
+
+
+@pytest.mark.parametrize("policy", (FileSyncPolicy.ALWAYS, FileSyncPolicy.MISSING))
+def test_existence_based_staging_only_hashes_final_target_inputs(tmp_path, monkeypatch, policy):
+    from kkrunner.client import file_session
+    from kkrunner.files.versions import file_digest
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    names = ("input", "part-1.dat", "part-2.dat")
+    for name in names:
+        (local / name).write_text("new " + name)
+    for name in names[:2]:
+        (remote / name).write_text("old " + name)
+
+    class Target(_OperationLoopbackTransport):
+        def __init__(self):
+            super().__init__()
+            self.queries = []
+            self.uploads = []
+
+        async def query_files(self, sources, *, root=None, digest=False):
+            self.queries.append((tuple(sources), digest, tuple(self.uploads)))
+            return await super().query_files(sources, root=root, digest=digest)
+
+        async def put_file(self, source, destination):
+            await super().put_file(source, destination)
+            self.uploads.append(Path(destination).name)
+
+    target = Target()
+    client = _executor(target)
+    spec = ExecutionSpec(
+        argv=("unused",), directory=local, input_file="input",
+        input_files=("part-*.dat",),
+        staging=_launch(local, remote, input_files=policy),
+    )
+
+    def unexpected_hash(*args, **kwargs):
+        pytest.fail("Existence-based input staging must not hash local files")
+
+    monkeypatch.setattr(file_session, "file_digest", unexpected_hash)
+    session = client.file_session(spec)
+    try:
+        session.prepare_submission()
+        expected_uploads = set(names if policy == FileSyncPolicy.ALWAYS else names[2:])
+        assert set(target.uploads) == expected_uploads
+        hashed = [(sources, uploads) for sources, digest, uploads in target.queries if digest]
+        assert len(hashed) == 1
+        sources, uploads = hashed[0]
+        assert set(map(Path, sources)) == {remote / name for name in names}
+        assert set(uploads) == expected_uploads
+        if policy == FileSyncPolicy.ALWAYS:
+            assert len(target.queries) == 1
+        for name in names:
+            version = session.files.input_version(local / name)
+            expected = "new " if name in expected_uploads else "old "
+            assert (remote / name).read_text() == expected + name
+            assert version.digest == file_digest(remote / name)
+    finally:
+        session.close()
+
+
+def test_always_output_sync_does_not_hash_before_transfer(tmp_path, monkeypatch):
+    from kkrunner.client import file_session
+    from kkrunner.files.versions import file_digest
+    from kkrunner.runs.base import RunStatus
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+
+    class Target(_OperationLoopbackTransport):
+        async def query_files(self, sources, *, root=None, digest=False):
+            assert not digest, "ALWAYS does not compare output digests"
+            return await super().query_files(sources, root=root, digest=digest)
+
+    client = _executor(Target())
+    spec = ExecutionSpec(
+        argv=("unused",), directory=local, output_files=("exact.dat", "part-*.dat"),
+        staging=_launch(local, remote, output_files=FileSyncPolicy.ALWAYS),
+    )
+    session = client.file_session(spec)
+    try:
+        session.prepare_submission()
+        for name in ("exact.dat", "part-1.dat", "part-2.dat"):
+            (local / name).write_text("old")
+            (remote / name).write_text("new " + name)
+
+        def unexpected_hash(*args, **kwargs):
+            pytest.fail("ALWAYS output staging must not compare local contents")
+
+        monkeypatch.setattr(file_session, "file_digest", unexpected_hash)
+        files = session.finalize(RunStatus(RunState.FINISHED, return_code=0))
+        assert {version.path.name for version in files.output_versions} == {
+            "exact.dat", "part-1.dat", "part-2.dat",
+        }
+        for version in files.output_versions:
+            assert version.path.read_text() == "new " + version.path.name
+            assert version.digest == file_digest(version.path)
+    finally:
+        session.close()
+
+
+def test_run_uses_resolved_mapping_through_finalization(tmp_path):
+    from kkrunner.runs.base import RunStatus
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+
+    class Target(_OperationLoopbackTransport):
+        async def home_directory(self):
+            assert not home_queries, "The run already has a resolved mapping"
+            home_queries.append(True)
+            return str(remote)
+
+    home_queries = []
+    client = _executor(Target())
+    spec = ExecutionSpec(
+        argv=("unused",), directory=local,
+        output_files=("result-*.dat",), cache_files=("cache-*.dat",),
+        staging=StagingSpec(local_root=local, output_sync="always"),
+    )
+    session = client.file_session(spec)
+    try:
+        directory, manifest = session.submission_footprint()
+        assert directory.target == str(remote)
+        assert manifest.mapping.remote_root == str(remote)
+        session.prepare_submission()
+        (remote / "result-one.dat").write_text("result")
+        (remote / "cache-one.dat").write_text("cache")
+        files = session.finalize(RunStatus(RunState.FINISHED, return_code=0))
+        assert (local / "result-one.dat").read_text() == "result"
+        assert (local / "cache-one.dat").read_text() == "cache"
+        assert {version.path.name for version in files.output_versions} == {"result-one.dat"}
+        assert {version.path.name for version in files.cache_versions} == {"cache-one.dat"}
+    finally:
+        session.close()

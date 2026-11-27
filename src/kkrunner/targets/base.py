@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import subprocess
 from dataclasses import asdict
 from pathlib import Path
@@ -14,15 +15,21 @@ class Target:
     """Run commands and move files on one target machine.
 
     Target operations are asynchronous because remote execution is mostly
-    I/O. ``put_file()`` and ``get_file()`` are exact one-file primitives.
+    I/O. Only targets supporting file transfer implement the transfer methods.
+    ``put_file()`` and ``get_file()`` are exact one-file primitives.
     ``put_files()`` and ``get_files()`` accept exact relative paths or explicit
     source/destination pairs, with separate roots for the two filesystems.
     Pattern expansion belongs to the caller.
     """
 
     is_local = False
+    supports_file_transfer = False
     available = True
     host: str | None
+
+    def transfers_files(self, *, shared_filesystem=False):
+        """Whether the workspace requires a separate target file copy."""
+        return self.supports_file_transfer and not shared_filesystem
 
     def close(self):
         """Release transport resources, if any."""
@@ -46,6 +53,16 @@ class Target:
 
     async def run(self, argv, *, cwd=None, input=None, check=True):
         raise NotImplementedError
+
+    async def home_directory(self):
+        """Return the absolute home directory on this target."""
+        if self.is_local:
+            return str(Path.home())
+        result = await self.run(("sh", "-c", 'printf "%s" "$HOME"'))
+        home = result.stdout.decode("utf8").strip()
+        if not home or not posixpath.isabs(home):
+            raise RuntimeError("Could not determine absolute remote home directory")
+        return posixpath.normpath(home)
 
     async def call(self, operation: Operation, *args, **kwargs):
         """Run one context-independent operation and return its JSON result."""

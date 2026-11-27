@@ -3,35 +3,9 @@ import asyncio
 import pytest
 
 from kkrunner.files.manifest import FileSyncPolicy
-from kkrunner.targets import LocalTarget
 from kkrunner.runs.base import SubmissionNotStarted
 
 from .test_remote import _processed_run, _text_run
-
-
-def test_local_transport_put_files_preserves_exact_relative_paths(tmp_path):
-    source = tmp_path / "source"
-    destination = tmp_path / "destination"
-    (source / "a").mkdir(parents=True)
-    (source / "b").mkdir()
-    (source / "a" / "one.dat").write_text("one")
-    (source / "b" / "two.dat").write_text("two")
-    (source / "a" / "ignored.txt").write_text("ignored")
-    asyncio.run(LocalTarget().put_files(("a/one.dat", "b/two.dat"), source, destination))
-    assert (destination / "a" / "one.dat").read_text() == "one"
-    assert (destination / "b" / "two.dat").read_text() == "two"
-    assert not (destination / "a" / "ignored.txt").exists()
-
-
-def test_local_transport_get_files_accepts_exact_relative_pairs(tmp_path):
-    source = tmp_path / "source"
-    destination = tmp_path / "destination"
-    (source / "nested").mkdir(parents=True)
-    (source / "nested" / "one.out").write_text("one")
-    (source / "nested" / "two.out").write_text("two")
-    asyncio.run(LocalTarget().get_files(("nested/one.out", ("nested/two.out", "renamed.out")), source, destination))
-    assert (destination / "nested" / "one.out").read_text() == "one"
-    assert (destination / "renamed.out").read_text() == "two"
 
 
 def test_remote_executor_expands_input_wildcards(tmp_path):
@@ -171,38 +145,6 @@ def test_remote_executor_tolerates_unmatched_optional_cache_wildcard(tmp_path):
     assert result.output == b"done\n"
     assert not tuple(workdir.glob("not-present-*.pot"))
     assert not tuple((remote_root / "calculation").glob("not-present-*.pot"))
-
-
-def test_local_transfer_batches_use_their_directional_file_primitives(tmp_path):
-    source = tmp_path / "source"
-    dest = tmp_path / "dest"
-    (source / "nested").mkdir(parents=True)
-    (source / "nested" / "result.dat").write_text("data")
-
-    class TracedTransport(LocalTarget):
-        def __init__(self):
-            self.operations = []
-
-        async def put_file(self, src, dst):
-            self.operations.append("put")
-            await super().put_file(src, dst)
-
-        async def get_file(self, src, dst):
-            self.operations.append("get")
-            await super().get_file(src, dst)
-
-    transport = TracedTransport()
-
-    async def check():
-        await transport.put_files("nested/result.dat", source, dest)
-        assert transport.operations == ["put"]
-        transport.operations.clear()
-        await transport.get_files("nested/result.dat", source, dest)
-        assert transport.operations == ["get"]
-        assert (dest / "nested" / "result.dat").read_text() == "data"
-
-    asyncio.run(check())
-    assert (dest / "nested" / "result.dat").read_text() == "data"
 
 
 def test_overlapping_exact_and_wildcard_caches_are_transferred_once(tmp_path):
@@ -387,3 +329,50 @@ def test_never_policy_does_not_claim_missing_wildcard_copies_are_available(tmp_p
     assert not (workdir / "result-a.dat").exists()
     assert transport.downloads == []
     assert all(entry.availability_state == "skipped" for entry in runner.files.outputs)
+
+
+def test_retry_does_not_publish_disappeared_wildcard_child(tmp_path):
+    from kkrunner import ExecutionSpec, RunState
+    from kkrunner.client import StagingSpec
+    from kkrunner.client.file_context import FileContext
+    from kkrunner.client.file_session import FileSession
+    from kkrunner.files.manifest import FileEntry, FileManifest, FileMapping
+    from kkrunner.runs.base import RunStatus
+
+    from .test_remote import _OperationLoopbackTransport
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    pattern = local / "result-*.dat"
+    stale = local / "result-old.dat"
+    stale.write_text("unrelated old local data")
+    (remote / "result-new.dat").write_text("current result")
+
+    # A previous attempt discovered the old child but failed to retrieve
+    # it. Retrying resets its failed availability to pending; the remote
+    # child is now gone while another member of the pattern remains.
+    files = FileManifest(
+        outputs=(
+            FileEntry(str(pattern), str(remote / pattern.name)),
+            FileEntry(str(stale), str(remote / stale.name), source_pattern=str(pattern)),
+        ),
+        mapping=FileMapping(str(local), str(remote)),
+    ).initialize_availability()
+    staging = StagingSpec.from_mapping(files.mapping)
+    context = FileContext(_OperationLoopbackTransport(), staging)
+    session = FileSession(
+        context, ExecutionSpec(argv=None, directory=local, staging=staging),
+        files=files, remote_directory=str(remote),
+    )
+    try:
+        final = session.finalize(RunStatus(RunState.FINISHED, return_code=0))
+        artifacts = {entry.local_path: entry for entry in final.outputs}
+        assert artifacts[str(stale)].availability_state == "skipped"
+        assert artifacts[str(pattern)].availability_state == "available"
+        assert artifacts[str(local / "result-new.dat")].availability_state == "available"
+        assert {version.path.name for version in final.output_versions} == {"result-new.dat"}
+        assert stale.read_text() == "unrelated old local data"
+        assert (local / "result-new.dat").read_text() == "current result"
+    finally:
+        session.close()

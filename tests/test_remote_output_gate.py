@@ -18,8 +18,10 @@ from kkrunner.targets import LocalTarget
 from kkrunner.files.manifest import FileEntry, FileManifest, FileSyncPolicy
 from kkrunner.runs.base import FailurePhase
 
+from .transfer_helpers import LoopbackFileTransfer
 
-class _Transport(LocalTarget):
+
+class _Transport(LoopbackFileTransfer):
     """Remote-like observation over real local files, with no SSH daemon."""
 
     is_local = False
@@ -63,7 +65,7 @@ class _Transport(LocalTarget):
 def _session(tmp_path, transport, spec, *, files=None):
     client = ExecutionClient(SupervisedBackend, target=transport)
     context = FileContext(
-        client, StagingSpec(local_root=tmp_path, remote_root=tmp_path,
+        client.target, StagingSpec(local_root=tmp_path, remote_root=tmp_path,
                             output_sync=FileSyncPolicy.CHANGED),
     )
     return client, FileSession(
@@ -91,7 +93,11 @@ def _run(tmp_path, state=RunState.FINISHED):
 def test_terminal_backend_state_triggers_file_synchronization(tmp_path):
     run, transport, destination = _run(tmp_path)
     run.start()
-    assert run.wait().return_code == 0
+    outcome = run.wait()
+    assert outcome.return_code == 0
+    assert outcome.output_file == str(destination)
+    assert outcome.input_file is None
+    assert outcome.error_file is None
     assert run.state == RunState.FINISHED
     assert destination.read_bytes() == b"streamed\n"
     assert run.files.availability_state == "available"
@@ -136,6 +142,20 @@ def test_diagnostic_transfer_error_preserves_backend_outcome(tmp_path, state, ex
         run.wait()
         assert run.state == state
     assert run.failure_phase == expected_phase
+    assert run.files.stdout.availability_state == "failed"
+    assert run.files.stdout.availability_message == "download unavailable"
+
+
+def test_file_finalization_owns_pending_artifact_failures(tmp_path):
+    from kkrunner.runs.base import RunStatus
+
+    run, _, destination = _run(tmp_path)
+    session = run._file_session
+    (tmp_path / "authoritative.out").unlink()
+    with pytest.raises(FileNotFoundError, match="was not created"):
+        session.finalize(RunStatus(RunState.FINISHED, return_code=0))
+    assert session.files.stdout.availability_state == "failed"
+    assert destination.read_bytes() == b"old local output"
 
 
 @pytest.mark.parametrize("kind", ("follow", "status"))
@@ -188,3 +208,36 @@ def test_untracked_refresh_after_observation_loss_reports_pending_download(tmp_p
     assert run.return_code == (0 if terminal == RunState.FINISHED else 17 if terminal == RunState.FAILED else None)
     assert run.refresh() == RunState.DOWNLOADING
     assert transport.follow_calls == 1
+
+
+@pytest.mark.parametrize("storage", ("local", "remote", "shared"))
+@pytest.mark.parametrize("phase", (FailurePhase.LAUNCH, FailurePhase.SUBMISSION))
+def test_no_execution_does_not_finalize_stale_outputs(tmp_path, storage, phase, monkeypatch):
+    from kkrunner.runs.base import RunStatus
+
+    local = tmp_path / "local"
+    remote = tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    for path in (local / "out", local / "result.dat", remote / "out", remote / "result.dat"):
+        path.write_text("not produced by this run")
+    spec = ExecutionSpec(
+        argv=(), directory=local, output_file="out", output_files=("result.dat",),
+    )
+    client = ExecutionClient(target=LocalTarget() if storage == "local" else _Transport())
+    context = FileContext(client.target, StagingSpec(
+        local_root=local, remote_root=remote, shared_filesystem=storage == "shared",
+    ))
+    files = asyncio.run(context.map_manifest(FileManifest.from_spec(spec))).initialize_availability()
+    session = FileSession(context, spec, files=files)
+
+    async def unexpected_transfer(*args, **kwargs):
+        pytest.fail("A failed launch must not synchronize result files")
+
+    monkeypatch.setattr(session, "_synchronize", unexpected_transfer)
+    final = session.finalize(RunStatus(RunState.FAILED, return_code=127, failure_phase=phase))
+    assert final.captured_at is None
+    assert not final.output_versions
+    assert not final.cache_versions
+    assert all(entry.availability_state == "skipped" for entry in final.artifacts)
+    assert (local / "result.dat").read_text() == "not produced by this run"
