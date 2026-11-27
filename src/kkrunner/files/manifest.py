@@ -146,6 +146,8 @@ class FileManifest:
     captured_at: Optional[str] = None
     stdin: Optional[FileEntry] = None
     cache_versions: tuple[FileVersion, ...] = ()
+    # None: not attempted; True: complete membership frozen; False: discovery failed.
+    remote_patterns_resolved: Optional[bool] = None
 
     @classmethod
     def from_spec(cls, spec):
@@ -269,13 +271,27 @@ class FileManifest:
         return self.mapping is not None and self.mapping.shared_filesystem
 
     def output_excluded(self, path, *, remote=False):
-        """Whether a concrete path is excluded from wildcard output collection."""
-        from kkrunner.files.paths import path_matches
-        return any(
-            not entry.collect and declared is not None and path_matches(path, declared)
-            for entry in self.outputs
-            for declared in (entry.remote_path if remote else entry.local_path,)
+        """Exclude input/cache namespaces and uncollected outputs from output globs."""
+        import os
+        from kkrunner.files.paths import declaration_paths, path_matches
+
+        if not remote:
+            path = os.path.realpath(path)
+        entries = (
+            *self.input_entries, *(cache.file for cache in self.caches),
+            *(entry for entry in self.outputs if not entry.collect),
         )
+        for entry in entries:
+            declared = entry.remote_path if remote else entry.local_path
+            if declared is None:
+                continue
+            if not remote:
+                declared = os.path.realpath(declared)
+            directory = entry.kind == "directory"
+            if any(path_matches(path, pattern, include_hidden=directory)
+                   for pattern in declaration_paths(declared, directory=directory)):
+                return True
+        return False
 
     @property
     def artifacts(self):
@@ -333,6 +349,15 @@ class FileManifest:
         return self._map_artifacts(
             lambda item: replace(item, availability_state="skipped", availability_message=None)
             if item.availability_state in (None, "pending") else item
+        )
+
+    def retry_failed_artifacts(self):
+        """Reopen failed transfers without retracting published artifacts."""
+        if self.remote_patterns_resolved is False:
+            return self  # A failed discovery is not a retryable transfer.
+        return self._map_artifacts(
+            lambda item: replace(item, availability_state="pending", availability_message=None)
+            if item.availability_state == "failed" else item
         )
 
     def fail_pending_artifacts(self, message):

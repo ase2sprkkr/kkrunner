@@ -265,6 +265,10 @@ class RunManager:
             # Immutable historical evidence: an old runner must not replace
             # the captured digests with its uncaptured in-memory manifest.
             return current
+        if current.remote_patterns_resolved is not None and requested.remote_patterns_resolved is None:
+            # Backend observations may carry the pre-discovery manifest.
+            # They cannot discard an already decided result file set.
+            return current
         if current.input_versions:
             return replace(requested, input_versions=current.input_versions)
         return requested
@@ -490,19 +494,15 @@ class RunManager:
             raise ValueError("Cannot reserve a record owned by another store")
         record = replace(record, store=self.store)
 
-        def activate():
-            try:
-                existing = self.store.get(record.id)
-            except FileNotFoundError:
-                existing = None
-            if existing is not None and (existing != record or existing.state != RunState.NEW):
+        state = RunState.PREPROCESSING if preprocessing else RunState.SUBMITTING
+
+        def activate(latest):
+            if latest != record or latest.state != RunState.NEW:
                 raise ValueError(f"Run id {record.id!r} already exists; use attach()")
-            return self.transition(
-                record, state=RunState.PREPROCESSING if preprocessing else RunState.SUBMITTING,
-            )
+            return replace(latest, state=state, updated_at=_now())
 
         reserve = self._reserve_recovering if recover_conflicts else self._reserve
-        return reserve(record, activate)
+        return reserve(record, lambda: self.store.update(record, activate))
 
     def _reserve(self, record, activate, *, conflict_stores=()):
         """Check the footprint and activate a record under the same store locks."""
@@ -656,19 +656,28 @@ class RunManager:
             # No live client owns finalization. A liveness-only status/follow cannot
             # recover cancellation on a later observation, so collect any
             # diagnostics now, under the same ownership as completion.
-            try:
-                files = self.client_for(record).collect_ended_files(record, status)
-            except (OSError, RuntimeError, ValueError, SubprocessError) as exc:
+            from kkrunner.client.file_access import FileAccess
+            files, error = FileAccess(record.execution.target).collect_ended_files(
+                record, status, on_resolved=lambda manifest: self.transition(
+                    record, state=RunState.DOWNLOADING, files=manifest,
+                ),
+            )
+            if error is not None:
+                if status.state != RunState.CANCELLED and files.remote_patterns_resolved is False:
+                    return self.transition(
+                        record, state=RunState.FAILED, files=files,
+                        failure_phase=FailurePhase.DOWNLOAD, message=str(error),
+                    )
                 if status.state != RunState.CANCELLED:
                     return self.transition(
-                        record, state=RunState.DOWNLOADING,
-                        message=f"Execution ended; output retrieval pending: {exc}",
+                        record, state=RunState.DOWNLOADING, files=files,
+                        message=f"Execution ended; output retrieval pending: {error}",
                     )
                 # As in Run._finish(), diagnostic transfer failure cannot
                 # change a confirmed cancelled execution into another outcome.
-                message = f"Execution cancelled; output retrieval failed: {exc}"
-                files = record.files.fail_pending_artifacts(message)
-                status = replace(status, message=message)
+                status = replace(status, message=f"Execution cancelled; output retrieval failed: {error}")
+            elif status.state == RunState.FINISHED and status.message is None:
+                status = replace(status, message="Process ended; exit code unavailable")
             status = replace(status, files=files)
         changes = self._observation_changes(
             record, status,
@@ -773,19 +782,11 @@ class RunManager:
                 or latest.files.captured_at is not None
             ):
                 raise ValueError("Only failed downloads of successful backend jobs can be retried")
+            if latest.files.remote_patterns_resolved is False:
+                raise ValueError("Remote result pattern discovery failed; there is no download plan to retry")
             # Keep already transferred artifacts and all bytes on disk.
             # Only failed transfers become eligible for a fresh attempt.
-            files = latest.files._map_artifacts(
-                lambda item: (
-                    replace(
-                        item,
-                        availability_state="pending",
-                        availability_message=None,
-                    )
-                    if item.availability_state == "failed"
-                    else item
-                )
-            )
+            files = latest.files.retry_failed_artifacts()
             return replace(
                 latest,
                 state=RunState.DOWNLOADING,
@@ -913,7 +914,8 @@ class RunManager:
         if (not record.state.is_terminal or record.execution.backend_id is None
                 or BackendCapability.ACKNOWLEDGE not in record.execution.backend.supports):
             return False
-        if record.failure_phase == FailurePhase.DOWNLOAD and record.return_code == 0:
+        if (record.failure_phase == FailurePhase.DOWNLOAD and record.return_code == 0
+                and record.files.remote_patterns_resolved is not False):
             # Retry will reattach to download preserved output. Retain the
             # terminal backend receipt until that end-to-end attempt settles.
             return False

@@ -19,7 +19,9 @@ class Target:
     ``put_file()`` and ``get_file()`` are exact one-file primitives.
     ``put_files()`` and ``get_files()`` accept exact relative paths or explicit
     source/destination pairs, with separate roots for the two filesystems.
-    Pattern expansion belongs to the caller.
+    Pattern expansion belongs to the caller. Filesystem and transport I/O
+    failures raise OSError (including its specific filesystem subclasses);
+    raw command execution via run() retains its subprocess contract.
     """
 
     is_local = False
@@ -40,8 +42,8 @@ class Target:
         return asdict(require_persistable_target(self))
 
     async def open_call(self, operation, request, on_output, *, local_io=None, use_stdin=True,
-                        tail_paths=None, observe_only=False):
-        """Open an invocation; local I/O and file tails are explicitly requested.
+                        observe_only=False, output=True):
+        """Open an invocation with explicitly requested local I/O and output.
 
         An observation-only invocation has no in-band cancellation commands;
         closing its connection releases the observation.
