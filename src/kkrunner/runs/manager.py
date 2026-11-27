@@ -29,6 +29,7 @@ from kkrunner.runs.files import RunFiles
 from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
 from kkrunner.runs.processing import ProcessingPending
 from kkrunner.runs.records import RunRecord
+from kkrunner.runs.states import NO_ARTIFACTS_FAILURES, project_run_state
 from kkrunner.runs.stores import resolve_record, store_for
 
 _STATE_RANK = {
@@ -37,21 +38,14 @@ _STATE_RANK = {
     RunState.SUBMITTING: 2,
     RunState.QUEUED: 3,
     RunState.RUNNING: 4,
-    RunState.DOWNLOADING: 5,
-    RunState.POSTPROCESSING: 6,
-    RunState.FINISHED: 7,
-    RunState.FAILED: 7,
-    RunState.CANCELLED: 7,
+    RunState.FINISHING: 5,
+    RunState.DOWNLOADING: 6,
+    RunState.POSTPROCESSING: 7,
+    RunState.FINISHED: 8,
+    RunState.FAILED: 8,
+    RunState.CANCELLED: 8,
 }
 _UNCHANGED = object()
-_NO_ARTIFACTS_FAILURES = {
-    FailurePhase.PREPROCESSING,
-    FailurePhase.SUBMISSION,
-    FailurePhase.LAUNCH,
-    FailurePhase.OUTPUT,
-    FailurePhase.ARTIFACTS,
-    FailurePhase.DOWNLOAD,
-}
 
 
 def _now():
@@ -250,7 +244,7 @@ class RunManager:
             return latest.state
         if requested == RunState.UNKNOWN:
             # Uncertainty cannot retract confirmed execution completion.
-            if latest.state in (RunState.POSTPROCESSING, RunState.DOWNLOADING):
+            if latest.state in (RunState.DOWNLOADING, RunState.POSTPROCESSING):
                 return latest.state
             return requested
         if latest.state == RunState.UNKNOWN:
@@ -303,6 +297,9 @@ class RunManager:
                 # An independent refresh has superseded this observation.
                 return latest
             final_locked = latest.state.is_terminal
+            if final_locked and state is not None and not RunState(state).is_terminal:
+                # A stale progress update cannot refine a published outcome.
+                return latest
             now = _now()
             merged_state = self._merged_state(
                 latest, state, return_code=return_code if type(return_code) is int else None,
@@ -395,6 +392,7 @@ class RunManager:
             # Persist identity and stream paths before asking the backend for
             # status. A failed observation must not lose the recovered identity.
             attached = self.transition(record, execution=execution, files=files)
+            self._acknowledge_submission(attached, client=client)
             return self._record_observation(
                 attached,
                 client.status(JobAttachment(attached.execution, attached.files))[0],
@@ -553,21 +551,17 @@ class RunManager:
             attempted_refresh.update(self._record_key(conflict) for conflict in refreshable)
             self.refresh(refreshable)
 
-    @staticmethod
-    def _observed_run_state(record, status):
-        from kkrunner.runs.states import project_run_state
-        return project_run_state(status.state,
-                                 files_pending=not record.execution.target.is_local and status.files is None,
-                                 processing_pending=record.processing_required and status.return_code == 0,
-                                 failure_phase=status.failure_phase)
-
     def _apply_observation(self, record, status, operation, **kwargs):
         # A native exit is not client completion while a Run is observing it.
         if not status.state.is_terminal:
             return operation(record, status, **kwargs)
         owner = self._store_for(record).observation_lock(record)
         if not owner.acquire(blocking=False):
-            return resolve_record(record, self.store)
+            # A terminal backend receipt proves the producer is done even
+            # when the existing observer still owns client finalization.
+            return self.transition(
+                record, state=RunState.FINISHING, expected_updated_at=record.updated_at,
+            )
         try:
             return operation(record, status, **kwargs)
         finally:
@@ -587,10 +581,14 @@ class RunManager:
             )
         return status
 
-    def _observation_changes(self, record, status):
+    def _observation_changes(self, record, status, *, files_pending):
         phase = _failure_phase(status.failure_phase)
         return_code = status.return_code
-        state = self._observed_run_state(record, status)
+        state = project_run_state(
+            status.state, files_pending=files_pending,
+            processing_pending=record.processing_required and return_code == 0,
+            failure_phase=phase,
+        )
         execution = status.execution
         if execution is None and status.backend_id is not None:
             execution = record.execution.submitted(status.backend_id)
@@ -627,12 +625,17 @@ class RunManager:
         record, status = self._current_observation(record, status)
         if status is None:
             return record
-        changes = self._observation_changes(record, status)
-        if changes["state"] in (RunState.FINISHED, RunState.POSTPROCESSING):
-            # Keep the reservation until completion has captured the artifacts.
-            files = status.files if status.files is not None else record.files
-            if files.captured_at is None or files.failed_artifacts:
-                changes["state"] = RunState.DOWNLOADING
+        # Supplied execution facts alone cannot publish uncaptured diagnostic
+        # or successful output. Keep the reservation until finalization.
+        files = status.files if status.files is not None else record.files
+        changes = self._observation_changes(
+            record, status,
+            files_pending=(
+                (not record.execution.target.is_local and status.files is None)
+                or files.captured_at is None
+                or (status.state == RunState.FINISHED and bool(files.failed_artifacts))
+            ),
+        )
         return self.transition(record, **changes)
 
     def _record_observation(self, record, status, *, retrieve_ended=False):
@@ -672,13 +675,13 @@ class RunManager:
                 # As in Run._finish(), diagnostic transfer failure cannot
                 # change a confirmed cancelled execution into another outcome.
                 message = f"Execution cancelled; output retrieval failed: {exc}"
-                files = record.files._map_artifacts(
-                    lambda item: replace(item, availability_state="failed", availability_message=message)
-                    if item.availability_state in (None, "pending") else item
-                )
+                files = record.files.fail_pending_artifacts(message)
                 status = replace(status, message=message)
             status = replace(status, files=files)
-        changes = self._observation_changes(record, status)
+        changes = self._observation_changes(
+            record, status,
+            files_pending=not record.execution.target.is_local and status.files is None,
+        )
         if changes["state"] == RunState.UNKNOWN:
             # Uncertainty must not replace a more recent observation or cause
             # further receipt requests over a possibly unavailable transport.
@@ -686,14 +689,13 @@ class RunManager:
         if changes["state"] in (RunState.FINISHED, RunState.POSTPROCESSING) or (
             status.state.is_terminal and changes["state"].is_terminal
             and status.files is not None
-            and changes["failure_phase"] not in _NO_ARTIFACTS_FAILURES
+            and changes["failure_phase"] not in NO_ARTIFACTS_FAILURES
         ):
             changes["files"] = status.files if status.files is not None else record.files
             updated = self.complete(record, **changes, artifacts_available=True)
         else:
             updated = self.transition(record, **changes)
             self._acknowledge_result(updated)
-        self._acknowledge_submission(updated)
         return updated
 
     def completion_fields(
@@ -735,17 +737,7 @@ class RunManager:
                     state = RunState.FAILED
                     phase = FailurePhase.ARTIFACTS
                     message = capture_error
-                result_files = result_files._map_artifacts(
-                    lambda item: (
-                        replace(
-                            item,
-                            availability_state="failed",
-                            availability_message=capture_error,
-                        )
-                        if item.availability_state in (None, "pending")
-                        else item
-                    )
-                )
+                result_files = result_files.fail_pending_artifacts(capture_error)
 
         if (
             result_files is not None
@@ -947,12 +939,16 @@ class RunManager:
             return True
 
     def reconcile_acknowledgements(self, *, on_error=None):
-        """Retry idempotent result ACKs for durable terminal records."""
+        """Explicitly retry receipt ACKs; return IDs with acknowledged outcomes."""
         options = {} if on_error is None else {"on_error": on_error}
-        return tuple(
-            record.id for record in self.store.runs(active=False, **options)
-            if self._acknowledge_result(record)
-        )
+        acknowledged = []
+        for record in self.store.runs(**options):
+            if not record.execution.available:
+                continue
+            self._acknowledge_submission(record)
+            if record.state.is_terminal and self._acknowledge_result(record):
+                acknowledged.append(record.id)
+        return tuple(acknowledged)
 
     def _acknowledge_submission(self, record, *, client=None):
         """Discard the submission receipt only after RunStore is durable."""
@@ -964,14 +960,12 @@ class RunManager:
                 client = self.client_for(record)
             client.acknowledge_submission(record)
         except (OSError, SubprocessError, RuntimeError):
-            # The receipt remains recoverable until a subsequent refresh.
+            # Explicit receipt reconciliation can retry this cleanup.
             pass
 
     def refresh(self, records=None, *, on_error=None, retrieve_ended=False):
         """Refresh statuses; opt in to retrieving ended, unobserved remote output."""
 
-        if records is None:
-            self.reconcile_acknowledgements(on_error=on_error)
         options = {} if on_error is None else {"on_error": on_error}
         records = tuple(self.store.runs(active=True, **options) if records is None else records)
         current = {self._record_key(record): record for record in records}
@@ -1006,37 +1000,16 @@ class RunManager:
                         message="This execution backend has no independent status query",
                     )
                 continue
-            needs_exclusive_status = BackendCapability.INDEPENDENT_OUTCOME not in client.backend.supports
-            locks = []
-            guarded = []
-            try:
-                for record in group:
-                    if needs_exclusive_status:
-                        ownership = self._store_for(record).observation_lock(record)
-                        if not ownership.acquire(blocking=False):
-                            # The original observer is alive, possibly already
-                            # downloading or processing after the child exited.
-                            # It owns completion; do not release its reservation.
-                            current[self._record_key(record)] = resolve_record(record, self.store)
-                            continue
-                        locks.append(ownership)
-                    guarded.append(record)
-                if not guarded:
-                    continue
-                statuses = client.status(
-                    *(JobAttachment(record.execution, record.files) for record in guarded)
+            # Query native execution independently of result-file ownership.
+            statuses = client.status(
+                *(JobAttachment(record.execution, record.files) for record in group)
+            )
+            if len(statuses) != len(group):
+                raise RuntimeError("Target returned wrong number of run statuses")
+            for record, status in zip(group, statuses):
+                current[self._record_key(record)] = self._apply_observation(
+                    record, status, self._record_observation, retrieve_ended=retrieve_ended,
                 )
-                if len(statuses) != len(guarded):
-                    raise RuntimeError("Target returned wrong number of run statuses")
-                for record, status in zip(guarded, statuses):
-                    if needs_exclusive_status:
-                        updated = self._record_observation(record, status, retrieve_ended=retrieve_ended)
-                    else:
-                        updated = self._apply_observation(record, status, self._record_observation)
-                    current[self._record_key(record)] = updated
-            finally:
-                for ownership in reversed(locks):
-                    ownership.release()
         return tuple(current[self._record_key(record)] for record in records
                      if self._record_key(record) in current)
 

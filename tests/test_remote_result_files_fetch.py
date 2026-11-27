@@ -547,3 +547,157 @@ def test_historical_retrieval_never_replaces_existing_destination(tmp_path, exis
         assert not (local / "missing").exists()
     else:
         assert destination.read_text() == "current"
+
+
+@pytest.mark.parametrize("local_directory_exists", [False, True])
+def test_uncaptured_history_only_restores_regular_file_declarations(
+    tmp_path, monkeypatch, local_directory_exists,
+):
+    from kkrunner import RunStore
+    from kkrunner.runs.manager import RunManager
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    for name in ("input-tree", "output-tree"):
+        (remote / name).mkdir()
+        if local_directory_exists:
+            (local / name).mkdir()
+    # A directory matching a file wildcard is not a restored result.
+    (local / "part-directory.dat").mkdir()
+    (remote / "part-result.dat").write_text("result")
+    client = ExecutionClient(target=SshTarget("loopback"))
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    manager.register_client(client)
+    record = manager.new_record(
+        directory=local, remote_directory=remote, target=client.target,
+        backend=client.backend_config,
+        files=FileManifest(
+            inputs=(FileEntry(str(local / "input-tree"), str(remote / "input-tree"),
+                              kind="directory"),),
+            outputs=(
+                FileEntry(str(local / "output-tree"), str(remote / "output-tree"),
+                          kind="directory", availability_state="pending"),
+                FileEntry(str(local / "part-*.dat"), str(remote / "part-*.dat")),
+            ),
+            mapping=FileMapping(str(local), str(remote)),
+        ),
+    )
+    record = manager.complete(record, state=RunState.FAILED,
+                              execution=record.execution.submitted("historical"),
+                              artifacts_available=False)
+    expanded = []
+    original = LocalTarget.expand_files
+
+    async def expand(self, sources, root):
+        expanded.append(sources)
+        return await original(self, sources, root)
+
+    monkeypatch.setattr(SshTarget, "expand_files", expand)
+    restored = manager.retrieve_result_files(record)
+    assert expanded == [str(remote / "part-*.dat")]
+    assert (local / "part-result.dat").read_text() == "result"
+    assert restored.files.outputs[0] == record.files.outputs[0]
+    assert restored.files.inputs == record.files.inputs
+    assert (local / "output-tree").exists() == local_directory_exists
+
+
+@pytest.mark.parametrize("remote_content", ["original", "different"])
+def test_restore_does_not_read_existing_result_contents(tmp_path, monkeypatch, remote_content):
+    from dataclasses import replace
+    from kkrunner import RunStore
+    from kkrunner.files import versions
+    from kkrunner.runs.manager import RunManager
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    existing, missing = local / "existing.dat", local / "missing.dat"
+    existing.write_text("existing")
+    missing.write_text("original")
+    captured = (
+        replace(FileVersion.capture(existing, require_digest=True), fingerprint=None),
+        FileVersion.capture(missing, require_digest=True),
+    )
+    missing.unlink()
+    (remote / missing.name).write_text(remote_content)
+    client = ExecutionClient(target=SshTarget("loopback"))
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    manager.register_client(client)
+    record = manager.new_record(
+        directory=local, remote_directory=remote, target=client.target,
+        backend=client.backend_config,
+        files=FileManifest(
+            outputs=tuple(FileEntry(str(path), str(remote / path.name))
+                          for path in (existing, missing)),
+            output_versions=captured,
+            captured_at="2026-10-13T08:00:00+00:00",
+            mapping=FileMapping(str(local), str(remote)),
+        ),
+    )
+    record = manager.complete(record, state=RunState.FINISHED, return_code=0,
+                              execution=record.execution.submitted("historical"))
+
+    original_digest = versions.file_digest
+
+    def digest(path, **kwargs):
+        from pathlib import Path
+        assert Path(path) != existing, "Recovery must not hash an existing result"
+        return original_digest(path, **kwargs)
+
+    monkeypatch.setattr(versions, "file_digest", digest)
+    restored = manager.retrieve_result_files(record)
+    assert existing.read_text() == "existing"
+    assert restored.files.outputs[0] == record.files.outputs[0]
+    if remote_content == "original":
+        assert missing.read_text() == "original"
+        assert restored.files.outputs[1].availability_state == "available"
+    else:
+        assert not missing.exists()
+        assert restored.files.outputs[1].availability_state == "failed"
+        assert "overwritten" in restored.files.outputs[1].availability_message
+
+
+@pytest.mark.parametrize("collision", ["explicit", "implicit", "alias"])
+def test_staged_result_destinations_must_be_distinct(tmp_path, collision):
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    remote.mkdir()
+    first, second = local / "first.dat", local / "second.dat"
+    (remote / first.name).write_text("first")
+    (remote / second.name).write_text("second")
+    client = ExecutionClient(target=SshTarget("loopback"))
+    run = RunRecord(
+        id="staged-collision", state=RunState.FINISHED,
+        created_at="2026-10-13T08:00:00+00:00",
+        updated_at="2026-10-13T08:00:00+00:00",
+        execution=ExecutionMetadata(client.target, WorkingDirectory(str(local), str(remote)), "job"),
+        files=FileManifest(mapping=FileMapping(str(local), str(remote))),
+    )
+    target = local / "staged.dat"
+    if collision == "implicit":
+        destinations = {first: second}
+    elif collision == "alias":
+        alias = tmp_path / "alias"
+        alias.symlink_to(local, target_is_directory=True)
+        destinations = {first: target, second: alias / target.name}
+    else:
+        destinations = {first: target, second: target}
+    with pytest.raises(ValueError, match="Different historical sources"):
+        client.fetch_result_files(run, (first, second), destinations=destinations)
+    assert not tuple(local.iterdir())
+
+    verified = []
+
+    def verify(path, temporary):
+        from pathlib import Path
+        verified.append((path, Path(temporary).read_text()))
+
+    staged = local / "other.dat"
+    restored = client.fetch_result_files(
+        run, (first, second), destinations={first: target, second: staged}, verify=verify,
+    )
+    assert restored == (str(first), str(second))
+    assert verified == [(str(first), "first"), (str(second), "second")]
+    assert target.read_text() == "first"
+    assert staged.read_text() == "second"

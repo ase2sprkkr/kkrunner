@@ -10,8 +10,15 @@ from kkrunner.client.file_context import FileContext, _relative_local_path
 from kkrunner.client.contracts import Operation
 from kkrunner.files.manifest import FileEntry
 from kkrunner.files.queries import remote_file_cleanup
+from kkrunner.files.snapshots import snapshot_request
 from kkrunner.client.staging import StagingSpec
 from kkrunner.support.async_utils import run_coro_sync as _run_sync
+
+
+def _destination_path(path):
+    """Canonicalize the parent without following the final directory entry."""
+    path = os.fspath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
 class FileAccess:
@@ -20,16 +27,12 @@ class FileAccess:
 
     async def _snapshot_file(self, run, file, *, destination=None):
         """Observe target-side content without affecting normal result downloads."""
+        file, entry, destination = snapshot_request(
+            run.files, run.execution.directory.local, file, destination,
+        )
         context = FileContext(self.client, StagingSpec.from_mapping(run.files.mapping))
         _relative_local_path(file, context.local_root)
-        entry = next(
-            (item for item in (
-                run.files.stdout, run.files.stderr, *run.files.outputs,
-                *(cache.file for cache in run.files.caches),
-            ) if item is not None and item.local_path == file),
-            None,
-        )
-        remote = entry.remote_path if entry is not None else None
+        remote = entry.remote_path if os.path.abspath(entry.local_path) == file else None
         if remote is None:
             remote = await context.map_path(file)
         root = await context._resolved_remote_root()
@@ -73,8 +76,7 @@ class FileAccess:
                 # expanded in the persisted mapped namespace, not today's alias.
                 # Resolve the parent, but never follow or replace a final
                 # symlink at the destination (including a dangling one).
-                target = os.path.join(os.path.realpath(os.path.dirname(destination)),
-                                      os.path.basename(destination))
+                target = _destination_path(destination)
                 pair = FileEntry(local_path=target, remote_path=matched)
                 previous = pairs.setdefault(target, pair)
                 if previous.remote_path != matched:
@@ -111,14 +113,17 @@ class FileAccess:
 
         entries = self.resolve_result_files(run, files)
         if destinations is not None:
-            targets = {
-                os.path.join(os.path.realpath(os.path.dirname(os.fspath(path))),
-                             os.path.basename(os.fspath(path))): os.fspath(target)
-                for path, target in destinations.items()
-            }
-            originals = {targets.get(entry.local_path, entry.local_path): entry.local_path for entry in entries}
-            entries = tuple(replace(entry, local_path=targets.get(entry.local_path, entry.local_path))
-                            for entry in entries)
+            targets = {_destination_path(path): _destination_path(target)
+                       for path, target in destinations.items()}
+            originals = {}
+            staged = []
+            for entry in entries:
+                target = targets.get(entry.local_path, entry.local_path)
+                if target in originals:
+                    raise ValueError(f"Different historical sources map to {target}")
+                originals[target] = entry.local_path
+                staged.append(replace(entry, local_path=target))
+            entries = tuple(staged)
             if verify is not None:
                 original_verify = verify
                 verify = lambda target, temporary: original_verify(originals[target], temporary)
