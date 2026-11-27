@@ -80,7 +80,7 @@ def test_conflict_recovery_refreshes_foreign_store(tmp_path, monkeypatch, first_
         assert record.store is first.store
         return second.transition(record, state=RunState.FAILED)
     monkeypatch.setattr(second, "recover_submitting", recover)
-    new = second.reserve(second.new_record(directory=tmp_path, files=files))
+    new = second.reserve(second.new_record(directory=tmp_path, files=files), recover_conflicts=True)
     assert new.store is second.store
     assert first.store.get(old.id).state == RunState.FAILED
     assert second.store.get(new.id).state == RunState.SUBMITTING
@@ -116,7 +116,7 @@ def test_run_exposes_actual_detached_policy(tmp_path, detached):
     from kkrunner.client import ExecutionClient
     client = ExecutionClient()
     spec = ExecutionSpec(["unused"], directory=tmp_path)
-    run = client.create_run(spec, persistent=RunManager(MemoryRunStore()), detached=detached)
+    run = client.create_run(spec, tracked=RunManager(MemoryRunStore()), detached=detached)
     assert run.detached is detached
     assert run.record.detached is detached
     assert RunRecord(**run.record.to_dict()).detached is detached
@@ -187,7 +187,7 @@ def test_file_operations_follow_record_owner(tmp_path):
 
 def test_foreign_postprocessing_retry_keeps_owner(tmp_path):
     from kkrunner.runs import FailurePhase
-    from kkrunner.runs.files import capture_result_files
+    from kkrunner.files.availability import capture_result_files
     disk, memory = RunStore(tmp_path / "runs"), MemoryRunStore()
     a, b = RunManager(disk), RunManager(memory)
     disk.save(a.new_record(directory=tmp_path, run_id="same"))
@@ -220,7 +220,7 @@ def test_foreign_attach_observes_and_completes_in_own_store(tmp_path):
         directory=str(tmp_path), output_file=str(tmp_path / "out"),
     )
     disk.save(a.new_record(directory=tmp_path, run_id="same"))
-    run = ExecutionClient(DirectBackend).create_run(spec, persistent=b,
+    run = ExecutionClient(DirectBackend).create_run(spec, tracked=b,
                      detached=True, run_id="same")
     run.submit()
     try:

@@ -55,9 +55,11 @@ class SupervisedBackend(Backend, ManagedOperations):
     resolves_mpi_launcher = True
     execution_mode = "managed"
     default_detached = True
-    def __init__(self, **options):
-        super().__init__(**options)
-        self.supports = frozenset({BackendCapability.REATTACH, BackendCapability.STATUS, BackendCapability.RECOVER, BackendCapability.CANCEL, BackendCapability.SUBMIT_AND_FOLLOW})
+    _supports = frozenset({
+        BackendCapability.REATTACH, BackendCapability.STATUS, BackendCapability.RECOVER,
+        BackendCapability.INDEPENDENT_OUTCOME,
+        BackendCapability.CANCEL, BackendCapability.SUBMIT_AND_FOLLOW, BackendCapability.ACKNOWLEDGE,
+    })
 
     @staticmethod
     def acknowledge_submission(run_id: str) -> AcknowledgeReply:
@@ -228,12 +230,6 @@ class SupervisedBackend(Backend, ManagedOperations):
         import sys
         return await SupervisedBackend.follow(job_ref, sys.stdout.buffer, sys.stderr.buffer, **options)
 
-    @staticmethod
-    async def follow_framed(job_ref: str, **options):
-        from kkrunner.remote.stream import follow_framed
-        return await follow_framed(SupervisedBackend.follow, job_ref, **options)
-
-
 def _submit(request: ExecutionRequest, *, initial_follower=None) -> SubmissionReply:
     """Submit one process job, preserving the atomic release barrier."""
     if os.name != "posix":
@@ -265,11 +261,12 @@ def _submit(request: ExecutionRequest, *, initial_follower=None) -> SubmissionRe
         # Pre-launch validation and filesystem failures are known non-submissions.
         raise SubmissionNotStarted(str(exc)) from exc
 
-    run_id = str(request.get("submission_key") or uuid4().hex)
+    submission_key = request.get("submission_key")
+    run_id = str(submission_key or uuid4().hex)
     receipt_id = uuid4().hex
     socket_dir = None
     process = None
-    published = False
+    committed = False
     start_fd = release_fd = socket_read_fd = socket_write_fd = None
     try:
         # IPC creation belongs inside the launch cleanup boundary.
@@ -331,32 +328,33 @@ def _submit(request: ExecutionRequest, *, initial_follower=None) -> SubmissionRe
             }
         )
 
-        # Durable identity precedes releasing the supervisor. Until this
-        # receipt is safely stored, the child cannot launch a calculation.
-        if request.get("detached"):
+        # Only a caller with a submission key can recover a lost acceptance
+        # reply. The backend handle and outcome receipt do not depend on it.
+        if request.get("detached") and submission_key is not None:
             mailbox.publish_submission(run_id, {
                 "remote_id": remote_id,
                 "directory": os.fspath(directory),
                 "output_file": output_path,
                 "error_file": error_path,
             })
-            published = True
+            committed = True
 
         os.write(release_fd, b"1")
+        committed = True
         with os.fdopen(socket_read_fd, "rb", closefd=True) as ready:
             socket_read_fd = None
             observed_path = ready.readline().decode("utf8").rstrip("\n")
         if observed_path != socket_path:
             raise RuntimeError("Remote supervisor did not create its follow socket")
     except BaseException as exc:
-        if not published and process is not None:
+        if not committed and process is not None:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        if not published and socket_dir is not None:
+        if not committed and socket_dir is not None:
             shutil.rmtree(socket_dir, ignore_errors=True)
-        if isinstance(exc, OSError) and not published:
+        if isinstance(exc, OSError) and not committed:
             raise SubmissionNotStarted(str(exc)) from exc
         raise
     finally:

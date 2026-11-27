@@ -55,7 +55,7 @@ def _processed(raw, client):
             error=b"" if outcome.error_file is None else Path(outcome.error_file).read_bytes(),
         )
 
-    runner = Run(raw.job, client=client, parts=raw, process_result=process)
+    runner = Run(raw, client=client, process_result=process)
     runner.start()
     return runner
 
@@ -97,7 +97,7 @@ def test_remote_executor_attach_reconnects_running_run_and_restores_stage_out(tm
         cache_files=(cache,),
         staging=_launch(local_root, remote_root),
     )
-    original = first_executor.create_run(spec, persistent=False, process_result=lambda outcome: outcome)
+    original = first_executor.create_run(spec, tracked=False, process_result=lambda outcome: outcome)
     original.submit()
     _wait_for_state(original, RunState.RUNNING)
     run = _record(original)
@@ -146,7 +146,7 @@ def test_remote_executor_first_attach_after_completion_replays_finished_run(tmp_
         output_files=(output_file,),
         staging=_launch(local_root, remote_root),
     )
-    original = first_executor.create_run(spec, persistent=False)
+    original = first_executor.create_run(spec, tracked=False)
     assert original.run().return_code == 0
     run = _record(original)
     assert run.execution.backend_id is not None

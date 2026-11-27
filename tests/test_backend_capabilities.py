@@ -13,17 +13,18 @@ from kkrunner.client.contracts import Operation
 from kkrunner.targets.implementations.ssh.rpc import operation_command
 
 
-MANAGED = frozenset({BackendCapability.REATTACH, BackendCapability.RECOVER, BackendCapability.STATUS, BackendCapability.CANCEL})
+MANAGED = frozenset({BackendCapability.REATTACH, BackendCapability.RECOVER, BackendCapability.STATUS,
+                     BackendCapability.CANCEL, BackendCapability.INDEPENDENT_OUTCOME})
 
 
 def test_capabilities_are_immutable_and_instance_specific():
     assert DirectBackend().supports == frozenset({BackendCapability.STATUS, BackendCapability.CANCEL, BackendCapability.REATTACH})
-    assert SupervisedBackend().supports == MANAGED | {BackendCapability.SUBMIT_AND_FOLLOW}
+    assert SupervisedBackend().supports == MANAGED | {BackendCapability.SUBMIT_AND_FOLLOW, BackendCapability.ACKNOWLEDGE}
     assert PsijBackend().supports == MANAGED
     assert PsijBackend(executor_name="SLURM").supports == MANAGED
     for name in ("pbs", "local", "flux"):
-        assert PsijBackend(executor_name=name).supports == frozenset({BackendCapability.REATTACH, BackendCapability.STATUS, BackendCapability.CANCEL})
-    assert PsijBackend(executor_name="slurm", url="ssh://scheduler").supports == frozenset({BackendCapability.REATTACH, BackendCapability.STATUS, BackendCapability.CANCEL})
+        assert PsijBackend(executor_name=name).supports == MANAGED - {BackendCapability.RECOVER}
+    assert PsijBackend(executor_name="slurm", url="ssh://scheduler").supports == MANAGED - {BackendCapability.RECOVER}
 
 
 def test_backend_owns_its_options_without_a_second_endpoint_copy():
@@ -36,7 +37,7 @@ def test_backend_owns_its_options_without_a_second_endpoint_copy():
         assert not hasattr(endpoint, "backend_options")
         assert not hasattr(endpoint, "supports_reattachment")
         assert not hasattr(endpoint, "requires_backend_identity")
-        assert endpoint.backend.supports == frozenset({BackendCapability.REATTACH, BackendCapability.STATUS, BackendCapability.CANCEL})
+        assert endpoint.backend.supports == MANAGED - {BackendCapability.RECOVER}
         assert dict(endpoint.backend.options) == {"executor_name": "pbs", "url": None}
     assert not hasattr(ExecutionClient, "supports_reattachment")
     with pytest.raises(TypeError):
@@ -77,6 +78,7 @@ def test_configuration_roundtrip_preserves_capabilities(location, executor_name,
     assert restored.backend_config == backend_config
     assert (BackendCapability.RECOVER in restored.backend.supports) is recover
     assert backend_config == BackendConfig(backend_config.name, backend_config.options)
+    assert backend_config.supports == backend.supports
 
 
 @pytest.mark.parametrize("location", ("local", "ssh"))
@@ -118,3 +120,33 @@ def test_psij_constructor_validates_options():
         PsijBackend(executor_name="")
     with pytest.raises(ValueError, match="nonempty"):
         PsijBackend(url="")
+
+
+@pytest.mark.parametrize("backend", (DirectBackend, SupervisedBackend, PsijBackend))
+def test_backend_configuration_does_not_construct_backend(backend, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("configuration must not construct a backend")
+
+    expected = backend().supports
+    monkeypatch.setattr(backend, "__init__", unexpected)
+    config = BackendConfig(backend.name)
+    assert dict(config.options) == backend.validate_options()
+    assert config.supports == expected
+
+
+@pytest.mark.parametrize("backend", (DirectBackend, PsijBackend))
+def test_backends_without_receipts_do_not_invoke_acknowledgements(backend, monkeypatch):
+    client = ExecutionClient(backend, target=SshTarget("invalid.invalid"))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("no receipt to acknowledge")
+
+    monkeypatch.setattr(client, "_invoke", unexpected)
+    client.acknowledge(None)
+    client.acknowledge_submission(None)
+
+
+@pytest.mark.parametrize("options", ({"executor_name": ""}, {"url": ""}))
+def test_saved_psij_options_are_validated(options):
+    with pytest.raises(ValueError, match="nonempty"):
+        BackendConfig("psij", options)
