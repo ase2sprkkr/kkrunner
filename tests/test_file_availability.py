@@ -193,7 +193,7 @@ def test_collision_expands_protected_wildcard_once_for_multiple_outputs(tmp_path
 
     monkeypatch.setattr(glob, "glob", observe_expand)
     with pytest.raises(ValueError, match="conflicts with input/cache"):
-        _prepare_outputs((harmless_output, alias_output), protected_paths=(pattern,))
+        _prepare_outputs((harmless_output, alias_output), protected_paths=(pattern, pattern))
     assert expanded == [os.path.abspath(pattern)]
     assert protected_file.read_bytes() == b"restart"
 
@@ -253,3 +253,138 @@ def test_output_glob_does_not_republish_failed_stdout(tmp_path):
     assert found.outputs[0].availability_state == "available"
     assert any(entry.local_path == str(result) and entry.availability_state == "available"
                for entry in found.outputs)
+
+
+def test_captured_pattern_members_are_literal_names(tmp_path):
+    from dataclasses import replace
+    from kkrunner.files.availability import capture_result_files
+
+    literal = tmp_path / "result[1].dat"
+    literal.write_text("literal")
+    pattern = str(tmp_path / "result*.dat")
+    declared = FileManifest(outputs=(FileEntry(pattern),)).initialize_availability()
+    discovered = discover_local_files(declared)
+
+    # This later file would match an erroneous second expansion of the
+    # already discovered name, but is not part of the discovered result.
+    unrelated = tmp_path / "result1.dat"
+    unrelated.write_text("unrelated")
+    for manifest in (discovered, replace(discovered, remote_patterns_resolved=True)):
+        captured = capture_result_files(manifest)
+        assert tuple(version.path for version in captured.output_versions) == (literal,)
+        assert captured.output_versions[0].is_current()
+
+
+
+def test_published_artifact_cannot_disappear_during_version_capture(tmp_path):
+    import pytest
+    from kkrunner.files.availability import capture_result_files
+
+    for kind, source_pattern in (("file", None), ("file", tmp_path / "*.dat"), ("directory", None)):
+        path = tmp_path / "result.dat"
+        if kind == "directory":
+            path.mkdir()
+        else:
+            path.write_text("result")
+        entry = FileEntry(path, availability_state="available",
+                          source_pattern=source_pattern, kind=kind)
+        files = FileManifest(outputs=(entry,))
+        assert len(capture_result_files(files).output_versions) == 1
+        if kind == "directory":
+            path.rmdir()
+        else:
+            path.unlink()
+        with pytest.raises(OSError):
+            capture_result_files(files)
+
+
+def test_missing_unpublished_input_can_still_be_omitted_from_snapshot(tmp_path):
+    from kkrunner.files.availability import snapshot_file_entries
+
+    assert snapshot_file_entries((FileEntry(tmp_path / "optional", optional=True),)) == ()
+
+
+
+def test_local_input_capture_uses_same_members_as_durability_barrier(tmp_path, monkeypatch):
+    from kkrunner import ExecutionSpec
+    from kkrunner.client import ExecutionClient
+    from kkrunner.files import availability
+
+    original = tmp_path / "input-first.dat"
+    original.write_text("first")
+    later = tmp_path / "input-later.dat"
+    sync = availability.sync_file
+    synced = []
+
+    def synchronize(path):
+        sync(path)
+        synced.append(path)
+        later.write_text("not selected during preparation")
+
+    monkeypatch.setattr(availability, "sync_file", synchronize)
+    session = ExecutionClient().file_session(ExecutionSpec(
+        ("true",), directory=tmp_path, input_files=("input-*.dat",),
+    ))
+    try:
+        session.prepare_submission()
+        assert tuple(version.path for version in session.files.input_versions) == (original,)
+        assert synced == [str(original)]
+        assert later.exists()
+    finally:
+        session.close()
+
+
+
+def test_primary_input_and_stdin_are_literal_during_output_cleanup(tmp_path):
+    for field in ("input_file", "stdin"):
+        source = tmp_path / "input[1].dat"
+        stale = tmp_path / "input1.dat"
+        source.write_text("input")
+        stale.write_text("stale")
+        prepare_target_outputs({
+            "directory": str(tmp_path),
+            field: str(source),
+            "output_files": [str(tmp_path / "*.dat")],
+        })
+        assert source.read_text() == "input"
+        assert not stale.exists()
+
+
+
+def test_missing_literal_primary_or_stdin_still_protects_its_name(tmp_path):
+    import pytest
+
+    for field in ("input_file", "stdin"):
+        source = tmp_path / "input[1].dat"
+        with pytest.raises(ValueError, match="Output stream conflicts"):
+            prepare_target_outputs({
+                "directory": str(tmp_path),
+                field: str(source),
+                "output_file": str(source),
+            })
+        assert not source.exists()
+
+
+def test_input_stat_error_does_not_authorize_output_cleanup(tmp_path, monkeypatch):
+    import os
+    import pytest
+
+    source = tmp_path / "input.dat"
+    source.write_text("input")
+    output = tmp_path / "old.dat"
+    output.write_text("old")
+    original_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if os.fspath(path) == str(source):
+            raise PermissionError("cannot inspect input")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    with pytest.raises(PermissionError, match="cannot inspect input"):
+        prepare_target_outputs({
+            "directory": str(tmp_path),
+            "input_files": [str(source)],
+            "output_files": [str(output)],
+        })
+    assert output.read_text() == "old"

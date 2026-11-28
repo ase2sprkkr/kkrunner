@@ -49,9 +49,8 @@ class FileAccess:
         async def collect():
             session = None
             try:
-                context = FileContext(self.target, StagingSpec.from_mapping(run.files.mapping))
-                session = await FileSession.from_attachment(
-                    context, replace(run, files=run.files.retry_failed_artifacts()),
+                session = FileSession.from_attachment(
+                    self.target, replace(run, files=run.files.retry_failed_artifacts()),
                 )
                 return await session.finalize_async(status, on_resolved=on_resolved), None
             except (OSError, RuntimeError, ValueError) as exc:
@@ -81,7 +80,7 @@ class FileAccess:
             raise ValueError(f"Remote snapshot path is outside mapped root: {remote}")
         # Also reject remote symlinks that escape the mapped filesystem root.
         # query_files checks real path containment without requiring a stable file.
-        observed = await self.target.query_files([normalized], root=root)
+        observed = await self.target.query_files([glob.escape(normalized)], root=root)
         if not observed or observed[0]["status"] == "missing":
             raise FileNotFoundError(normalized)
         if observed[0]["type"] != "file":
@@ -111,6 +110,7 @@ class FileAccess:
                 run.files.stdout, run.files.stderr,
             ) if entry is not None
         }
+        captured_paths = {os.path.abspath(os.fspath(version.path)) for version in run.files.all_versions}
         pairs = {}
         for value in files:
             local = os.path.abspath(os.fspath(value))
@@ -119,8 +119,13 @@ class FileAccess:
             remote = entry.remote_path if entry is not None else None
             if remote is None:
                 remote = context._map_path(local, remote_root)
-            wildcard = glob.has_magic(remote)
-            for matched in await self.target.expand_files(remote, remote_root):
+            concrete = local in captured_paths or (entry is not None and (
+                entry.source_pattern is not None or entry is run.files.stdin
+                or entry is run.files.stdout or entry is run.files.stderr
+            ))
+            wildcard = not concrete and glob.has_magic(remote)
+            source = glob.escape(remote) if concrete else remote
+            for matched in await self.target.expand_files(source, remote_root):
                 destination = os.fspath(context._unmap_path(matched, remote_root)) if wildcard else local
                 if (entry is not None and entry in run.files.outputs and wildcard
                         and run.files.output_excluded(matched, remote=True)):
@@ -168,8 +173,6 @@ class FileAccess:
 
     def fetch_result_files(self, run, files, *, destinations=None, verify=None):
         """Convenience for caller-coordinated retrieval outside a RunManager."""
-        from dataclasses import replace
-
         entries = self.resolve_result_files(run, files)
         if destinations is not None:
             targets = {_destination_path(path): _destination_path(target)
@@ -209,13 +212,12 @@ class FileAccess:
         paths = tuple(paths)
         if not set(paths).issubset(declared) or len(paths) != len(set(paths)):
             raise ValueError("Only distinct, declared remote manifest paths may be inspected or deleted")
-        context = FileContext(self.target, StagingSpec.from_mapping(run.files.mapping))
         # The manifest is the authority: execution.directory.target is not
         # necessarily the parent of all output files (e.g. TAUDIR under a
         # separate TAUPATH). The target still rejects symlinks, directories,
         # non-absolute paths and changed file identities.
         resolved = tuple(
-            [await context.resolve_target_path(path) for path in paths]
+            [await self.target.resolve_path(path) for path in paths]
         )
         expected_resolved = None if expected is None else {
             resolved_path: (

@@ -26,14 +26,15 @@ def prepare_target_outputs(request):
     import glob
     import os
     import shutil
+    import stat
 
     streams = {p for p in (request.get("output_file"), request.get("error_file")) if p}
-    protected_declarations = [
-        *request.get("input_files", ()),
-        request.get("stdin"),
-        request.get("input_file"),
-        *request.get("cache_files", ()),
-    ]
+    protected_candidates = [path for path in (request.get("stdin"), request.get("input_file")) if path]
+    for declaration in dict.fromkeys((*request.get("input_files", ()), *request.get("cache_files", ()))):
+        if declaration is not None:
+            protected_candidates.extend(
+                glob.glob(declaration, recursive=True) if glob.has_magic(declaration) else (declaration,)
+            )
     def directory_entry(path):
         # Resolve parent aliases but retain the name of the directory entry.
         path = os.path.abspath(path)
@@ -45,17 +46,16 @@ def prepare_target_outputs(request):
     protected = set()
     protected_inodes = set()
     protected_directories = set()
-    for declaration in protected_declarations:
-        if declaration is None:
+    for candidate in dict.fromkeys(protected_candidates):
+        real = os.path.realpath(candidate)
+        protected.update((real, directory_entry(candidate)))
+        try:
+            info = os.stat(candidate)
+        except FileNotFoundError:
             continue
-        matches = glob.glob(declaration, recursive=True) if glob.has_magic(declaration) else [declaration]
-        for candidate in matches:
-            protected.update((os.path.realpath(candidate), directory_entry(candidate)))
-            if os.path.exists(candidate):
-                info = os.stat(candidate)
-                protected_inodes.add((info.st_dev, info.st_ino))
-                if os.path.isdir(candidate):
-                    protected_directories.add(os.path.realpath(candidate))
+        protected_inodes.add((info.st_dev, info.st_ino))
+        if stat.S_ISDIR(info.st_mode):
+            protected_directories.add(real)
 
     def is_protected(path):
         real = os.path.realpath(path)
@@ -66,10 +66,11 @@ def prepare_target_outputs(request):
         if any(contains(root, name)
                for root in protected_directories for name in (real, entry)):
             return True
-        if os.path.exists(path):
+        try:
             info = os.stat(path)
-            return (info.st_dev, info.st_ino) in protected_inodes
-        return False
+        except FileNotFoundError:
+            return False
+        return (info.st_dev, info.st_ino) in protected_inodes
 
     patterns = request.get("output_files", ())
     directory_outputs = set(request.get("output_directories", ()))
@@ -247,7 +248,8 @@ def _capturable_entries(entries, *, frozen=False):
         and entry.availability_state not in ("skipped", "failed")
         and (not frozen or entry.availability_state == "available")
         and (
-            not has_file_magic(entry.local_path)
+            entry.source_pattern is not None
+            or not has_file_magic(entry.local_path)
             or (not frozen and entry.availability_state in (None, "pending"))
         )
     )
@@ -259,11 +261,14 @@ def snapshot_file_entries(entries, *, sync=False):
     for entry in entries:
         if entry.local_path is None:
             continue
-        if entry.kind == "directory":
-            if os.path.isdir(entry.local_path):
-                paths[os.path.abspath(entry.local_path)] = entry.kind
-        else:
+        if entry.kind == "file" and entry.source_pattern is None and has_file_magic(entry.local_path):
             paths.update(dict.fromkeys(_concrete_result_files((entry.local_path,)), "file"))
+            continue
+        # A published concrete artifact must have a version. If it disappeared
+        # or changed kind, strict capture must fail rather than omit it.
+        exists = os.path.isdir if entry.kind == "directory" else os.path.isfile
+        if entry.availability_state == "available" or exists(entry.local_path):
+            paths[os.path.abspath(entry.local_path)] = entry.kind
     versions = []
     for path, kind in sorted(paths.items()):
         if sync and kind == "file":

@@ -219,8 +219,7 @@ class ExecutionClient:
         return _run_sync(request())
 
     async def _recover_submission(self, submission_key, submission, *, submitted_at=None):
-        context = FileContext(self.target, StagingSpec())
-        directory = await context.resolve_target_path(submission.execution.directory.target)
+        directory = await self.target.resolve_path(submission.execution.directory.target)
         state = await self._invoke(
             "recover", submission_key,
             {"backend": self.backend.name, "backend_options": dict(self.backend.options), "directory": directory},
@@ -300,8 +299,7 @@ class ExecutionClient:
         if execution.backend_id is None:
             raise ValueError("Run lacks a backend identity")
         status = await self._invoke("status", execution.backend_id)
-        context = FileContext(self.target, StagingSpec.from_mapping(attachment.files.mapping))
-        files = await FileSession.from_attachment(context, attachment)
+        files = FileSession.from_attachment(self.target, attachment)
         try:
             binding = bind_execution(
                 self.backend, self.target, ref=JobRef(self.backend.name, execution.backend_id), status=status,
