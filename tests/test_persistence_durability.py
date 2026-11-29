@@ -99,13 +99,6 @@ def test_run_store_uses_durable_json_writer(tmp_path, monkeypatch):
     assert store.get(record.id) == running
 
 
-def test_first_unchanged_update_still_creates_record(tmp_path):
-    store = RunStore(tmp_path / "runs")
-    record = RunManager(store).new_record(directory=tmp_path)
-    assert store.update(record, lambda current: current) == record
-    assert store.get(record.id) == record
-
-
 def test_reservation_does_not_sync_application_inputs(tmp_path, monkeypatch):
     input_file = tmp_path / "input.inp"
     input_file.write_text("input")
@@ -143,17 +136,20 @@ def test_artifact_publication_syncs_outputs_before_terminal_record(tmp_path, mon
     record = manager.transition(record, state=RunState.RUNNING)
     events = []
     monkeypatch.setattr(run_files_module, "sync_file", lambda path: events.append(("sync", Path(path).name)))
-    real_transition = manager.transition
+    real_update = store.update
 
-    def tracked_transition(current, **changes):
-        if changes.get("state") == RunState.FINISHED:
-            events.append(("state", "finished"))
-        return real_transition(current, **changes)
+    def tracked_update(current, updater):
+        def observe(latest):
+            updated = updater(latest)
+            if updated.files.captured_at is not None:
+                events.append(("capture", "committed"))
+            return updated
+        return real_update(current, observe)
 
-    monkeypatch.setattr(manager, "transition", tracked_transition)
+    monkeypatch.setattr(store, "update", tracked_update)
     finalized = manager.complete(record, state=RunState.FINISHED, return_code=0, artifacts_available=True)
     assert finalized.state == RunState.FINISHED
-    assert events[:2] == [("sync", "output.out"), ("state", "finished")]
+    assert events[:2] == [("sync", "output.out"), ("capture", "committed")]
     assert len(finalized.files.output_versions) == 1
 
 

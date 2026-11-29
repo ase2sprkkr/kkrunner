@@ -4,13 +4,14 @@ from dataclasses import replace
 
 import pytest
 
+from kkrunner import RunFileState
 from kkrunner.files import FileEntry, FileManifest
 from kkrunner.projects.manager import ProjectRunManager
 from kkrunner.projects.repository import ProjectDeleteError, ProjectRepository
 from kkrunner.projects.resolution import resolve_project_manager
 from kkrunner.runs.base import RunState
 from kkrunner.runs.manager import DuplicateSubmissionError
-from kkrunner.runs.records import ForgottenRunError, RunStore
+from kkrunner.runs.records import RunStore
 
 
 def test_different_projects_share_one_store_and_keep_project_identity(tmp_path):
@@ -53,7 +54,7 @@ def test_cross_project_active_conflict_and_project_deletion(tmp_path):
         metadata={"test": {"task": "DOS"}},
         processing_required=True,
     )
-    a.reserve(first_record)
+    first_record = a.reserve(first_record)
     with pytest.raises(DuplicateSubmissionError):
         b.reserve(second_record)
     with pytest.raises(ProjectDeleteError, match="active"):
@@ -61,7 +62,7 @@ def test_cross_project_active_conflict_and_project_deletion(tmp_path):
     a.complete(first_record, state=RunState.FAILED)
     projects.delete(first.id, expected_generation=first.generation)
     assert all((r.project_id != first.id for r in b.store.runs()))
-    with pytest.raises(ForgottenRunError):
+    with pytest.raises(FileNotFoundError):
         a.store.update(first_record, lambda latest: latest)
 
 
@@ -107,21 +108,29 @@ def test_unknown_run_prevents_project_deletion_until_terminal(tmp_path):
     with pytest.raises(ProjectDeleteError, match="active"):
         projects.delete(project.id, expected_generation=project.generation)
     assert manager.store.get(record.id).state == RunState.UNKNOWN
-    manager.store.update(record, lambda latest: replace(latest, state=RunState.FINISHED))
+    manager.store.update(record, lambda latest: replace(latest, state=RunState.FINISHED, file_state=RunFileState.DONE))
     projects.delete(project.id, expected_generation=project.generation)
     assert manager.store.runs() == ()
 
-def test_failed_history_deletion_keeps_project(tmp_path):
+def test_failed_history_deletion_keeps_project(tmp_path, monkeypatch):
     from kkrunner.projects.repository import ProjectRepositoryError
 
     projects = ProjectRepository(tmp_path / "projects")
     root = projects.create("Root")
     project = projects.create("Child", parent_id=root.id)
     manager = ProjectRunManager(project_repository=projects, project=project)
-    record = manager.new_record(directory=tmp_path / "work")
-    manager.complete(record, state=RunState.FAILED)
+    record = manager.store.save(manager.new_record(directory=tmp_path / "work"))
+    record = manager.complete(record, state=RunState.FAILED)
     # A filesystem error during history removal must not remove its owner.
-    (manager.store.directory / ".forgotten").write_text("not a directory")
+    path = manager.store._path(record)
+    unlink = type(path).unlink
+
+    def fail_unlink(self, *args, **kwargs):
+        if self == path:
+            raise OSError("history is read-only")
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "unlink", fail_unlink)
     with pytest.raises(ProjectRepositoryError):
         projects.delete(project.id, expected_generation=project.generation)
     assert projects.project(project.id) == project
@@ -133,7 +142,7 @@ def test_project_deletion_respects_live_client_ownership(tmp_path):
     root = projects.create("Root")
     project = projects.create("Child", parent_id=root.id)
     manager = ProjectRunManager(project_repository=projects, project=project)
-    record = manager.complete(manager.new_record(directory=tmp_path / "work"),
+    record = manager.complete(manager.store.save(manager.new_record(directory=tmp_path / "work")),
                               state=RunState.FAILED)
     with manager.store.observation_lock(record):
         with pytest.raises(ProjectDeleteError, match="client owns"):
@@ -161,7 +170,7 @@ def test_custom_project_store_is_used_for_move_and_delete(tmp_path):
     assert store.get(moved.id).project_id == target.id
     projects.delete(target.id, expected_generation=target.generation)
     assert not store.runs()
-    with pytest.raises(ForgottenRunError):
+    with pytest.raises(FileNotFoundError):
         store.update(moved, lambda record: record)
     assert not (tmp_path / "metadata" / "projects_runs").exists()
 

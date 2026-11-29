@@ -2,6 +2,7 @@
 
 import pytest
 
+from kkrunner import RunFileState
 from kkrunner import RunState
 from kkrunner.backends.contracts import RecoveryDisposition
 from kkrunner.client.contracts import JobAttachment
@@ -15,7 +16,7 @@ def _run(native_id, *, backend="psij"):
     transport = SshTarget("cluster")
     return RunRecord(
         id=native_id or "unconfirmed",
-        state=RunState.RUNNING,
+        state=RunState.RUNNING, file_state=RunFileState.WAITING,
         created_at="2026-10-13T08:00:00+00:00",
         updated_at="2026-10-13T08:00:00+00:00",
         execution=ExecutionMetadata(transport, WorkingDirectory("/local/case", "/work/case"), native_id, backend=BackendConfig(backend)),
@@ -87,7 +88,7 @@ def test_recovery_proves_identity_without_claiming_execution_status():
 
     executor._invoke = request
     result = executor.recover_submission(
-        "run-1", _attachment(_run(None, backend="kkrunner")),
+        "run-1", _run(None, backend="kkrunner").execution,
         submitted_at="2026-10-13T08:00:00+02:00",
     )
     assert calls == [(
@@ -119,7 +120,7 @@ def test_remote_recovery_does_not_guess_non_submission(reply, expected):
         return reply
 
     executor._invoke = request
-    result = executor.recover_submission("run-1", _attachment(_run(None, backend="kkrunner")))
+    result = executor.recover_submission("run-1", _run(None, backend="kkrunner").execution)
     assert result.disposition == expected
     assert result.ref is None
 

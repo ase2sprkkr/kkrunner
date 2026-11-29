@@ -4,5 +4,48 @@ Processing is coordinated by Run and durably claimed by RunManager.
 """
 
 
+from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunFileState
+
+
+def collection_fields(files, *, processing_required, failure_phase, collection_failure_phase,
+                      file_error=None, collection_error=None):
+    """Classify confirmed publication and collection without I/O or persistence."""
+    phase = message = None
+    state = RunFileState.FAILED
+    if file_error is not None:
+        phase, message = FailurePhase.OUTPUT, file_error
+        files = files.fail_pending_artifacts(message)
+    elif collection_error is not None:
+        phase, message = collection_failure_phase, str(collection_error)
+    elif failure_phase in NO_EXECUTION_FAILURES:
+        files, state = files.skip_pending_artifacts(), RunFileState.DONE
+    elif files.failed_artifacts:
+        phase, message = collection_failure_phase, files.availability_message or "File collection failed"
+    elif files.captured_at is None:
+        state = RunFileState.COLLECTING
+    else:
+        state = RunFileState.READY if processing_required else RunFileState.DONE
+    return dict(files=files, file_state=state, file_failure_phase=phase, file_message=message)
+
+
 class ProcessingPending(RuntimeError):
     """Execution finished, but this observer does not own result processing."""
+
+
+def captured_outcome(files, outcome):
+    """Expose only paths belonging to this calculation's captured artifacts.
+
+    Both a fresh Run and recovered postprocessing use the same provenance
+    rules. A skipped remote output must not resolve to an older local file.
+    """
+    import os
+    from kkrunner.files.availability import file_is_current
+
+    if not file_is_current(files, outcome.input_file, files.input_versions):
+        outcome.input_file = None
+    captured_outputs = {os.path.abspath(v.path) for v in files.output_versions}
+    for name in ("output_file", "error_file"):
+        path = getattr(outcome, name)
+        if path is not None and os.path.abspath(path) not in captured_outputs:
+            setattr(outcome, name, None)
+    return outcome

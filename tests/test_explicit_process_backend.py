@@ -12,8 +12,8 @@ from kkrunner.backends.config import BackendConfig
 def test_direct_mode_never_switches_implicitly(tmp_path):
     backend = ExecutionClient()
     spec = ExecutionSpec(("echo", "example"), directory=str(tmp_path))
-    assert isinstance(backend.create_run_parts(spec).job, Job)
-    assert isinstance(backend.create_run_parts(spec, submission_key="run-id").job, Job)
+    assert isinstance(backend.create_run_parts(spec)[0], Job)
+    assert isinstance(backend.create_run_parts(spec, submission_key="run-id")[0], Job)
     manager = RunManager(RunStore(tmp_path / "runs"))
     assert backend.create_run(spec, tracked=manager).record is not None
 
@@ -21,8 +21,8 @@ def test_direct_mode_never_switches_implicitly(tmp_path):
 def test_supervised_mode_is_explicit_and_persistable(tmp_path):
     backend = ExecutionClient(SupervisedBackend)
     spec = ExecutionSpec(("echo", "example"), directory=str(tmp_path))
-    assert isinstance(backend.create_run_parts(spec).job, Job)
-    assert isinstance(backend.create_run_parts(spec, submission_key="run-id").job, Job)
+    assert isinstance(backend.create_run_parts(spec)[0], Job)
+    assert isinstance(backend.create_run_parts(spec, submission_key="run-id")[0], Job)
     assert backend.target == LocalTarget()
     assert backend.backend_config == BackendConfig("kkrunner")
     restored = ExecutionClient.from_config(backend.target.to_dict(), backend.backend_config)
@@ -42,8 +42,8 @@ def test_native_client_capabilities_match_backend(tmp_path):
 def test_backend_status_uses_shared_state_enum_without_client_phases():
     from kkrunner.backends.contracts import JobStatus
     from kkrunner.runs.base import RunState
-    from kkrunner.runs.states import RunState as SharedState
+    from kkrunner.execution import RunState as SharedState
     assert RunState is SharedState
     assert JobStatus("running").state is RunState.RUNNING
-    with pytest.raises(ValueError, match="client lifecycle phase"):
-        JobStatus(RunState.DOWNLOADING)
+    with pytest.raises(ValueError, match="not a valid RunState"):
+        JobStatus("collecting")

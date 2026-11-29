@@ -1,5 +1,6 @@
 """Process backend status and recoverable submission identity."""
 
+from kkrunner import RunFileState
 from kkrunner.client import ExecutionClient, LocalTarget
 from kkrunner.backends.config import BackendConfig
 from types import SimpleNamespace
@@ -9,7 +10,6 @@ import pytest
 from kkrunner import RunState
 from kkrunner.backends import SupervisedBackend
 from kkrunner.backends.contracts import RecoveryDisposition
-from kkrunner.client.contracts import SubmissionContext
 from kkrunner.client.contracts import JobAttachment
 from kkrunner.remote.handles import encode_handle
 from kkrunner.backends.implementations.supervised import backend as process_operations
@@ -27,7 +27,7 @@ def test_disappeared_local_process_is_unknown(monkeypatch):
     })
     record = RunRecord(
         id="run",
-        state=RunState.RUNNING,
+        state=RunState.RUNNING, file_state=RunFileState.WAITING,
         created_at="2026-10-13T08:00:00+00:00",
         updated_at="2026-10-13T08:00:00+00:00",
         execution=ExecutionMetadata(LocalTarget(), WorkingDirectory("/tmp"), handle, backend=BackendConfig("kkrunner")),
@@ -35,7 +35,7 @@ def test_disappeared_local_process_is_unknown(monkeypatch):
         metadata={"test": {"task": "SCF"}},
         processing_required=True,
     )
-    monkeypatch.setattr(process_operations, "_process_outcome", lambda receipt_id: None)
+    monkeypatch.setattr(process_operations.mailbox, "read_outcome", lambda receipt_id: None)
     monkeypatch.setattr(process_operations.ProcessIdentity, "read", classmethod(lambda cls, pid: None))
     (status,) = executor.status(JobAttachment(record.execution, record.files))
     assert status.state == RunState.UNKNOWN
@@ -97,7 +97,7 @@ def test_local_status_projection_and_identity_recovery_are_independent(
         files,
     )
     recovered = ExecutionClient(SupervisedBackend).recover_submission(
-        "test-run", SubmissionContext(submission.execution),
+        "test-run", submission.execution,
     )
     assert recovered.disposition is RecoveryDisposition.FOUND
     assert recovered.ref.backend == "kkrunner"

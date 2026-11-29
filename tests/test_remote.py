@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from kkrunner import RunFileState
 from kkrunner.files.manifest import FileSyncPolicy
 from kkrunner.backends import SupervisedBackend
 from kkrunner.client import ExecutionClient, StagingSpec, SshTarget, LocalTarget
@@ -129,16 +130,16 @@ def test_remote_provenance_uses_target_input_and_final_cache_without_sync(tmp_pa
     )
     target_input = _expose_shared_input(remote, "input.txt", b"already on target")
     target_cache = _expose_shared_input(remote, "cache.dat", b"old cache")
-    parts = client.create_run_parts(spec)
-    parts.files.prepare_submission()
-    version = parts.files.files.input_version(local / "input.txt")
+    part_job, part_files = client.create_run_parts(spec)
+    part_files.prepare_submission()
+    version = part_files.files.input_version(local / "input.txt")
     assert version.digest == file_digest(target_input)
     assert not version.is_current()
-    assert not parts.files.files.cache_versions
+    assert not part_files.files.cache_versions
 
     target_input.write_bytes(b"changed after launch")
     target_cache.write_bytes(b"new cache")
-    manifest = parts.files.finalize(RunStatus(RunState.FINISHED, return_code=None))
+    manifest = part_files.finalize(RunStatus(RunState.FINISHED, return_code=None))
     assert manifest.input_version(local / "input.txt") == version
     assert len(manifest.cache_versions) == 1
     assert manifest.cache_versions[0].path == local / "cache.dat"
@@ -605,9 +606,9 @@ def test_remote_argv_reuses_staged_path_identity(tmp_path):
     """Relative, absolute and Path arguments share the staging resolver."""
     work = tmp_path / "work"
     source = work / "input.dat"
-    runner = _executor().create_run_parts(
+    runner = _executor().file_session(
         ExecutionSpec(("program",), directory=str(work))
-    ).files
+    )
     assert isinstance(runner, FileSession)
     arguments = ("program", "input.dat", source, "--verbose", "./missing.dat")
     staged = {str(source): "/remote/work/input.dat"}
@@ -642,14 +643,15 @@ def test_remote_preparation_failure_has_one_classification(tmp_path, preflight):
 
     with pytest.raises(SubmissionNotStarted, match="Local input file"):
         runner.submit()
-    assert runner.failure_phase == FailurePhase.PREPROCESSING
-    assert "Local input file" in runner.failure_message
+    assert runner.file_failure_phase == FailurePhase.PREPROCESSING
+    assert "Local input file" in runner.file_message
     assert runner.backend_id is None
-    assert runner.state == RunState.FAILED
+    assert runner.state == RunState.NEW
+    assert runner.file_state == RunFileState.FAILED
     with pytest.raises(RuntimeError, match="already submitted"):
         runner.submit()
-    with pytest.raises(RuntimeError, match="already submitted"):
-        runner.start()
+    with pytest.raises(SubmissionNotStarted, match="Local input file"):
+        runner.run()
 
 
 @pytest.mark.parametrize("preflight", (False, True))
@@ -681,8 +683,8 @@ def test_remote_submit_failure_is_not_misclassified_as_failed_preparation(tmp_pa
     assert "backend submission uncertain" in runner.failure_message
     with pytest.raises(RuntimeError, match="already submitted"):
         runner.submit()
-    with pytest.raises(RuntimeError, match="already submitted"):
-        runner.start()
+    with pytest.raises(OSError, match="backend submission uncertain"):
+        runner.run()
 
 
 @pytest.mark.parametrize("policy,remote_value,expected,upload", [

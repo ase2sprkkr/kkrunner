@@ -8,11 +8,11 @@ from dataclasses import replace
 
 import pytest
 
+from kkrunner import RunFileState
 from kkrunner.runs import ExecutionMetadata, RunRecord, WorkingDirectory
 from kkrunner import ExecutionSpec, RunState
 from kkrunner.backends import SupervisedBackend
 from kkrunner.backends.contracts import RecoveryDisposition, SubmissionNotStarted
-from kkrunner.client.contracts import SubmissionContext
 from kkrunner.client.contracts import JobAttachment
 from kkrunner.files import FileEntry, FileManifest
 from kkrunner.files.availability import local_manifest
@@ -48,7 +48,7 @@ def _spec(tmp_path, command=None, *, out="out.txt", err="err.txt"):
 def _record(tmp_path, backend_id, *, stdout=True, stderr=True):
     return RunRecord(
         id=RUN_ID,
-        state=RunState.RUNNING,
+        state=RunState.RUNNING, file_state=RunFileState.WAITING,
         created_at="2026-10-13T08:00:00+00:00",
         updated_at="2026-10-13T08:00:00+00:00",
         execution=ExecutionMetadata(LocalTarget(), WorkingDirectory(str(tmp_path)), backend_id, backend=BackendConfig("kkrunner")),
@@ -64,15 +64,15 @@ def _record(tmp_path, backend_id, *, stdout=True, stderr=True):
 def _managed_parts(spec, *, submission_key=RUN_ID, backend=SupervisedBackend, backend_options=None):
     """Prepare one client session without introducing an alternate Job implementation."""
     client = ExecutionClient(backend, backend_options=backend_options)
-    parts = client.create_run_parts(spec, submission_key=submission_key)
-    parts.files.prepare_submission()
-    parts.prepare_job()
-    return parts
+    part_job, part_files = client.create_run_parts(spec, submission_key=submission_key)
+    part_files.prepare_submission()
+    part_job.configure_submission(part_files.prepare_job(), **part_files.observation())
+    return part_job, part_files
 
 
 def _managed_job(spec, *, submission_key=RUN_ID, backend=SupervisedBackend, backend_options=None):
     return _managed_parts(spec, submission_key=submission_key,
-                          backend=backend, backend_options=backend_options).job
+                          backend=backend, backend_options=backend_options)[0]
 
 
 def _attachment(record):
@@ -98,7 +98,7 @@ def test_project_launch_reconnect_and_shared_ticket(tmp_path, monkeypatch):
         patch.setattr(SupervisedBackend, "status", staticmethod(unexpected_status))
         # The receipt, not the recovery request, identifies the launched directory.
         recovered = executor.recover_submission(
-            RUN_ID, SubmissionContext(_record(tmp_path / "other", None).execution),
+            RUN_ID, _record(tmp_path / "other", None).execution,
         )
         assert recovered.ref.token == handle
         assert recovered.directory == str(tmp_path)
@@ -151,7 +151,7 @@ def test_cancel_is_supervisor_owned_and_nonblocking(tmp_path):
 
 def test_missing_ticket_keeps_submission_uncertain(tmp_path):
     assert ExecutionClient(SupervisedBackend).recover_submission(
-        RUN_ID, SubmissionContext(_record(tmp_path, None).execution)
+        RUN_ID, _record(tmp_path, None).execution
     ).disposition is RecoveryDisposition.INDETERMINATE
 
 
@@ -212,19 +212,15 @@ def test_none_stream_paths_are_live_only(tmp_path, monkeypatch):
     runner = _managed_job(spec, submission_key=RUN_ID)
     seen = []
     runner.add_output_listener(lambda text, kind: seen.append((text, kind)))
-    runner.submit()
-    assert runner.wait().return_code == 0
+    assert runner.run().return_code == 0
     assert "".join(text for text, kind in seen if kind == "out") == "output\n"
     assert not (tmp_path / "out.txt").exists()
     assert not (tmp_path / "err.txt").exists()
-    attachment = _attachment(_record(tmp_path, runner.backend_id, stdout=False, stderr=False))
-    parts = ExecutionClient(SupervisedBackend).open_run_parts(attachment)
-    try:
-        assert parts.job.backend_id == runner.backend_id
-        assert parts.files.stream_paths == (None, None)
-        assert parts.job.result.state == RunState.FINISHED
-    finally:
-        parts.close()
+    attached = open_job(ExecutionClient(SupervisedBackend), _attachment(_record(tmp_path, runner.backend_id, stdout=False, stderr=False)))
+    assert attached.backend_id == runner.backend_id
+    assert attached.spec.output_file is None
+    assert attached.spec.error_file is None
+    assert attached.state == RunState.FINISHED
 
 
 def test_untracked_supervised_run_retains_backend_outcome_without_submission_ticket(tmp_path, monkeypatch):
@@ -322,8 +318,8 @@ def test_project_request_flushes_each_declared_file_once(tmp_path):
         input_files=(None, inp, "b.inp"),
         cache_files=(None, cache),
     )
-    parts = _managed_parts(spec, submission_key=RUN_ID)
-    request = parts.job._request
+    part_job, part_files = _managed_parts(spec, submission_key=RUN_ID)
+    request = part_job._request
     assert request["output_files"] == [output.name, str(tmp_path / "a.dat")]
     assert request["protected_files"] == [inp.name, str(tmp_path / "b.inp"), cache.name]
     assert request["protected_patterns"] == []
@@ -357,8 +353,8 @@ def test_local_project_request_uses_common_command_fields(tmp_path):
     spec = replace(
         _spec(tmp_path), mpi_argv=("mpi-program", "input.inp"), mpi_uses_stdin=False, mpi=MpiSpec.from_value(3)
     )
-    parts = _managed_parts(spec, submission_key=RUN_ID)
-    request = parts.job._request
+    part_job, part_files = _managed_parts(spec, submission_key=RUN_ID)
+    request = part_job._request
     for key, value in execution_request(spec).items():
         assert request[key] == __import__("json").loads(__import__("json").dumps(value))
     assert request["mpi_uses_stdin"] is False
@@ -463,7 +459,7 @@ def test_managed_monitor_preserves_malformed_protocol_error(tmp_path, monkeypatc
 
     monkeypatch.setattr(runner.execution, "observe", follow)
     monkeypatch.setattr(runner.execution, "status", status)
-    asyncio.run(runner._monitor())
+    runner.wait()
     assert runner.state is RunState.FINISHED
     assert isinstance(runner.output_error, StreamProtocolError)
 
@@ -517,7 +513,7 @@ def test_local_monitor_uses_in_band_follow_terminal_before_scheduler_status(tmp_
 
     monkeypatch.setattr(job.execution, "observe", follow)
     monkeypatch.setattr(job.execution, "status", never_poll)
-    asyncio.run(job._monitor())
+    job.wait()
     assert job.state is RunState.FINISHED
     assert job.return_code == 0
 
@@ -527,8 +523,7 @@ def test_initial_supervised_named_streams_are_not_delivered_twice(tmp_path):
     runner = _managed_job(spec)
     seen = {"out": [], "err": []}
     runner.add_output_listener(lambda text, kind: seen[kind].append(text))
-    runner.submit()
-    assert runner.wait().return_code == 0
+    assert runner.run().return_code == 0
     assert {kind: "".join(chunks) for kind, chunks in seen.items()} == {"out": "out\n", "err": "err\n"}
     assert (tmp_path / "out.txt").read_text() == "out\n"
     assert (tmp_path / "err.txt").read_text() == "err\n"
@@ -560,7 +555,7 @@ def test_remove_last_listener_only_unsubscribes_output(tmp_path, monkeypatch):
         return JobStatus(RunState.FINISHED, return_code=0)
 
     monkeypatch.setattr(job.execution, "observe", observe)
-    asyncio.run(job._monitor())
+    job.wait()
     assert job.state is RunState.FINISHED
     assert job.return_code == 0
     assert job.output_error is None
@@ -580,7 +575,7 @@ def test_native_terminal_reply_with_output_error_needs_no_status_query(tmp_path,
 
     monkeypatch.setattr(LocalTarget, "follow", follow)
     monkeypatch.setattr(job.execution, "status", forbidden_status)
-    asyncio.run(job._monitor())
+    job.wait()
     assert job.state is RunState.FINISHED
     assert job.return_code == 0
     assert job.failure_phase is None

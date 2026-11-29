@@ -1,7 +1,7 @@
 """Public result-file terminology and client ownership."""
 
-from kkrunner.client import ExecutionClient, LocalTarget, SshTarget
-from kkrunner.backends import PsijBackend
+from kkrunner import RunFileState
+from kkrunner.client import ExecutionClient, FileAccess, LocalTarget, SshTarget
 from kkrunner.files import FileManifest, FileState
 
 
@@ -12,9 +12,9 @@ def test_result_file_names_use_canonical_public_api():
     assert FileState.OVERWRITTEN.value == "overwritten"
 
 
-def test_result_file_retrieval_is_owned_by_shared_client():
-    local = ExecutionClient(PsijBackend, target=LocalTarget())
-    remote = ExecutionClient(PsijBackend, target=SshTarget("cluster"))
+def test_result_file_retrieval_is_target_only():
+    local = FileAccess(LocalTarget())
+    remote = FileAccess(SshTarget("cluster"))
     assert not local.target.supports_file_transfer
     assert remote.target.supports_file_transfer
     assert not local.target.transfers_files()
@@ -81,9 +81,9 @@ def test_local_staging_versions_inputs_before_launch_and_caches_afterwards(tmp_p
             stdin=stream, input_files=(TaskFile(tau, kind="directory"),),
             output_file=output, cache_files=(cache,),
         )
-        parts = ExecutionClient(DirectBackend).create_run_parts(spec)
-        parts.files.prepare_submission()
-        before = parts.files.files
+        part_files = ExecutionClient(DirectBackend).file_session(spec)
+        part_files.prepare_submission()
+        before = part_files.files
         assert source.read_text() == "launch input"
         assert before.input_version(source).digest == file_digest(source)
     assert before.input_version(tau).is_current()
@@ -93,7 +93,7 @@ def test_local_staging_versions_inputs_before_launch_and_caches_afterwards(tmp_p
     (tau / "mesh").write_text("different mesh")
     output.write_text("run output")
     cache.write_text("new cache")
-    result = parts.files.finalize(RunStatus(RunState.FINISHED, return_code=0))
+    result = part_files.finalize(RunStatus(RunState.FINISHED, return_code=0))
     assert result.input_versions == before.input_versions
     assert all(version.state() is FileState.OVERWRITTEN for version in result.input_versions)
     assert result.output_versions[0].is_current()
@@ -111,8 +111,8 @@ def test_local_history_retrieval_does_not_change_missing_artifact_metadata(tmp_p
     files = capture_result_files(FileManifest(stdout=FileEntry(str(output))))
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
-    record = manager.new_record(directory=tmp_path, target=LocalTarget(), files=files)
-    record = manager.transition(record, state=RunState.FINISHED, return_code=0,
+    record = manager.store.save(manager.new_record(directory=tmp_path, target=LocalTarget(), files=files))
+    record = manager.transition(record, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0,
                                 execution=record.execution.submitted("historical"))
     output.unlink()
 
@@ -140,13 +140,13 @@ def test_local_and_shared_result_fetch_do_not_copy(tmp_path, monkeypatch):
         (LocalTarget(), None),
         (SshTarget("cluster"), FileMapping(str(tmp_path), "/work", shared_filesystem=True)),
     ):
-        client = ExecutionClient(target=target)
+        access = FileAccess(target)
         record = manager.new_record(
             directory=tmp_path, remote_directory=None if mapping is None else "/work",
-            target=target, backend=client.backend_config,
+            target=target,
             files=FileManifest(stdout=FileEntry(str(source)), mapping=mapping),
         )
-        assert client.resolve_result_files(record, (source,)) == ()
-        assert client.fetch_result_files(record, (source,), destinations={source: destination}) == ()
+        assert access.resolve_result_files(record, (source,)) == ()
+        assert access.fetch_result_files(record, (source,), destinations={source: destination}) == ()
     assert not destination.exists()
     assert source.read_text() == "result"

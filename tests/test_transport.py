@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from kkrunner import RunFileState
 from kkrunner.files.versions import FileVersion, file_digest
 from kkrunner.targets import LocalTarget, SshTarget
 
@@ -924,14 +925,14 @@ def test_historical_retrieval_continues_after_ssh_command_failure(tmp_path, monk
 
     target = SshTarget("loopback", pool_size=0, python_command=(sys.executable,))
     manager = RunManager(RunStore(tmp_path / "runs"))
-    record = manager.new_record(
+    record = manager.store.save(manager.new_record(
         directory=local, remote_directory=remote, target=target,
         files=FileManifest(
             outputs=tuple(FileEntry(str(path), str(remote / path.name)) for path in (bad, good)),
             mapping=FileMapping(str(local), str(remote)),
         ),
-    )
-    record = manager.transition(record, state=RunState.FAILED,
+    ))
+    record = manager.transition(record, state=RunState.FAILED, file_state=RunFileState.DONE,
                                 execution=record.execution.submitted("historical"))
     restored = manager.retrieve_result_files(record)
     assert not bad.exists()

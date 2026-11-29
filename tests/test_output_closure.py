@@ -4,8 +4,8 @@ import asyncio
 
 import pytest
 
+from kkrunner import RunFileState
 from kkrunner import ExecutionSpec, Run, RunState
-from kkrunner.client.run_parts import RunParts
 from kkrunner.backends import DirectBackend, SupervisedBackend
 from kkrunner.backends.contracts import JobStatus
 from kkrunner.client import ExecutionClient
@@ -36,16 +36,16 @@ def test_local_file_session_closes_only_acquired_output_handles(tmp_path, backen
     stdout = _TrackedOutput(str(tmp_path / "stdout.out"))
     stderr = stdout if merged else _TrackedOutput(str(tmp_path / "stderr.err"))
     spec = ExecutionSpec(("true",), directory=tmp_path, output_file=stdout, error_file=stderr)
-    parts = ExecutionClient(backend).create_run_parts(spec)
+    part_job, part_files = ExecutionClient(backend).create_run_parts(spec)
     # Creating an unstarted session only borrows application streams.
     assert stdout.close_calls == stderr.close_calls == 0
     if acquire:
-        parts.files.prepare_submission()
-        parts.files.prepare_job()
-        parts.files.prepare_job()
+        part_files.prepare_submission()
+        part_files.prepare_job()
+        part_files.prepare_job()
         assert stdout.close_calls == stderr.close_calls == 0
-    parts.close()
-    parts.close()
+    part_files.close()
+    part_files.close()
     assert stdout.close_calls == stderr.close_calls == int(acquire)
 
 
@@ -91,7 +91,7 @@ def test_unknown_backend_monitor_leaves_stream_closure_to_file_session(tmp_path,
 
     monkeypatch.setattr(job.execution, "observe", disconnected)
     monkeypatch.setattr(job.execution, "status", unavailable)
-    asyncio.run(job._monitor())
+    job.wait()
     assert job.state is RunState.UNKNOWN
     assert output.close_calls == 0
     files.close()
@@ -104,30 +104,34 @@ def test_unknown_backend_monitor_leaves_stream_closure_to_file_session(tmp_path,
 def test_managed_job_cleanup_attempts_all_stages(tmp_path, monkeypatch, monitor_fails, finish_fails):
     """Output decoder closure runs even when backend observation fails."""
     calls = []
-    errors = (RuntimeError("monitor failed"), OSError("decoder failed"))
+    errors = (asyncio.CancelledError("observation interrupted"), OSError("decoder failed"))
     job = _managed_job(ExecutionSpec(("true",), directory=tmp_path))
 
-    async def monitor():
-        calls.append("monitor")
+    async def observe(*args, **kwargs):
+        calls.append("observe")
         if monitor_fails:
             raise errors[0]
-        job._apply_status(JobStatus(RunState.FINISHED, return_code=0))
+        return JobStatus(RunState.FINISHED, return_code=0)
 
     def finish_bytes():
         calls.append("finish")
         if finish_fails:
             raise errors[1]
 
-    monkeypatch.setattr(job, "_monitor", monitor)
+    monkeypatch.setattr(job.execution, "observe", observe)
     monkeypatch.setattr(job._output_observers, "finish_bytes", finish_bytes)
-    job._thread_main()
-    assert calls == ["monitor", "finish"]
-    assert job._done.is_set()
     if monitor_fails:
-        assert job.exception is errors[0]
+        # Task cancellation is not guaranteed to preserve exception identity.
+        with pytest.raises(asyncio.CancelledError):
+            job.wait()
         assert job.state is RunState.UNKNOWN
+        with pytest.raises(asyncio.CancelledError):
+            job.wait()
     else:
-        assert job.state is RunState.FINISHED
+        result = job.wait()
+        assert result.state is RunState.FINISHED
+        assert job.wait() == result
+    assert calls == ["observe", "finish"]
     if finish_fails:
         assert job.output_error is errors[1]
 
@@ -137,21 +141,21 @@ def test_confirmed_native_completion_survives_client_cleanup_error(tmp_path, mon
     error = OSError("output decoder failed")
     job = _managed_job(ExecutionSpec(("true",), directory=tmp_path))
 
-    async def finished():
-        job._apply_status(JobStatus(RunState.FINISHED, return_code=0))
+    async def finished(*args, **kwargs):
+        return JobStatus(RunState.FINISHED, return_code=0)
 
     def close_decoder():
         raise error
 
-    monkeypatch.setattr(job, "_monitor", finished)
+    monkeypatch.setattr(job.execution, "observe", finished)
     monkeypatch.setattr(job._output_observers, "finish_bytes", close_decoder)
-    job._thread_main()
+    result = job.wait()
+    assert job.wait() == result
     assert job.state is RunState.FINISHED
     assert job.return_code == 0
     assert job.failure_phase is None
     assert job.output_error is error
     assert job.exception is None
-    assert job._done.is_set()
 
 
 def test_run_reports_file_session_close_error_without_changing_native_outcome(tmp_path, monkeypatch):
@@ -163,19 +167,19 @@ def test_run_reports_file_session_close_error_without_changing_native_outcome(tm
     files.prepare_submission()
     job = _managed_job(spec)
 
-    async def finished():
-        job._apply_status(JobStatus(RunState.FINISHED, return_code=0))
+    async def finished(*args, **kwargs):
+        return JobStatus(RunState.FINISHED, return_code=0)
 
-    monkeypatch.setattr(job, "_monitor", finished)
-    run = Run(RunParts(job, files), client=client)
-    run.start()
+    monkeypatch.setattr(job.execution, "observe", finished)
+    run = Run(job, files, client=client)
     with pytest.raises(OSError, match="cannot close output"):
         run.wait()
     assert job.state is RunState.FINISHED
     assert job.return_code == 0
     assert job.failure_phase is None
-    assert run.state is RunState.FAILED
-    assert run.failure_phase is FailurePhase.ARTIFACTS
+    assert run.state is RunState.FINISHED
+    assert run.file_state is RunFileState.FAILED
+    assert run.file_failure_phase is FailurePhase.ARTIFACTS
     assert output.close_calls == 1
 
 
@@ -184,7 +188,7 @@ def test_staging_failure_closes_acquired_outputs_once(tmp_path, backend, monkeyp
     from kkrunner.client.file_session import FileSession
 
     output = _TrackedOutput(str(tmp_path / "out"))
-    parts = ExecutionClient(backend).create_run_parts(ExecutionSpec(
+    part_job, part_files = ExecutionClient(backend).create_run_parts(ExecutionSpec(
         ("true",), directory=tmp_path, output_file=output, error_file=output,
     ))
 
@@ -193,9 +197,9 @@ def test_staging_failure_closes_acquired_outputs_once(tmp_path, backend, monkeyp
 
     monkeypatch.setattr(FileSession, "_flush_declared_handles", fail)
     with pytest.raises(SubmissionNotStarted, match="flush failed"):
-        parts.files.prepare_submission()
-    parts.close()
-    parts.close()
+        part_files.prepare_submission()
+    part_files.close()
+    part_files.close()
     assert output.close_calls == 1
 
 

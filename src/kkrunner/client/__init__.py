@@ -4,19 +4,15 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from kkrunner.client.execution_client import ExecutionClient
-    from kkrunner.client.contracts import (
-        JobAttachment,
-        JobProtocol,
-        SubmissionContext,
-    )
+    from kkrunner.client.file_access import FileAccess
+    from kkrunner.client.contracts import JobAttachment
     from kkrunner.client.pool import ClientPool, default_client_pool
     from kkrunner.client.staging import StagingSpec
     from kkrunner.targets import LocalTarget, SshTarget, Target
 
 __all__ = [
-    "ExecutionClient", "StagingSpec",
-    "ClientPool", "JobAttachment", "JobProtocol",
-    "SubmissionContext", "LocalTarget",
+    "ExecutionClient", "FileAccess", "StagingSpec",
+    "ClientPool", "JobAttachment", "LocalTarget",
     "SshTarget", "Target", "default_client_pool",
 ]
 
@@ -24,11 +20,12 @@ __all__ = [
 def __getattr__(name):
     if name == "ExecutionClient":
         from .execution_client import ExecutionClient as value
+    elif name == "FileAccess":
+        from .file_access import FileAccess as value
     elif name == "StagingSpec":
         from .staging import StagingSpec as value
-    elif name in ("JobAttachment", "JobProtocol", "SubmissionContext"):
-        from . import contracts
-        value = getattr(contracts, name)
+    elif name == "JobAttachment":
+        from .contracts import JobAttachment as value
     elif name in ("ClientPool", "default_client_pool"):
         from . import pool
         value = getattr(pool, name)

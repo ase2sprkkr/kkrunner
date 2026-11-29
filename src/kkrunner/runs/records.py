@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from kkrunner.runs.stores import RunStoreProtocol
 
 from kkrunner.files.manifest import FileManifest
-from kkrunner.runs.base import FailurePhase, RunState
+from kkrunner.execution import FailurePhase, RunFileState, RunState
 from kkrunner.runs.metadata import freeze_metadata
 from kkrunner.runs.model import ExecutionMetadata
 from kkrunner.support.durability import (
@@ -24,15 +24,11 @@ from kkrunner.support.durability import (
 )
 from kkrunner.support.file_locks import FileLock
 
-_RUN_RECORD_SCHEMA_VERSION = 1
+_RUN_RECORD_SCHEMA_VERSION = 2
 
 
 class ActiveRunDeletionError(RuntimeError):
     """Removing active history requires an explicit dangerous override."""
-
-
-class ForgottenRunError(RuntimeError):
-    """An old observer cannot recreate deliberately removed history."""
 
 
 class CorruptRunRecord(RuntimeError):
@@ -62,6 +58,9 @@ class RunRecord:
     updated_at: str
     execution: ExecutionMetadata
     files: FileManifest
+    file_state: RunFileState
+    file_failure_phase: Optional[FailurePhase] = None
+    file_message: Optional[str] = None
     finished_at: Optional[str] = None
     return_code: Optional[int] = None
     message: Optional[str] = None
@@ -114,11 +113,21 @@ class RunRecord:
             raise TypeError("files must describe a FileManifest")
         if not isinstance(self.state, RunState):
             object.__setattr__(self, "state", RunState(self.state))
-        if self.failure_phase is not None and not isinstance(self.failure_phase, FailurePhase):
-            object.__setattr__(self, "failure_phase", FailurePhase(self.failure_phase))
+        object.__setattr__(self, "file_state", RunFileState(self.file_state))
+        if self.file_message is not None and not isinstance(self.file_message, str):
+            raise TypeError("file_message must be a string or None")
+        for name in ("failure_phase", "file_failure_phase"):
+            phase = getattr(self, name)
+            if phase is not None:
+                object.__setattr__(self, name, FailurePhase(phase))
         if type(self.schema_version) is not int or self.schema_version != _RUN_RECORD_SCHEMA_VERSION:
             raise ValueError(f"unsupported schema version {self.schema_version}; expected {_RUN_RECORD_SCHEMA_VERSION}")
 
+
+    @property
+    def is_active(self):
+        """The record still owns a calculation/file reservation."""
+        return not self.file_state.is_terminal
 
     @property
     def key(self):
@@ -195,7 +204,7 @@ class RunStore:
 
     def _path(self, record):
         directory = (self.directory / self._bucket(record.created_at)
-                     if record.state.is_terminal else self._active_directory)
+                     if not record.is_active else self._active_directory)
         return directory / f"{record.id}.json"
 
     def _move_record(self, source, destination):
@@ -212,11 +221,9 @@ class RunStore:
             return
         for day in self._day_directories(newest=False):
             for path in day.glob("*.json"):
-                if self._forgotten_path(path.stem).is_file():
-                    continue
                 with FileLock(self._run_lock_path(path.stem)):
                     record = self._decode(path)
-                    if record.state.is_terminal:
+                    if not record.is_active:
                         continue
                     destination = self._path(record)
                     if destination.exists():
@@ -237,17 +244,8 @@ class RunStore:
         validate_run_id(run_id)
         return self.directory / ".locks" / f"{run_id}.lock"
 
-    def _forgotten_path(self, run_id):
-        return self.directory / ".forgotten" / f"{run_id}.json"
-
-    def _assert_not_forgotten(self, run_id):
-        if self._forgotten_path(run_id).exists():
-            raise ForgottenRunError(f"Run {run_id!r} was deliberately removed")
-
     def _path_for_id(self, run_id):
         validate_run_id(run_id)
-        if self._forgotten_path(run_id).is_file():
-            raise FileNotFoundError(run_id)
         filename = f"{run_id}.json"
         paths = tuple(folder / filename
                       for folder in (self._active_directory, *self._day_directories(newest=True))
@@ -275,7 +273,11 @@ class RunStore:
                 raise TypeError("Run record must be a JSON object")
             version = data.get("schema_version")
             if version != _RUN_RECORD_SCHEMA_VERSION:
-                raise ValueError(f"unsupported schema version {version!r}; expected {_RUN_RECORD_SCHEMA_VERSION}")
+                raise ValueError(
+                    f"unsupported schema version {version!r}; expected {_RUN_RECORD_SCHEMA_VERSION}. "
+                    "Finish or recover existing runs with their original KKRunner version, "
+                    "then explicitly archive the old store or select a new empty store."
+                )
             # Earlier records stored a redundant client processing token.
             # It has no bearing on the durable execution or artifact identity.
             data.pop("processing_attempt", None)
@@ -306,7 +308,7 @@ class RunStore:
         destination = self._path(record)
         path = destination
         if previous_path is not None and previous_path != destination:
-            if record.state.is_terminal:
+            if not record.is_active:
                 # Publish terminal state before removing the active entry.
                 # A crash can leave a terminal record in active/, never an
                 # active reservation hidden in the dated history.
@@ -334,44 +336,26 @@ class RunStore:
             yield
 
     def save(self, record: RunRecord):
-        """Create a record, allowing only an identical idempotent repeat.
-
-        Existing records can change only through update(), under their global
-        per-ID lock. An ID is unique across all date shards of this store.
-        """
+        """Create a new record; existing records can change only through update()."""
         self._ensure_layout()
         with self._lock, FileLock(self._run_lock_path(record.id)):
-            self._assert_not_forgotten(record.id)
             try:
-                path = self._path_for_id(record.id)
+                self._path_for_id(record.id)
             except FileNotFoundError:
                 return self._write_unlocked(record)
-            latest = replace(self._decode(path), store=self)
-            if latest != record:
-                raise ValueError("Run already exists; update cannot replace identity or metadata")
-            self._finish_move(latest, path)
-            return latest
+            raise ValueError(f"Run id {record.id!r} already exists")
 
     def update(self, record: RunRecord, updater):
+        """Update an existing record; a missing record is never recreated."""
         self._ensure_layout()
         with self._lock, FileLock(self._run_lock_path(record.id)):
-            self._assert_not_forgotten(record.id)
-            try:
-                previous_path = self._path_for_id(record.id)
-            except FileNotFoundError:
-                if record.state != RunState.NEW:
-                    raise
-                latest = replace(record, store=self)
-                previous_path = None
-            else:
-                latest = replace(self._decode(previous_path), store=self)
+            previous_path = self._path_for_id(record.id)
+            latest = replace(self._decode(previous_path), store=self)
             if latest.created_at != record.created_at:
                 raise ValueError("Run id already belongs to a different persistent identity")
             updated = updater(latest)
             validate_update(latest, updated)
-            # Returning the authoritative record is an explicit no-op, not
-            # a request to repeat its durable publication.
-            if previous_path is not None and updated is latest:
+            if updated is latest:
                 self._finish_move(latest, previous_path)
                 return latest
             return self._write_unlocked(updated, previous_path=previous_path)
@@ -400,7 +384,7 @@ class RunStore:
                                         previous_path=previous_path)
 
     def discard(self, record):
-        """Remove an exact, owner-scoped reservation without a tombstone.
+        """Remove an exact, owner-scoped reservation.
 
         Its observation lock must still be held by the scope's owner.
         """
@@ -414,8 +398,7 @@ class RunStore:
     def forget(self, run, *, force=False):
         """Forget persisted metadata, never the running process or result files.
 
-        Active or unknown jobs require force=True. A durable tombstone prevents
-        a stale observer from recreating the removed record on completion.
+        Active or unknown jobs require force=True. Updates never recreate missing records.
         """
         with self.submission_lock():
             return self.forget_under_submission_lock(run, force=force)
@@ -432,18 +415,14 @@ class RunStore:
         with self._lock, FileLock(self._run_lock_path(run_id)):
             path = self._path_for_id(run_id)
             record = replace(self._decode(path), store=self)
-            if not record.state.is_terminal and not force:
+            if not isinstance(run, str) and record.created_at != run.created_at:
+                raise ValueError("Run id already belongs to a different persistent identity")
+            if record.is_active and not force:
                 raise ActiveRunDeletionError(
                     f"Run {run_id!r} is {record.state.value}; its process may "
                     "still be active. Use force=True to forget it without "
                     "stopping the execution."
                 )
-            tombstone = self._forgotten_path(run_id)
-            durable_mkdir(tombstone.parent, parents=True, exist_ok=True, mode=0o700)
-            durable_write_json(
-                tombstone, {"run_id": run_id, "created_at": record.created_at},
-                mode=0o600, sort_keys=True,
-            )
             path.unlink()
             fsync_directory(path.parent)
             return record
@@ -470,8 +449,6 @@ class RunStore:
     def _records_in_directory(self, directory, *, newest, on_error=None):
         records = []
         for path in directory.glob("*.json"):
-            if self._forgotten_path(path.stem).is_file():
-                continue
             try:
                 records.append(replace(self._decode(path), store=self))
             except FileNotFoundError:
@@ -510,7 +487,7 @@ class RunStore:
             if active is True and migrated:
                 records = tuple(record for record in self._records_in_directory(
                     self._active_directory, newest=newest, on_error=on_error,
-                ) if not record.state.is_terminal)
+                ) if record.is_active)
                 return records[:limit]
 
             # Terminal entries can remain in active/ after an interrupted move.
@@ -559,9 +536,9 @@ class RunStore:
                             on_error(exc)
                         continue
                     seen.add(record.id)
-                    if active is True and record.state.is_terminal:
+                    if active is True and not record.is_active:
                         continue
-                    if active is False and not record.state.is_terminal:
+                    if active is False and record.is_active:
                         continue
                     records.append(record)
                     if limit is not None and len(records) >= limit:

@@ -7,7 +7,7 @@ when only the execution contracts are required.
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from kkrunner.execution import FailurePhase, MpiNotFoundWarning, MpiSpec, RunState
+    from kkrunner.execution import FailurePhase, MpiNotFoundWarning, MpiSpec, RunFileState, RunState
     from kkrunner.runs.base import ExecutionOutcome, ExecutionSpec, RunStatus
     from kkrunner.runs.manager import (
         DuplicateSubmissionError,
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from kkrunner.runs.files import HistoricalFileMismatchError
     from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
     from kkrunner.runs.processing import ProcessingPending
-    from kkrunner.runs.records import ActiveRunDeletionError, CorruptRunRecord, ForgottenRunError, RunRecord, RunStore
+    from kkrunner.runs.records import ActiveRunDeletionError, CorruptRunRecord, RunRecord, RunStore
     from kkrunner.runs.memory_store import MemoryRunStore
     from kkrunner.runs.stores import RunStoreProtocol
     from kkrunner.runs.run import Run
@@ -24,7 +24,6 @@ if TYPE_CHECKING:
 __all__ = [
     "ActiveRunDeletionError",
     "CorruptRunRecord",
-    "ForgottenRunError",
     "DuplicateSubmissionError",
     "ExecutionMetadata",
     "ExecutionOutcome",
@@ -38,6 +37,7 @@ __all__ = [
     "RunManager",
     "RunRecord",
     "RunState",
+    "RunFileState",
     "RunStatus",
     "RunStore",
     "MemoryRunStore",
@@ -54,7 +54,7 @@ def __getattr__(name):
     ):
         from . import base
         value = getattr(base, name)
-    elif name in ("FailurePhase", "MpiNotFoundWarning", "MpiSpec", "RunState"):
+    elif name in ("FailurePhase", "MpiNotFoundWarning", "MpiSpec", "RunFileState", "RunState"):
         from kkrunner import execution
         value = getattr(execution, name)
     elif name in (
@@ -82,7 +82,6 @@ def __getattr__(name):
     elif name in (
         "ActiveRunDeletionError",
         "CorruptRunRecord",
-        "ForgottenRunError",
         "RunRecord",
         "RunStore",
     ):

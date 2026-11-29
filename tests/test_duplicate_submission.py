@@ -14,8 +14,7 @@ from kkrunner.runs.manager import RunManager
 
 
 class _Runner:
-    def __init__(self, callback=None):
-        self.callback = callback
+    def __init__(self):
         self.state = RunState.NEW
         self.backend_id = None
         self._done = Event()
@@ -39,6 +38,9 @@ class _Runner:
     def configure_submission(self, request, **observation):
         pass
 
+    def configure_observation(self, **observation):
+        pass
+
     def status(self):
         return JobStatus(self.state, return_code=self.return_code)
 
@@ -49,13 +51,15 @@ class _Runner:
         self.backend_id = "job"
         self.state = RunState.QUEUED
 
-    def wait(self):
-        self._done.wait(2)
-        return self.result
-
-    def run(self):
+    async def submit_async(self, *, on_submitted=None):
         self.submit()
-        return self.wait()
+        if on_submitted is not None:
+            await on_submitted()
+        return self.status()
+
+    async def wait_async(self):
+        assert self._done.is_set(), "The test must complete the native job before waiting"
+        return self.result
 
     def cancel(self):
         self.state = RunState.CANCELLED
@@ -68,8 +72,6 @@ class _Runner:
         self.result.return_code = 0
         self.state = RunState.FINISHED
         self._done.set()
-        if self.callback:
-            self.callback(self.result)
 
 
 class _Executor(ExecutionClient):
@@ -77,19 +79,17 @@ class _Executor(ExecutionClient):
         super().__init__(SupervisedBackend)
         self.runners = []
 
-    def acknowledge_submission(self, record):
+    async def acknowledge_submission_async(self, record):
         pass
 
-    def acknowledge(self, record):
+    async def acknowledge_async(self, record):
         pass
 
-    def create_run_parts(self, spec, *, submission_key=None, callback=None):
-        parts = super().create_run_parts(spec, submission_key=submission_key, callback=callback)
-        runner = _Runner(callback)
+    def create_run_parts(self, spec, *, submission_key=None):
+        runner = _Runner()
         runner.spec = spec
         self.runners.append(runner)
-        parts.job = runner
-        return parts
+        return runner, self.file_session(spec)
 
 
 def _run(manager, executor, directory, *, task="DOS", dataset="case"):
