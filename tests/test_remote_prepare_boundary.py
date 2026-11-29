@@ -78,12 +78,10 @@ def test_remote_manifest_uses_same_declarations_as_local(tmp_path):
     client = ExecutionClient("kkrunner", target=SshTarget("cluster"))
     manifest = asyncio.run(FileContext(client.target, spec.staging).map_manifest(local))
 
-    assert tuple(e.local_path for e in manifest.inputs) == (
-        str(directory / "main.inp"), str(directory / "extra.inp"),
-    )
-    assert tuple(e.remote_path for e in manifest.inputs) == (
-        str(remote / "local" / "main.inp"), str(remote / "local" / "extra.inp"),
-    )
+    assert manifest.input.local_path == str(directory / "main.inp")
+    assert manifest.input.remote_path == str(remote / "local" / "main.inp")
+    assert tuple(e.local_path for e in manifest.inputs) == (str(directory / "extra.inp"),)
+    assert tuple(e.remote_path for e in manifest.inputs) == (str(remote / "local" / "extra.inp"),)
     assert tuple(e.local_path for e in manifest.outputs) == tuple(e.local_path for e in local.outputs)
     assert tuple(e.local_path for e in manifest.outputs) == (
         str(directory / "one.dat"), str(directory / "two.dat"),
@@ -126,12 +124,12 @@ def test_remote_file_preparation_uses_validated_manifest(tmp_path):
         assert request["output_files"] == [
             str(remote / "work" / "one.dat"), str(remote / "work" / "cut-*.dat"),
         ]
-        assert request["cache_files"] == [
-            str(remote / "work" / "restart.dat"), str(remote / "work" / "checkpoint-*.dat"),
-        ]
-        assert request["input_files"] == [str(remote / "work" / "restart.dat")]
+        assert request["protected_files"] == [str(remote / "work" / "restart.dat")]
+        assert request["protected_patterns"] == [str(remote / "work" / "checkpoint-*.dat")]
         assert [entry.remote_path for entry in session.files.outputs] == request["output_files"]
-        assert [cache.file.remote_path for cache in session.files.caches] == request["cache_files"]
+        assert [cache.file.remote_path for cache in session.files.caches] == [
+            *request["protected_files"], *request["protected_patterns"],
+        ]
     finally:
         session.close()
 
@@ -147,10 +145,8 @@ def test_postprocessing_rejected_submit_preserves_error_and_does_not_monitor(tmp
     def rejected():
         raise failure
 
-    if method == "submit":
-        monkeypatch.setattr(run._file_session, "prepare_submission", rejected)
-    else:
-        monkeypatch.setattr(run._job, "start", rejected)
+    # For a new Run both entry points share the same submission path.
+    monkeypatch.setattr(run._file_session, "prepare_submission", rejected)
     with pytest.raises(SubmissionNotStarted, match="preflight refused") as caught:
         getattr(run, method)()
     assert caught.value is failure

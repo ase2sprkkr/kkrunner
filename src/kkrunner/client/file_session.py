@@ -6,7 +6,6 @@ Run owns the session and invokes it before and after a distinct Job.
 
 from __future__ import annotations
 
-import glob
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -18,7 +17,7 @@ from kkrunner.files.manifest import (
     FileManifest,
     FileSyncPolicy,
 )
-from kkrunner.files.paths import file_path, has_file_magic, path_matches
+from kkrunner.files.paths import file_path, path_matches, rooted_literal_pattern
 from kkrunner.files.queries import directory_digest, local_file_signature
 from kkrunner.files.streams import OutputStreams
 from kkrunner.files.versions import FileVersion, file_digest
@@ -41,9 +40,14 @@ class FileSession:
         self._prepared = None
         self._streams = None
         self._closed = False
-        self.input_file = self._local_path(spec.input_file)
-        self.output_file = self._local_path(spec.output_file)
-        self.error_file = self._local_path(spec.error_file)
+        if not context.target.is_local:
+            for value, entry in (
+                (spec.input_file, self._files.input),
+                (spec.output_file, self._files.stdout),
+                (spec.error_file, self._files.stderr),
+            ):
+                if value is not None and (entry is None or entry.local_path is None):
+                    raise ValueError("Remote execution requires named files")
 
     @property
     def files(self):
@@ -79,14 +83,6 @@ class FileSession:
     @property
     def files_are_local(self):
         return not self.context.transfers_files
-
-    def _local_path(self, value):
-        if value is None:
-            return None
-        try:
-            return file_path(value, self.spec.directory, required=not self.is_local)
-        except ValueError as exc:
-            raise ValueError("Remote execution requires named files") from exc
 
     async def _stage_file(self, entry, used, *, required=True, uploads=None, remote_values=None):
         if entry is None:
@@ -219,7 +215,7 @@ class FileSession:
 
         for cache in manifest.caches:
             entry = cache.file
-            if has_file_magic(entry.local_path):
+            if manifest.is_pattern(entry):
                 patterns.append(entry.remote_path)
                 await self._stage_input_pattern(
                     input_patterns[entry.local_path], used, remote_root, required=False,
@@ -236,7 +232,8 @@ class FileSession:
         if self.context.output_files != FileSyncPolicy.NEVER and (patterns or exact):
             # Capture pre-run baselines after staging in one metadata request.
             entries = await self.context.target.query_files(
-                [*patterns, *exact], root=remote_root,
+                [*patterns, *(rooted_literal_pattern(path, remote_root) for path in exact)],
+                root=remote_root,
             )
             signatures = {
                 item["path"]: (item["size"], item["mtime_ns"])
@@ -282,7 +279,7 @@ class FileSession:
         )
         return tuple(entry for entry in entries if entry.collect
                      and entry.local_path is not None and entry.remote_path is not None
-                     and entry.source_pattern is None and has_file_magic(entry.remote_path))
+                     and self._files.is_pattern(entry))
 
     async def _resolve_result_patterns(self, required, on_resolved):
         """Freeze all remote output/cache glob members before any download."""
@@ -340,7 +337,7 @@ class FileSession:
         concrete = tuple(entry for entry in entries
                          if entry is not None and entry.collect and entry.kind == "file"
                          and entry.local_path is not None and entry.remote_path is not None
-                         and (entry.source_pattern is not None or not has_file_magic(entry.remote_path)))
+                         and not self._files.is_pattern(entry))
         transport = self.context.target
         policy = self.context.output_files
         compare = kind == "output" or policy == FileSyncPolicy.NEVER
@@ -375,12 +372,19 @@ class FileSession:
                     digest=compare and policy != FileSyncPolicy.ALWAYS,
                 ) if candidates else ()
                 by_path = {item["path"]: item for item in observed}
+                # A required pattern requires a match, not every individual
+                # member. A disappeared member must not publish stale local data.
+                if (mandatory and members and len(candidates) == len(members)
+                        and all(item["status"] == "missing" for item in observed)):
+                    raise FileNotFoundError(f"Declared remote output pattern no longer has any files: {pattern}")
                 downloads = []
                 for entry in candidates:
                     local, remote = entry.local_path, entry.remote_path
                     item = by_path[remote]
                     if compare:
-                        available, transfer = self._output_file_action(local, remote, mandatory, item)
+                        available, transfer = self._output_file_action(
+                            local, remote, mandatory and item["status"] != "missing", item,
+                        )
                     else:
                         signature = ((item["size"], item["mtime_ns"])
                                      if item["status"] == "ok" and item["type"] == "file" else None)
@@ -416,12 +420,14 @@ class FileSession:
         # of the live FOLLOW stream. NEVER disables transfers for all outputs;
         # existing identical copies (including shared mounts) remain usable.
         required = required and self.context.output_files != FileSyncPolicy.NEVER
-        declarations = tuple(entry for entry in (self._files.stdout, self._files.stderr, *self._files.outputs)
+        manifest = self._files
+        declarations = tuple(entry for entry in (manifest.stdout, manifest.stderr, *manifest.outputs)
                              if entry is not None and entry.collect and entry.source_pattern is None
                              and entry.remote_path is not None and entry.local_path is not None)
+        patterns = [entry for entry in declarations if manifest.is_pattern(entry)]
         seen_remote = set()
         for entry in declarations:
-            if has_file_magic(entry.remote_path) or entry.remote_path in seen_remote:
+            if manifest.is_pattern(entry) or entry.remote_path in seen_remote:
                 continue
             seen_remote.add(entry.remote_path)
             # A completed transfer belongs to this run even if its remote
@@ -433,7 +439,6 @@ class FileSession:
                 kind=entry.kind,
             )
 
-        patterns = [entry for entry in declarations if has_file_magic(entry.remote_path)]
         if patterns:
             await self._sync_patterns(
                 patterns, kind="output", required=required, seen_remote=seen_remote,
@@ -548,7 +553,7 @@ class FileSession:
             entry = cache.file
             if entry.remote_path is None or entry.local_path is None or entry.source_pattern is not None:
                 continue
-            if has_file_magic(entry.remote_path):
+            if self._files.is_pattern(entry):
                 patterns.append(entry)
             else:
                 exact.add(entry.remote_path)
@@ -575,13 +580,11 @@ class FileSession:
         from kkrunner.support.durability import sync_file
 
         used = {}
-        primary = next((entry for entry in manifest.inputs
-                        if entry.local_path == self.input_file), None)
         # Resolve all local source patterns before the first upload. The
         # staging routines below consume only these exact source/target pairs.
         input_patterns = {}
         for entry in (*manifest.inputs, *(cache.file for cache in manifest.caches)):
-            if entry is primary or not has_file_magic(entry.local_path):
+            if not manifest.is_pattern(entry):
                 continue
             if entry.local_path not in input_patterns:
                 input_patterns[entry.local_path] = self.context.expand_input(
@@ -600,13 +603,11 @@ class FileSession:
         for path in local_inputs:
             if os.path.isfile(path):
                 sync_file(path)
-        input_target = await self._stage_file(primary, used)
+        input_target = await self._stage_file(manifest.input, used)
         stdin_target = await self._stage_file(manifest.stdin, used)
         for entry in manifest.inputs:
-            if entry is primary:
-                continue
             required = not entry.optional
-            if has_file_magic(entry.local_path):
+            if manifest.is_pattern(entry):
                 await self._stage_input_pattern(
                     input_patterns[entry.local_path], used, manifest.mapping.remote_root,
                     required=required,
@@ -630,10 +631,14 @@ class FileSession:
             output_file=output_target, error_file=error_target,
             output_files=(entry.remote_path for entry in manifest.outputs),
             output_directories=(entry.remote_path for entry in manifest.outputs if entry.kind == "directory"),
-            cache_files=(cache.file.remote_path for cache in manifest.caches),
-            # Target cleanup consumes glob declarations. These staged paths
-            # are already concrete and must not be interpreted a second time.
-            input_files=(glob.escape(target) for target in used),
+            protected_files=(
+                *used,
+                *(entry.remote_path
+                  for entry in (*manifest.inputs, *(cache.file for cache in manifest.caches))
+                  if not manifest.is_pattern(entry)),
+            ),
+            protected_patterns=(cache.file.remote_path for cache in manifest.caches
+                                if manifest.is_pattern(cache.file)),
         )
         versions = await self._input_versions(manifest, inputs)
         return request, replace(manifest, caches=caches, input_versions=versions)
@@ -670,7 +675,7 @@ class FileSession:
             entry.remote_path: (entry.local_path, entry.kind)
             for cache in self._files.caches
             if (entry := cache.file).remote_path is not None and entry.local_path is not None
-            and (entry.source_pattern is not None or not has_file_magic(entry.remote_path))
+            and not self._files.is_pattern(entry)
         })
 
     def _flush_declared_handles(self):
@@ -691,16 +696,15 @@ class FileSession:
         if self.is_local:
             directory, manifest = await self._resolve_footprint()
             from kkrunner.client.execution_request import execution_request
-            declaration = self.spec
-            if self._allow_live_streams:
-                declaration = replace(self.spec, **{
-                    name: file_path(getattr(self.spec, name), self.spec.directory)
-                    for name in ("stdin", "output_file", "error_file")
-                })
-            request = execution_request(declaration)
+            request = execution_request(
+                self.spec, manifest=manifest, allow_live_streams=self._allow_live_streams,
+            )
             try:
                 self._flush_declared_handles()
-                versions = snapshot_file_entries(manifest.input_entries, sync=True)
+                versions = snapshot_file_entries(
+                    manifest.input_entries, sync=True,
+                    is_pattern=manifest.is_pattern,
+                )
                 return request, replace(manifest, input_versions=versions)
             except OSError as exc:
                 raise SubmissionNotStarted(str(exc)) from exc
@@ -798,19 +802,17 @@ class FileSession:
 
     @property
     def stream_paths(self):
-        return (
-            None if self._files.stdout is None else (self._files.stdout.local_path if self.is_local else self._files.stdout.remote_path),
-            None if self._files.stderr is None else (self._files.stderr.local_path if self.is_local else self._files.stderr.remote_path),
-        )
+        return self._files.stream_paths(remote=not self.is_local)
 
     def observation(self):
         """A new observer replays named streams independently of local files."""
+        paths = self.stream_paths
         return {
             "stream_offsets": {
-                "out": None if self.spec.is_partial and self.spec.output_file is None else 0,
-                "err": None if self.spec.is_partial and self.spec.error_file is None else 0,
+                kind: None if self.spec.is_partial and path is None else 0
+                for kind, path in zip(("out", "err"), paths)
             },
-            "stream_paths": self.stream_paths,
+            "stream_paths": paths,
         }
 
     async def _synchronize(self, *, required):
@@ -825,7 +827,7 @@ class FileSession:
         """Finalize owned files on the existing event loop, if any."""
         if not status.state.is_terminal:
             raise RuntimeError("Cannot finalize files before terminal backend status")
-        from kkrunner.runs.states import NO_EXECUTION_FAILURES
+        from kkrunner.execution import NO_EXECUTION_FAILURES
 
         try:
             self.close()

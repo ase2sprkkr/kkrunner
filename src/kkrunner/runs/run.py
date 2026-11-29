@@ -20,7 +20,8 @@ from kkrunner.runs.base import (
     wait_for_monitor,
 )
 from kkrunner.runs.processing import ProcessingPending
-from kkrunner.runs.states import NO_ARTIFACTS_FAILURES, NO_EXECUTION_FAILURES, project_run_state
+from kkrunner.execution import NO_EXECUTION_FAILURES
+from kkrunner.runs.states import NO_ARTIFACTS_FAILURES, project_run_state
 from kkrunner.runs.stores import resolve_record, store_for
 
 
@@ -277,10 +278,11 @@ class Run:
         try:
             self._job.wait()
             raw_state = self._job.state
+            files = self._file_session.files
             outcome = ExecutionOutcome(
-                input_file=self._file_session.input_file,
-                output_file=self._file_session.output_file,
-                error_file=self._file_session.error_file,
+                input_file=files.input_file,
+                output_file=files.output_file,
+                error_file=None if files.stderr is None else files.stderr.local_path,
                 return_code=self._job.return_code,
             )
             self.result = outcome

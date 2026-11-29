@@ -128,3 +128,177 @@ def test_target_request_normalizes_directory_outputs_before_cleanup(tmp_path):
     assert request["output_files"] == request["output_directories"] == [str(tree)]
     prepare_target_outputs(request)
     assert not tree.exists()
+
+
+def test_local_cleanup_protects_literal_directory_inputs_and_cache(tmp_path):
+    from kkrunner import TaskFile
+    from kkrunner.files.availability import prepare_target_outputs
+
+    for name in ("input[1]", "cache[1]"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "data.dat").write_text(name)
+    stale = tmp_path / "stale.dat"
+    stale.write_text("stale")
+    spec = ExecutionSpec(
+        ("true",), directory=tmp_path,
+        input_files=(TaskFile("input[1]", kind="directory"),),
+        cache_files=(TaskFile("cache[1]", kind="directory"),),
+        output_files=("**/*.dat",),
+    )
+    prepare_target_outputs(execution_request(spec))
+    assert not stale.exists()
+    for name in ("input[1]", "cache[1]"):
+        assert (tmp_path / name / "data.dat").read_text() == name
+
+
+@pytest.mark.parametrize("name", ["results[1]", "results*"])
+def test_directory_output_cleanup_uses_exact_declared_name(tmp_path, name):
+    from kkrunner import TaskFile
+    from kkrunner.backends.support.messages import normalize_request
+    from kkrunner.files.availability import prepare_target_outputs, discover_local_files
+    from kkrunner.files.manifest import FileManifest
+
+    output = tmp_path / name
+    other = tmp_path / "results1"
+    for tree in (output, other):
+        tree.mkdir()
+        (tree / "data").write_text("old")
+    spec = ExecutionSpec(
+        ("true",), directory=tmp_path,
+        output_files=(TaskFile(name, kind="directory"),),
+    )
+    prepare_target_outputs(normalize_request(execution_request(spec)))
+    assert not output.exists()
+    assert (other / "data").read_text() == "old"
+    output.mkdir()
+    (output / "data").write_text("new")
+    found = discover_local_files(FileManifest.from_spec(spec))
+    assert len(found.outputs) == 1
+    assert found.outputs[0].local_path == str(output)
+    assert found.outputs[0].availability_state == "available"
+
+
+def test_literal_directory_output_still_protects_contained_input(tmp_path):
+    from kkrunner import TaskFile
+    from kkrunner.files.availability import prepare_target_outputs
+
+    output = tmp_path / "results[1]"
+    output.mkdir()
+    protected = output / "input.dat"
+    protected.write_text("keep")
+    stale = tmp_path / "stale"
+    stale.write_text("old")
+    spec = ExecutionSpec(
+        ("true",), directory=tmp_path,
+        input_file=str(protected),
+        output_files=(str(stale), TaskFile("results[1]", kind="directory")),
+    )
+    with pytest.raises(ValueError, match="Directory output contains input/cache"):
+        prepare_target_outputs(execution_request(spec))
+    assert protected.read_text() == "keep"
+    assert stale.read_text() == "old"
+
+
+def test_manifest_persists_primary_input_separately_from_auxiliary_inputs(tmp_path):
+    from dataclasses import asdict, replace
+    from kkrunner import TaskFile
+    from kkrunner.files import FileManifest
+
+    auxiliary = ExecutionSpec(
+        ("true",), directory=tmp_path, input_files=("*.dat",),
+    )
+    files = FileManifest.from_spec(auxiliary)
+    assert files.input is None
+    assert files.input_file is None
+    assert files.is_pattern(files.inputs[0])
+    spec = replace(auxiliary, input_file=TaskFile("input[1]", write=True),
+                   input_files=("*.dat", "input[1]"))
+    files = FileManifest.from_spec(spec)
+    primary = str(tmp_path / "input[1]")
+    assert files.input_file == primary
+    assert files.input.write
+    assert len(files.inputs) == 1
+    assert files.input_entries == (files.input, *files.inputs)
+    assert not files.is_pattern(files.input)
+    assert files.is_pattern(files.inputs[0])
+    assert files.output_excluded(primary)
+    assert not files.output_excluded(str(tmp_path / "input1"))
+    restored = FileManifest(**asdict(files))
+    assert restored == files
+    assert restored.input_file == primary
+
+
+def test_cleanup_protects_missing_literal_cache_inside_directory_output(tmp_path):
+    from kkrunner import TaskFile
+    from kkrunner.backends.support.messages import normalize_request
+    from kkrunner.files.availability import prepare_target_outputs
+
+    output = tmp_path / "results"
+    output.mkdir()
+    stale = output / "old.dat"
+    stale.write_text("old")
+    cache = output / "cache[1]"
+    spec = ExecutionSpec(
+        ("true",), directory=tmp_path,
+        cache_files=(TaskFile("results/cache[1]", kind="directory"),),
+        output_files=(TaskFile("results", kind="directory"),),
+    )
+    request = normalize_request(execution_request(spec))
+    assert request["protected_files"] == [str(cache)]
+    assert not request["protected_patterns"]
+    assert not cache.exists()
+    with pytest.raises(ValueError, match="Directory output contains input/cache"):
+        prepare_target_outputs(request)
+    assert stale.read_text() == "old"
+
+
+def test_protection_request_accepts_named_auxiliary_file_handle(tmp_path):
+    path = tmp_path / "input.dat"
+    with path.open("w") as stream:
+        request = execution_request(ExecutionSpec(
+            ("true",), directory=tmp_path, input_files=(stream,),
+        ))
+    assert request["protected_files"] == [str(path)]
+    assert not request["protected_patterns"]
+
+
+@pytest.mark.parametrize("old_field", ["input_files", "cache_files"])
+def test_cleanup_rejects_obsolete_protection_contract_before_deleting(tmp_path, old_field):
+    from kkrunner.backends.support.messages import normalize_request
+    from kkrunner.files.availability import prepare_target_outputs
+
+    output = tmp_path / "result.dat"
+    output.write_text("keep")
+    request = normalize_request({
+        "argv": ["true"], "directory": str(tmp_path),
+        "output_files": [str(output)], old_field: [str(output)],
+    })
+    with pytest.raises(ValueError, match="requires protected_files"):
+        prepare_target_outputs(request)
+    assert output.read_text() == "keep"
+
+
+def test_local_request_does_not_reinterpret_duplicate_primary_input_as_glob(tmp_path):
+    from kkrunner import ExecutionClient
+    from kkrunner.files.availability import prepare_target_outputs
+
+    main = tmp_path / "input[1].dat"
+    stale = tmp_path / "input1.dat"
+    main.write_text("primary input")
+    stale.write_text("stale output")
+    spec = ExecutionSpec(
+        ("true",), directory=tmp_path,
+        input_file=main, input_files=(main,), output_files=(stale,),
+    )
+    session = ExecutionClient().file_session(spec)
+    try:
+        session.prepare_submission()
+        request = session.prepare_job()
+        assert request["input_file"] == str(main)
+        assert not request["protected_patterns"]
+        prepare_target_outputs(request)
+        assert main.read_text() == "primary input"
+        assert not stale.exists()
+    finally:
+        session.close()

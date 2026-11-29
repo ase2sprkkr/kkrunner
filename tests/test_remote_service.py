@@ -192,6 +192,8 @@ def test_psij_cancellation_does_not_invent_terminal_state(monkeypatch, tmp_path)
     calls = []
 
     class Job:
+        status = SimpleNamespace(state=SimpleNamespace(name="ACTIVE"), exit_code=None, message=None)
+
         def cancel(self):
             calls.append("cancel")
 
@@ -413,7 +415,7 @@ def test_ssh_psij_cleanup_removes_declared_outputs_before_submit(tmp_path, monke
         "directory": str(tmp_path),
         "argv": ["true"],
         "output_files": [str(output)],
-        "cache_files": [str(kept)],
+        "protected_files": [str(kept)],
     }
     response = remote_service.submit_remote(request)
     assert response["remote_id"]
@@ -426,23 +428,17 @@ def test_scheduler_request_protects_remote_cache_wildcards(tmp_path):
         "directory": str(tmp_path),
         "argv": ["program"],
         "input_file": "case.inp",
-        "input_files": ["case.inp"],
+        "protected_files": ["case.inp", "known-restart.pot", "external-cache.pot"],
+        "protected_patterns": ["restart-*.pot"],
         "output_file": "case.out",
         "output_files": ["*.pot", "case.out"],
-        "cache_files": ["known-restart.pot"],
-        "client_sync": {
-            "cache_patterns": ["restart-*.pot"],
-            "cache_files": [{"path": "external-cache.pot", "before": None}],
-        },
     }
     from kkrunner.backends.support.messages import normalize_request
-    request.pop("client_sync")
-    request["cache_files"].extend(("restart-*.pot", "external-cache.pot"))
     normalized = normalize_request(request)
-    assert str(tmp_path / "restart-*.pot") in normalized["cache_files"]
-    assert str(tmp_path / "external-cache.pot") in normalized["cache_files"]
+    assert str(tmp_path / "restart-*.pot") in normalized["protected_patterns"]
+    assert str(tmp_path / "external-cache.pot") in normalized["protected_files"]
     assert str(tmp_path / "*.pot") in normalized["output_files"]
-    assert str(tmp_path / "case.inp") in normalized["input_files"]
+    assert str(tmp_path / "case.inp") in normalized["protected_files"]
 
 
 @pytest.mark.skipif(__import__("os").name != "posix", reason="Supervisor needs POSIX process groups and Unix sockets")
@@ -452,8 +448,8 @@ def test_failed_submission_ticket_cannot_leave_calculation_running(tmp_path, mon
 
     marker = tmp_path / "must-not-run"
     request = {
-        "id": "a" * 32,
-        "executor": "kkrunner",
+        "submission_key": "a" * 32,
+        "backend": "kkrunner",
         "detached": True,
         "directory": str(tmp_path),
         "argv": [
@@ -500,7 +496,7 @@ def test_remote_cleanup_preserves_cache_matches_while_removing_stale_outputs(tmp
     request = normalize_request({
         "directory": str(work), "argv": ["true"], "input_file": "main.inp",
         "output_file": "run.log", "output_files": ["*.out"],
-        "cache_files": ["restart.out"],
+        "protected_files": ["restart.out"],
     })
     prepare_target_outputs(request)
     assert cache.read_text() == "restart.out"
@@ -532,7 +528,7 @@ def test_remote_cleanup_checks_collisions_before_deleting_any_output(tmp_path):
 
     request = normalize_request({
         "directory": str(work), "argv": ["true"],
-        "output_files": ["old.dat", "restart.dat"], "cache_files": ["restart.dat"],
+        "output_files": ["old.dat", "restart.dat"], "protected_files": ["restart.dat"],
     })
     with pytest.raises(ValueError, match="Explicit output conflicts with input/cache"):
         prepare_target_outputs(request)
@@ -640,7 +636,7 @@ def test_supervisor_stdin_close_failure_preserves_terminal_receipt(tmp_path, mon
         async def broken_spawn(*args, **kwargs):
             raise FileNotFoundError("calculation executable missing")
 
-        monkeypatch.setattr(remote_process_worker.asyncio, "create_subprocess_exec", broken_spawn)
+        monkeypatch.setattr(remote_process_worker, "_start_process", broken_spawn)
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
     reader, writer = os.pipe()
     receipt_id = "d" * 32 if launch_failure else "e" * 32
@@ -803,7 +799,7 @@ def test_follow_recovers_only_empty_handshake_with_launch_failure_receipt(
     facts = messages.status_reply(state, 127, failure_phase=phase)
     monkeypatch.setattr(process_operations.SupervisedBackend, "status", staticmethod(lambda handle: facts))
 
-    async def closed_socket(path, offsets, on_chunk):
+    async def closed_socket(path, offsets, on_chunk, *, output=True, **options):
         reader = asyncio.StreamReader()
         reader.feed_data(wire)
         reader.feed_eof()
@@ -831,7 +827,7 @@ def test_malformed_follow_greeting_is_not_hidden_by_launch_failure_receipt(tmp_p
         staticmethod(lambda handle: messages.status_reply(RunState.FAILED, 127, failure_phase=FailurePhase.LAUNCH)),
     )
 
-    async def malformed_socket(*args):
+    async def malformed_socket(*args, **kwargs):
         reader = asyncio.StreamReader()
         reader.feed_data(b"BADMAGIC")
         reader.feed_eof()
@@ -852,7 +848,7 @@ def test_launch_failure_receipt_does_not_mask_rejected_follow_offset(tmp_path, m
         staticmethod(lambda handle: messages.status_reply(RunState.FAILED, 127, failure_phase=FailurePhase.LAUNCH)),
     )
 
-    async def closed_socket(*args):
+    async def closed_socket(*args, **kwargs):
         raise supervisor.SupervisorClosedBeforeFollow(b"", len(supervisor.MAGIC))
 
     monkeypatch.setattr(process_operations, "follow_socket", closed_socket)

@@ -6,16 +6,29 @@ import os
 from dataclasses import dataclass
 
 from kkrunner.targets import LocalTarget, SshTarget
-from kkrunner.files.paths import declaration_paths, paths_overlap
+from kkrunner.files.paths import local_path_identities, paths_overlap
 from kkrunner.files.manifest import FileSyncPolicy
 from kkrunner.runs.records import RunRecord
 
 
-def _manifest_accesses(record, *, remote=None):
-    """Resolve declared read/write paths on the execution host."""
+@dataclass(frozen=True)
+class FileReference:
+    """An ephemeral filesystem reference, with its declaration semantics."""
+
+    path: str
+    pattern: bool = False
+    directory: bool = False
+
+    def overlaps(self, other):
+        return paths_overlap(
+            self.path, other.path, first_pattern=self.pattern, second_pattern=other.pattern,
+            first_directory=self.directory, second_directory=other.directory,
+        )
+
+
+def _entry_references(record, entries, *, remote):
     files = record.files
     directory = record.execution.directory
-    remote = directory.remote is not None if remote is None else remote
 
     def path(entry):
         if entry is None:
@@ -34,20 +47,25 @@ def _manifest_accesses(record, *, remote=None):
             return None
         return os.path.normpath(value if os.path.isabs(value) else os.path.join(directory.remote if remote else directory.local, value))
 
+    result = set()
+    for entry in entries:
+        target = path(entry)
+        if target is None:
+            continue
+        identities = (target,) if remote else local_path_identities(target)
+        result.update(FileReference(identity, files.is_pattern(entry), entry.kind == "directory")
+                      for identity in identities)
+    return result
+
+
+def _manifest_accesses(record, *, remote=None):
+    """Resolve declared read/write paths on the execution host."""
+    files = record.files
+    directory = record.execution.directory
+    remote = directory.remote is not None if remote is None else remote
+
     def accesses(entries):
-        result = set()
-        for entry in entries:
-            if entry is None:
-                continue
-            target = path(entry)
-            if target is None:
-                continue
-            # Include the spelling and canonical local identity. An alias
-            # may be replaced as a directory entry or opened through its target.
-            identities = (target,) if remote else (target, os.path.realpath(target))
-            for identity in identities:
-                result.update(declaration_paths(identity, directory=entry.kind == "directory"))
-        return result
+        return _entry_references(record, entries, remote=remote)
 
     caches = tuple(cache.file for cache in files.caches)
     outputs = tuple(entry for entry in (files.stdout, files.stderr, *files.outputs)
@@ -69,11 +87,7 @@ def _manifest_accesses(record, *, remote=None):
     elif files.mapping is not None and files.mapping.input_sync != FileSyncPolicy.NEVER:
         # Uploads may replace target inputs even when the local source is read-only.
         writes |= accesses(files.input_entries)
-    return reads - {None}, writes - {None}
-
-
-def _paths_overlap(first, second):
-    return any(paths_overlap(a, b) for a in first for b in second)
+    return reads, writes
 
 
 def filesystem_namespace(record):
@@ -90,10 +104,17 @@ def filesystem_namespace(record):
     return ("unknown",)
 
 
-def referenced_paths(record):
-    """All declared reads and writes on the execution filesystem, including globs."""
-    reads, writes = _manifest_accesses(record)
-    return reads | writes
+def referenced_paths(record, *, remote=None):
+    """All declared references and captured local versions, without expanding globs."""
+    if remote is None:
+        remote = record.execution.directory.remote is not None
+    references = _entry_references(record, record.files.entries, remote=remote)
+    if not remote:
+        for version in record.files.all_versions:
+            path = os.path.join(record.execution.directory.local, os.fspath(version.path))
+            references.update(FileReference(identity, directory=version.kind == "directory")
+                              for identity in local_path_identities(path))
+    return references
 
 
 def _compare_target_filesystems(left, right):
@@ -105,19 +126,8 @@ def _compare_target_filesystems(left, right):
 
 
 def file_reference_overlaps(path, reference, *, directory=False):
-    """Whether removing a file/directory would affect a declared reference."""
-    path, reference = os.path.normpath(path), os.path.normpath(reference)
-    if paths_overlap(path, reference):
-        return True
-    if directory and paths_overlap(os.path.join(path, "**"), reference):
-        return True
-    # A declaration can also reference a containing directory (or its glob).
-    parent = os.path.dirname(path)
-    while parent and parent != path:
-        if paths_overlap(parent, reference):
-            return True
-        path, parent = parent, os.path.dirname(parent)
-    return False
+    """Whether removing an exact file or directory would affect a reference."""
+    return FileReference(path, directory=directory).overlaps(reference)
 
 
 @dataclass(frozen=True)
@@ -131,51 +141,40 @@ class FileConflict:
     second_access: str
 
 
-def conflicting_files(left: RunRecord, right: RunRecord) -> tuple[FileConflict, ...]:
-    """Describe collisions, including conservative wildcard overlaps.
-
-    Paths refer to the declared files and are not fabricated by a filesystem
-    probe; wildcard-vs-wildcard overlaps can be conservative.
-    """
+def _conflicting_accesses(left, right):
+    """Yield conflicting accesses lazily; both decisions and reports use this rule."""
     def matches(first, second, namespace):
         reads1, writes1 = first
         reads2, writes2 = second
-        result = []
-        for access1, paths1 in (("write", writes1), ("read", reads1)):
-            for access2, paths2 in (("write", writes2), ("read", reads2)):
-                if access1 == access2 == "read":
-                    continue
-                for path1 in sorted(paths1):
-                    for path2 in sorted(paths2):
-                        if paths_overlap(path1, path2):
-                            result.append(FileConflict(
-                                namespace, path1, access1, path2, access2,
-                            ))
-        return result
+        for access1, paths1, access2, paths2 in (
+            ("write", writes1, "write", writes2),
+            ("write", writes1, "read", reads2),
+            ("read", reads1, "write", writes2),
+        ):
+            for ref1 in paths1:
+                for ref2 in paths2:
+                    if ref1.overlaps(ref2):
+                        yield FileConflict(namespace, ref1.path, access1, ref2.path, access2)
 
-    collisions = matches(
+    yield from matches(
         _manifest_accesses(left, remote=False),
         _manifest_accesses(right, remote=False),
         "local",
     )
     if _compare_target_filesystems(left, right):
-        collisions.extend(matches(
-            _manifest_accesses(left), _manifest_accesses(right),
-            "target",
-        ))
-    return tuple(dict.fromkeys(collisions))
+        yield from matches(
+            _manifest_accesses(left), _manifest_accesses(right), "target",
+        )
+
+
+def conflicting_files(left: RunRecord, right: RunRecord) -> tuple[FileConflict, ...]:
+    """Describe collisions, including conservative wildcard overlaps."""
+    return tuple(sorted(set(_conflicting_accesses(left, right)), key=lambda item: (
+        item.namespace, item.first_access != "write", item.second_access != "write",
+        item.first_path, item.second_path,
+    )))
 
 
 def submission_conflicts(left: RunRecord, right: RunRecord) -> bool:
     """Conservatively exclude overlapping declared read/write operations."""
-
-    def overlaps(first, second):
-        left_reads, left_writes = first
-        right_reads, right_writes = second
-        return _paths_overlap(left_writes, right_reads | right_writes) or _paths_overlap(right_writes, left_reads)
-
-    # Shared target files are also represented by their mapped local paths.
-    if overlaps(_manifest_accesses(left, remote=False), _manifest_accesses(right, remote=False)):
-        return True
-
-    return _compare_target_filesystems(left, right) and overlaps(_manifest_accesses(left), _manifest_accesses(right))
+    return next(_conflicting_accesses(left, right), None) is not None

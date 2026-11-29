@@ -39,7 +39,7 @@ def test_preprocessing_reserves_generated_input_before_writing(tmp_path):
     run.run()
     assert run.state == RunState.FINISHED
     assert (tmp_path / "out").read_text().strip() == "generated"
-    assert manager.store.get(run.id).files.inputs[0].write
+    assert manager.store.get(run.id).files.input.write
 
 
 def test_preprocessing_failure_never_submits_and_releases_reservation(tmp_path):
@@ -362,11 +362,11 @@ def test_writable_input_aliases_merge_and_stream_flush_is_reserved(tmp_path):
             input_files=(TaskFile("input", write=True),),
         )
         manifest = FileManifest.from_spec(spec)
-        assert len(manifest.inputs) == 1
-        assert manifest.inputs[0].write is True
+        assert not manifest.inputs
+        assert manifest.input.write is True
         assert manifest.stdin.write is True
         ordinary = FileManifest.from_spec(replace(spec, input_files=()))
-        assert ordinary.inputs[0].write is True
+        assert ordinary.input.write is True
 
 
 @pytest.mark.parametrize("role", ["input_file", "stdin", "output_file", "error_file"])
@@ -461,3 +461,52 @@ def test_untracked_preprocessing_does_not_create_run_history(tmp_path):
     assert run.run().return_code == 0
     assert output.read_text().strip() == "prepared"
     assert run.record is None
+
+
+def test_save_only_sync_uses_file_declaration_roles(tmp_path, monkeypatch):
+    from kkrunner import MemoryRunStore
+    from kkrunner.files import availability
+
+    manager = RunManager(MemoryRunStore())
+    spec = ExecutionSpec(
+        argv=(), directory=tmp_path,
+        input_file=TaskFile("input[1]", write=True),
+        output_file="stdout[1].log",
+        output_files=("*.aux", TaskFile("tree[1]", kind="directory")),
+    )
+    synchronized = []
+    real_sync = availability.sync_file
+
+    def observe(path):
+        synchronized.append(str(path))
+        real_sync(path)
+
+    monkeypatch.setattr(availability, "sync_file", observe)
+    with manager.preprocessing_reservation(spec):
+        for name in ("input[1]", "input1", "stdout[1].log", "stdout1.log", "one.aux", "two.aux"):
+            (tmp_path / name).write_text(name)
+        (tmp_path / "tree[1]").mkdir()
+        (tmp_path / "tree1").write_text("unrelated regular file")
+    assert set(synchronized) == {
+        str(tmp_path / name) for name in ("input[1]", "stdout[1].log", "one.aux", "two.aux")
+    }
+    assert len(synchronized) == 4
+
+
+def test_file_reference_scope_includes_temporary_reservations_and_deduplicates_stores(tmp_path):
+    disk = RunStore(tmp_path / "runs")
+    peer = RunStore(disk.directory)
+    manager = RunManager(disk, conflict_stores=(peer,))
+    saved = manager.new_record(directory=tmp_path)
+    disk.save(saved)
+    spec = ExecutionSpec(argv=(), directory=tmp_path,
+                         input_files=(TaskFile("input", write=True),))
+    with RunManager().preprocessing_reservation(spec):
+        records = manager.file_reference_records()
+        assert len(records) == 2
+        assert sum(record.id == saved.id for record in records) == 1
+        reservation = next(record for record in records if record.id != saved.id)
+        assert reservation.state == RunState.PREPROCESSING
+        assert reservation.files.inputs[0].local_path == str(tmp_path / "input")
+        assert len(disk.runs()) == 1
+    assert tuple(record.id for record in manager.file_reference_records()) == (saved.id,)

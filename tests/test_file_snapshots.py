@@ -282,3 +282,54 @@ def test_discovered_member_is_not_a_snapshot_declaration(tmp_path):
     manifest = FileManifest(outputs=(member,))
     assert matching_file(manifest, member.local_path) == member
     assert matching_file(manifest, tmp_path / "result1.dat") is None
+
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_named_stream_snapshot_is_literal(tmp_path, remote):
+    manager, run, local, source_root = running_run(tmp_path, remote)
+    name = "stdout[1].log"
+    stream = FileEntry(local / name, source_root / name if remote else None)
+    run = manager.store.update(run, lambda latest: replace(
+        latest, files=replace(latest.files, stdout=stream),
+    ))
+    (source_root / name).write_bytes(b"stream")
+    (source_root / "stdout1.log").write_bytes(b"unrelated")
+    assert manager.snapshot_file(run, name) == b"stream"
+    with pytest.raises(ValueError, match="not a declared"):
+        manager.snapshot_file(run, "stdout1.log")
+
+
+
+def test_remote_snapshot_with_literal_mapped_root(tmp_path):
+    manager, run, local, source_root = running_run(tmp_path, True)
+    new_root = source_root.parent.with_name("remote[1]")
+    source_root.parent.rename(new_root)
+    new_source = new_root / source_root.name
+    stream = FileEntry(local / "stdout[1].log", new_source / "stdout[1].log")
+    run = manager.store.update(run, lambda latest: replace(
+        latest, files=replace(latest.files, stdout=stream,
+                              mapping=FileMapping(local.parent, new_root)),
+    ))
+    (new_source / "stdout[1].log").write_bytes(b"literal")
+    assert manager.snapshot_file(run, "stdout[1].log") == b"literal"
+
+
+
+def test_snapshot_destination_uses_literal_file_and_directory_identity(tmp_path):
+    from kkrunner.files.snapshots import check_destination
+
+    source = tmp_path / "result.dat"
+    stream = tmp_path / "stream[1].log"
+    tree = tmp_path / "tree[1]"
+    manifest = FileManifest(
+        stdout=FileEntry(stream),
+        outputs=(FileEntry(source),),
+        caches=(CacheEntry(FileEntry(tree, kind="directory")),),
+    )
+    for forbidden in (stream, tree, tree / ".hidden" / "data"):
+        with pytest.raises(ValueError, match="overlaps"):
+            check_destination(manifest, source, forbidden)
+    for allowed in (tmp_path / "stream1.log", tmp_path / "tree1" / "data",
+                    tmp_path / "tree[2]" / "data"):
+        assert check_destination(manifest, source, allowed) == allowed

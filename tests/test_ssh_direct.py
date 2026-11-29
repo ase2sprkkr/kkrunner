@@ -180,7 +180,7 @@ def test_remote_worker_does_not_delete_cache_matched_by_output_glob(tmp_path):
         "directory": str(root),
         "argv": [sys.executable, "-c", "print('done')"],
         "output_files": [str(root / "*.pot")],
-        "cache_files": [str(root / "restart*.pot")],
+        "protected_patterns": [str(root / "restart*.pot")],
     }
     from kkrunner.files.availability import prepare_target_outputs
     prepare_target_outputs(request)
@@ -230,3 +230,86 @@ def test_direct_ssh_preparation_preserves_spec(tmp_path):
     assert parts.job.spec is spec
     assert parts.files.spec is spec
     assert parts.job.execution.target is client.target
+
+
+def test_remote_staging_keeps_literal_directory_inputs_and_cache(tmp_path):
+    from kkrunner import TaskFile
+    from kkrunner.files.availability import prepare_target_outputs
+    from kkrunner.files.queries import directory_digest
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    for name in ("input[1]", "cache[1]"):
+        tree = local / name
+        tree.mkdir(parents=True)
+        (tree / "data.dat").write_text(name)
+    spec = ExecutionSpec(
+        ("true",), directory=local,
+        input_files=(TaskFile("input[1]", kind="directory"),),
+        cache_files=(TaskFile("cache[1]", kind="directory"),),
+        output_files=("**/*.dat",),
+        staging=StagingSpec(local_root=local, remote_root=remote),
+    )
+    session = ExecutionClient(DirectBackend, target=LoopbackSshTransport()).file_session(spec)
+    try:
+        session.prepare_submission()
+        for name in ("input[1]", "cache[1]"):
+            assert (remote / name / "data.dat").read_text() == name
+        cache = session.files.caches[0]
+        assert cache.before == ("directory", directory_digest(remote / "cache[1]"))
+        assert len(session.files.caches) == 1
+        stale = remote / "stale.dat"
+        stale.write_text("stale")
+        prepare_target_outputs(session.prepare_job())
+        assert not stale.exists()
+        assert (remote / "input[1]" / "data.dat").is_file()
+        assert (remote / "cache[1]" / "data.dat").is_file()
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("role", ["input_file", "output_file", "error_file"])
+def test_remote_file_session_still_rejects_anonymous_named_file_roles(tmp_path, role):
+    from io import BytesIO
+
+    spec = ExecutionSpec(
+        ("true",), directory=tmp_path, **{role: BytesIO()},
+    )
+    client = ExecutionClient(DirectBackend, target=LoopbackSshTransport())
+    with pytest.raises(ValueError, match="Remote execution requires named files"):
+        client.file_session(spec)
+
+
+@pytest.mark.parametrize("kind", ["file", "directory"])
+def test_remote_cleanup_protects_missing_optional_input_declaration(tmp_path, kind):
+    from kkrunner import TaskFile
+    from kkrunner.files.availability import prepare_target_outputs
+
+    local, remote = tmp_path / "local", tmp_path / "remote"
+    local.mkdir()
+    output = remote / "results"
+    output.mkdir(parents=True)
+    stale = output / "old.dat"
+    stale.write_text("keep until preflight succeeds")
+    # The concrete optional input is absent on both filesystems and therefore
+    # does not participate in staging. Its declaration remains protected.
+    name = "optional[1]" if kind == "directory" else "optional.dat"
+    missing = output / name
+    spec = ExecutionSpec(
+        ("true",), directory=local,
+        input_files=(TaskFile("results/" + name, kind=kind, optional=True),),
+        output_files=(TaskFile("results", kind="directory"),),
+        staging=StagingSpec(local_root=local, remote_root=remote),
+    )
+    session = ExecutionClient(DirectBackend, target=LoopbackSshTransport()).file_session(spec)
+    try:
+        session.prepare_submission()
+        request = session.prepare_job()
+        assert not missing.exists()
+        assert str(missing) in request["protected_files"]
+        assert not request["protected_patterns"]
+        assert not session.files.input_versions
+        with pytest.raises(ValueError, match="Directory output contains input/cache"):
+            prepare_target_outputs(request)
+        assert stale.read_text() == "keep until preflight succeeds"
+    finally:
+        session.close()

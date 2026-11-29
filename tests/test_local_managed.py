@@ -217,11 +217,14 @@ def test_none_stream_paths_are_live_only(tmp_path, monkeypatch):
     assert "".join(text for text, kind in seen if kind == "out") == "output\n"
     assert not (tmp_path / "out.txt").exists()
     assert not (tmp_path / "err.txt").exists()
-    attached = open_job(ExecutionClient(SupervisedBackend), _attachment(_record(tmp_path, runner.backend_id, stdout=False, stderr=False)), start=False)
-    assert attached.backend_id == runner.backend_id
-    assert attached.result.output_file is None
-    assert attached.result.error_file is None
-    assert attached.state == RunState.FINISHED
+    attachment = _attachment(_record(tmp_path, runner.backend_id, stdout=False, stderr=False))
+    parts = ExecutionClient(SupervisedBackend).open_run_parts(attachment)
+    try:
+        assert parts.job.backend_id == runner.backend_id
+        assert parts.files.stream_paths == (None, None)
+        assert parts.job.result.state == RunState.FINISHED
+    finally:
+        parts.close()
 
 
 def test_untracked_supervised_run_retains_backend_outcome_without_submission_ticket(tmp_path, monkeypatch):
@@ -322,8 +325,8 @@ def test_project_request_flushes_each_declared_file_once(tmp_path):
     parts = _managed_parts(spec, submission_key=RUN_ID)
     request = parts.job._request
     assert request["output_files"] == [output.name, str(tmp_path / "a.dat")]
-    assert request["input_files"] == [inp.name, str(tmp_path / "b.inp")]
-    assert request["cache_files"] == [cache.name]
+    assert request["protected_files"] == [inp.name, str(tmp_path / "b.inp"), cache.name]
+    assert request["protected_patterns"] == []
     assert (output.flush_count, inp.flush_count, cache.flush_count) == (1, 1, 1)
 
 
@@ -339,7 +342,7 @@ def test_submission_cleanup_uses_parsed_manifest_and_protects_caches(tmp_path):
         "input_file": "input.dat",
         "stdin": "stdin.dat",
         "output_files": ["*.dat"],
-        "cache_files": ["cache.dat", "sync-cache.dat"],
+        "protected_files": ["cache.dat", "sync-cache.dat"],
     }
     prepare_target_outputs(normalize_request(request))
     assert not (tmp_path / "stale.dat").exists()

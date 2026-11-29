@@ -3,14 +3,15 @@
 from kkrunner.files.availability import discover_local_files, prepare_target_outputs
 
 
-def _prepare_outputs(outputs=(), *, protected_paths=(), stdout=None):
+def _prepare_outputs(outputs=(), *, protected_paths=(), protected_patterns=(), stdout=None):
     """Invoke the single target-side operation used by every backend."""
     return prepare_target_outputs({
         "output_file": None if stdout is None else str(stdout),
         "error_file": None,
         "output_files": [str(p) for p in outputs],
-        "cache_files": [str(p) for p in protected_paths],
-        "input_files": [], "stdin": None, "input_file": None,
+        "protected_files": [str(p) for p in protected_paths],
+        "protected_patterns": [str(p) for p in protected_patterns],
+        "stdin": None, "input_file": None,
     })
 from kkrunner.files.manifest import CacheEntry, FileEntry, FileManifest
 
@@ -73,7 +74,7 @@ def test_clear_outputs_preserves_wildcard_cache_matches(tmp_path):
     output = tmp_path / "result-1.pot"
     cache.write_bytes(b"restart state")
     output.write_bytes(b"stale result")
-    _prepare_outputs((tmp_path / "*.pot",), protected_paths=(tmp_path / "restart-*.pot",))
+    _prepare_outputs((tmp_path / "*.pot",), protected_patterns=(tmp_path / "restart-*.pot",))
     assert cache.read_bytes() == b"restart state"
     assert not output.exists()
 
@@ -116,7 +117,7 @@ def test_protected_output_stream_matches_cache_glob(tmp_path):
     protected = tmp_path / "restart-1.pot"
     protected.write_text("density")
     with pytest.raises(ValueError, match="conflicts with input/cache"):
-        _prepare_outputs(protected_paths=(tmp_path / "restart-*.pot",), stdout=protected)
+        _prepare_outputs(protected_patterns=(tmp_path / "restart-*.pot",), stdout=protected)
 
 
 def test_explicit_output_collision_preserves_protected_file(tmp_path):
@@ -193,7 +194,7 @@ def test_collision_expands_protected_wildcard_once_for_multiple_outputs(tmp_path
 
     monkeypatch.setattr(glob, "glob", observe_expand)
     with pytest.raises(ValueError, match="conflicts with input/cache"):
-        _prepare_outputs((harmless_output, alias_output), protected_paths=(pattern, pattern))
+        _prepare_outputs((harmless_output, alias_output), protected_patterns=(pattern, pattern))
     assert expanded == [os.path.abspath(pattern)]
     assert protected_file.read_bytes() == b"restart"
 
@@ -230,7 +231,7 @@ def test_directory_output_cannot_remove_declared_input_symlink(tmp_path):
     with pytest.raises(ValueError, match="Directory output contains input/cache"):
         prepare_target_outputs({
             "directory": str(tmp_path),
-            "input_files": [str(alias)],
+            "protected_files": [str(alias)],
             "output_files": [str(output)],
             "output_directories": [str(output)],
         })
@@ -384,7 +385,100 @@ def test_input_stat_error_does_not_authorize_output_cleanup(tmp_path, monkeypatc
     with pytest.raises(PermissionError, match="cannot inspect input"):
         prepare_target_outputs({
             "directory": str(tmp_path),
-            "input_files": [str(source)],
+            "protected_files": [str(source)],
             "output_files": [str(output)],
         })
     assert output.read_text() == "old"
+
+
+
+def test_capture_named_stream_does_not_expand_its_name(tmp_path):
+    from kkrunner.files.availability import capture_result_files
+
+    source = tmp_path / "out[1].dat"
+    source.write_text("stream")
+    (tmp_path / "out1.dat").write_text("unrelated")
+    files = FileManifest(stdout=FileEntry(source, availability_state="pending"))
+    captured = capture_result_files(files)
+    assert captured.stdout.availability_state == "available"
+    assert captured.outputs == ()
+    assert tuple(version.path for version in captured.output_versions) == (source,)
+    assert captured.output_versions[0].is_current()
+
+
+def test_local_input_capture_treats_primary_and_stdin_as_literal(tmp_path):
+    from kkrunner import ExecutionSpec
+    from kkrunner.client import ExecutionClient
+
+    source = tmp_path / "input[1].dat"
+    source.write_text("input")
+    (tmp_path / "input1.dat").write_text("unrelated")
+    session = ExecutionClient().file_session(ExecutionSpec(
+        ("true",), directory=tmp_path, input_file=source, stdin=source,
+    ))
+    try:
+        session.prepare_submission()
+        assert tuple(version.path for version in session.files.input_versions) == (source,)
+    finally:
+        session.close()
+
+
+
+def test_output_exclusions_use_literal_directory_identity(tmp_path):
+    directory = tmp_path / "cache[1]"
+    other = tmp_path / "cache1"
+    files = FileManifest(caches=(CacheEntry(FileEntry(directory, kind="directory")),))
+    assert files.output_excluded(directory)
+    assert files.output_excluded(directory / ".hidden" / "data")
+    assert not files.output_excluded(other / "data")
+    assert not files.output_excluded(tmp_path / "cache[1]-other" / "data")
+
+
+def test_output_glob_excludes_cache_symlink_by_its_declared_name(tmp_path):
+    target = tmp_path / "source.txt"
+    target.write_text("cache data")
+    link = tmp_path / "cache-link.dat"
+    link.symlink_to(target)
+    result = tmp_path / "result.dat"
+    result.write_text("output data")
+    files = FileManifest(
+        outputs=(FileEntry(tmp_path / "*.dat"),),
+        caches=(CacheEntry(FileEntry(tmp_path / "cache-*.dat")),),
+    )
+    assert files.output_excluded(link)
+    assert not files.output_excluded(result)
+    found = discover_local_files(files)
+    assert {entry.local_path for entry in found.outputs if entry.source_pattern is not None} == {str(result)}
+    assert {entry.file.local_path for entry in found.caches if entry.file.source_pattern is not None} == {str(link)}
+
+
+def test_manifest_entries_include_every_role_without_artifact_filtering(tmp_path):
+    stdin = FileEntry(tmp_path / "stdin")
+    source = FileEntry(tmp_path / "input")
+    stdout = FileEntry(tmp_path / "stdout")
+    stderr = FileEntry(tmp_path / "stderr")
+    output = FileEntry(tmp_path / "output")
+    uncollected = FileEntry(tmp_path / "uncollected", collect=False)
+    cache = FileEntry(remote_path="/remote/cache")
+    files = FileManifest(
+        inputs=(source,), stdin=stdin, stdout=stdout, stderr=stderr,
+        outputs=(output, uncollected), caches=(CacheEntry(cache),),
+    )
+    assert files.entries == (source, stdin, output, uncollected, cache, stdout, stderr)
+    assert uncollected not in files.artifacts
+    assert cache not in files.artifacts
+    assert FileManifest().entries == ()
+
+
+def test_capture_named_stream_with_literal_glob_characters(tmp_path):
+    from kkrunner.files.availability import capture_result_files
+
+    stream = tmp_path / "stdout[1].log"
+    stream.write_text("literal stream")
+    unrelated = tmp_path / "stdout1.log"
+    unrelated.write_text("unrelated")
+    for availability in ("pending", "available"):
+        manifest = FileManifest(stdout=FileEntry(str(stream), availability_state=availability))
+        captured = capture_result_files(manifest)
+        assert captured.stdout.availability_state == "available"
+        assert tuple(version.path for version in captured.output_versions) == (stream,)

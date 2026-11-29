@@ -30,7 +30,8 @@ from kkrunner.runs.memory_store import MemoryRunStore
 from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
 from kkrunner.runs.processing import ProcessingPending
 from kkrunner.runs.records import RunRecord
-from kkrunner.runs.states import NO_ARTIFACTS_FAILURES, NO_EXECUTION_FAILURES, project_run_state
+from kkrunner.execution import NO_EXECUTION_FAILURES
+from kkrunner.runs.states import NO_ARTIFACTS_FAILURES, project_run_state
 from kkrunner.runs.stores import resolve_record, store_for
 
 _STATE_RANK = {
@@ -136,6 +137,15 @@ class RunManager:
         for store in (_TEMPORARY_RESERVATIONS, *self.conflict_stores, *additional):
             stores.setdefault(store.lock_key, store)
         return tuple(stores[key] for key in sorted(stores))
+
+    def file_reference_records(self):
+        """Read the reference scope, including transient file reservations.
+
+        These records are for file-reference inspection, not a history listing.
+        The returned snapshot does not reserve files against subsequent changes.
+        """
+        return tuple(record for store in self._reservation_stores()
+                     for record in store.runs())
 
     def register_client(self, client):
         key = (require_persistable_target(client.target), client.backend_config)
@@ -460,10 +470,12 @@ class RunManager:
         )
         with self._scoped_reservation(record) as reserved:
             yield
-            sync_result_files((*reserved.files.output_files, *(
-                entry.local_path for entry in reserved.files.input_entries
-                if entry.write and entry.local_path is not None
-            )))
+            files = reserved.files
+            sync_result_files(
+                (files.stdout, files.stderr, *(entry for entry in files.outputs if entry.collect),
+                 *(entry for entry in files.input_entries if entry.write)),
+                is_pattern=files.is_pattern,
+            )
 
     @contextmanager
     def _scoped_reservation(self, record, *, conflict_stores=()):

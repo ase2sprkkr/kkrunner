@@ -8,7 +8,7 @@ from dataclasses import replace
 from functools import partial
 
 from kkrunner.client.file_context import FileContext
-from kkrunner.files.paths import relative_local_path
+from kkrunner.files.paths import relative_local_path, rooted_literal_pattern
 from kkrunner.client.contracts import Operation
 from kkrunner.files.manifest import FileEntry
 from kkrunner.files.queries import remote_file_cleanup
@@ -80,7 +80,7 @@ class FileAccess:
             raise ValueError(f"Remote snapshot path is outside mapped root: {remote}")
         # Also reject remote symlinks that escape the mapped filesystem root.
         # query_files checks real path containment without requiring a stable file.
-        observed = await self.target.query_files([glob.escape(normalized)], root=root)
+        observed = await self.target.query_files([rooted_literal_pattern(normalized, root)], root=root)
         if not observed or observed[0]["status"] == "missing":
             raise FileNotFoundError(normalized)
         if observed[0]["type"] != "file":
@@ -98,47 +98,66 @@ class FileAccess:
             raise ValueError("Unsupported transport; only local history is available")
         return _run_sync(self._snapshot_file(run, file, destination=destination))
 
-    async def _resolve_result_files(self, run, files):
-        """Read-only discovery: freeze the exact source and destination pairs."""
+    async def _resolve_result_groups(self, run, files):
+        """Read-only discovery: yield exact pairs or an I/O failure for each requested declaration."""
         context = FileContext(self.target, StagingSpec.from_mapping(run.files.mapping))
         if not context.transfers_files:
-            return ()  # No independent target copy exists.
+            return  # No independent target copy exists.
         remote_root = await context._resolved_remote_root()
         declared = {
-            entry.local_path: entry for entry in (
-                *run.files.input_entries, *run.files.outputs, *(cache.file for cache in run.files.caches),
-                run.files.stdout, run.files.stderr,
-            ) if entry is not None
+            entry.local_path: entry for entry in run.files.entries
+            if entry.local_path is not None
         }
         captured_paths = {os.path.abspath(os.fspath(version.path)) for version in run.files.all_versions}
-        pairs = {}
         for value in files:
-            local = os.path.abspath(os.fspath(value))
-            relative_local_path(local, context.local_root)
-            entry = declared.get(local)
-            remote = entry.remote_path if entry is not None else None
-            if remote is None:
-                remote = context._map_path(local, remote_root)
-            concrete = local in captured_paths or (entry is not None and (
-                entry.source_pattern is not None or entry is run.files.stdin
-                or entry is run.files.stdout or entry is run.files.stderr
-            ))
-            wildcard = not concrete and glob.has_magic(remote)
-            source = glob.escape(remote) if concrete else remote
-            for matched in await self.target.expand_files(source, remote_root):
-                destination = os.fspath(context._unmap_path(matched, remote_root)) if wildcard else local
-                if (entry is not None and entry in run.files.outputs and wildcard
-                        and run.files.output_excluded(matched, remote=True)):
-                    continue
-                # Retain exact historical file identities. A wildcard is
-                # expanded in the persisted mapped namespace, not today's alias.
-                # Resolve the parent, but never follow or replace a final
-                # symlink at the destination (including a dangling one).
-                target = _destination_path(destination)
-                pair = FileEntry(local_path=target, remote_path=matched)
-                previous = pairs.setdefault(target, pair)
-                if previous.remote_path != matched:
-                    raise ValueError(f"Different historical sources map to {target}")
+            pairs = {}
+            try:
+                local = os.path.abspath(os.fspath(value))
+                relative_local_path(local, context.local_root)
+                entry = declared.get(local)
+                remote = entry.remote_path if entry is not None else None
+                if remote is None:
+                    remote = context._map_path(local, remote_root)
+                concrete = local in captured_paths or (entry is not None and not run.files.is_pattern(entry))
+                wildcard = not concrete and glob.has_magic(remote)
+                source = rooted_literal_pattern(remote, remote_root) if concrete else remote
+                for matched in await self.target.expand_files(source, remote_root):
+                    destination = os.fspath(context._unmap_path(matched, remote_root)) if wildcard else local
+                    if (entry is not None and entry in run.files.outputs and wildcard
+                            and run.files.output_excluded(matched, remote=True)):
+                        continue
+                    # Retain exact historical file identities. A wildcard is
+                    # expanded in the persisted mapped namespace, not today's alias.
+                    # Resolve the parent, but never follow or replace a final
+                    # symlink at the destination (including a dangling one).
+                    target = _destination_path(destination)
+                    pair = FileEntry(local_path=target, remote_path=matched)
+                    previous = pairs.setdefault(target, pair)
+                    if previous.remote_path != matched:
+                        raise ValueError(f"Different historical sources map to {target}")
+            except OSError as exc:
+                yield value, exc
+            else:
+                yield value, tuple(pairs.values())
+
+    def resolve_result_groups(self, run, files):
+        """Resolve a history selection in one context, retaining per-path errors."""
+        self._validate_target(run)
+
+        async def resolve():
+            return {path: result async for path, result in self._resolve_result_groups(run, files)}
+
+        return _run_sync(resolve())
+
+    async def _resolve_result_files(self, run, files):
+        pairs = {}
+        async for _, result in self._resolve_result_groups(run, files):
+            if isinstance(result, OSError):
+                raise result
+            for entry in result:
+                previous = pairs.setdefault(entry.local_path, entry)
+                if previous.remote_path != entry.remote_path:
+                    raise ValueError(f"Different historical sources map to {entry.local_path}")
         return tuple(pairs.values())
 
     def resolve_result_files(self, run, files):
@@ -197,14 +216,9 @@ class FileAccess:
         self._validate_target(run)
         if not self.target.transfers_files(shared_filesystem=run.files.shared_filesystem):
             raise ValueError("Remote-file cleanup requires a separate target filesystem")
-        entries = (
-            *run.files.inputs, *run.files.outputs,
-            *(cache.file for cache in run.files.caches),
-            run.files.stdin, run.files.stdout, run.files.stderr,
-        )
         declared = {}
-        for entry in entries:
-            if entry is None or entry.remote_path is None:
+        for entry in run.files.concrete_entries:
+            if entry.remote_path is None:
                 continue
             previous = declared.setdefault(entry.remote_path, entry.kind)
             if previous != entry.kind:
@@ -212,36 +226,16 @@ class FileAccess:
         paths = tuple(paths)
         if not set(paths).issubset(declared) or len(paths) != len(set(paths)):
             raise ValueError("Only distinct, declared remote manifest paths may be inspected or deleted")
-        # The manifest is the authority: execution.directory.target is not
-        # necessarily the parent of all output files (e.g. TAUDIR under a
-        # separate TAUPATH). The target still rejects symlinks, directories,
-        # non-absolute paths and changed file identities.
-        resolved = tuple(
-            [await self.target.resolve_path(path) for path in paths]
-        )
-        expected_resolved = None if expected is None else {
-            resolved_path: (
-                dict(expected[original_path])
-                if isinstance(expected[original_path], dict)
-                else list(expected[original_path])
-            )
-            for original_path, resolved_path in zip(paths, resolved)
-        }
-        kinds_resolved = {
-            resolved_path: declared[original_path]
-            for original_path, resolved_path in zip(paths, resolved)
-        }
+        # Authorization uses the persisted names. Only the target resolves
+        # those names to filesystem paths; confirmation keys remain unchanged.
         replies = await asyncio.wait_for(
             self.target.call(
                 Operation.standalone(remote_file_cleanup),
-                resolved, expected=expected_resolved, kinds=kinds_resolved,
+                paths, expected=expected, kinds={path: declared[path] for path in paths},
             ),
             timeout=45 if expected is not None else 15,
         )
-        return tuple(
-            {**reply, "path": original_path}
-            for original_path, reply in zip(paths, replies)
-        )
+        return tuple(replies)
 
     def inspect_remote_files(self, run, paths):
         """Retrieve exact remote file identities for a deletion confirmation."""

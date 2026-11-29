@@ -11,8 +11,9 @@ from dataclasses import replace
 from datetime import datetime, timezone
 
 from kkrunner.files.versions import FileVersion
+from kkrunner.files.manifest import FileEntry
 from kkrunner.support.durability import sync_file
-from kkrunner.files.paths import expand_local_candidates, has_file_magic
+from kkrunner.files.paths import expand_local_candidates
 from kkrunner.support.decorators import portable
 
 
@@ -28,13 +29,13 @@ def prepare_target_outputs(request):
     import shutil
     import stat
 
+    if "input_files" in request or "cache_files" in request:
+        raise ValueError("Target cleanup requires protected_files and protected_patterns")
     streams = {p for p in (request.get("output_file"), request.get("error_file")) if p}
     protected_candidates = [path for path in (request.get("stdin"), request.get("input_file")) if path]
-    for declaration in dict.fromkeys((*request.get("input_files", ()), *request.get("cache_files", ()))):
-        if declaration is not None:
-            protected_candidates.extend(
-                glob.glob(declaration, recursive=True) if glob.has_magic(declaration) else (declaration,)
-            )
+    protected_candidates.extend(request.get("protected_files", ()))
+    for pattern in dict.fromkeys(request.get("protected_patterns", ())):
+        protected_candidates.extend(glob.glob(pattern, recursive=True))
     def directory_entry(path):
         # Resolve parent aliases but retain the name of the directory entry.
         path = os.path.abspath(path)
@@ -74,8 +75,6 @@ def prepare_target_outputs(request):
 
     patterns = request.get("output_files", ())
     directory_outputs = set(request.get("output_directories", ()))
-    if any(glob.has_magic(path) for path in directory_outputs):
-        raise ValueError("Directory outputs must use exact paths")
     execution_dir = os.path.normpath(request.get("directory") or os.getcwd())
     for path in streams:
         if is_protected(path):
@@ -99,7 +98,9 @@ def prepare_target_outputs(request):
             root = os.path.realpath(normalized)
             if any(contains(root, candidate) for candidate in protected):
                 raise ValueError("Directory output contains input/cache: " + declaration)
-        wildcard = glob.has_magic(declaration)
+        # The explicit directory declaration determines the pathname kind.
+        # Its spelling may contain literal glob metacharacters.
+        wildcard = declaration not in directory_outputs and glob.has_magic(declaration)
         matches = glob.glob(declaration, recursive=True) if wildcard else [declaration]
         for path in matches:
             if path in streams:
@@ -136,9 +137,9 @@ def discover_local_files(files, *, include_streams=True, require_outputs=True):
     ]
     # Resolve exact artifacts first, as in remote synchronization. A wildcard
     # should never infer availability from an unresolved exact declaration.
-    for kind, entry in sorted(pending, key=lambda item: has_file_magic(item[1].local_path)):
+    for kind, entry in sorted(pending, key=lambda item: files.is_pattern(item[1])):
         path = entry.local_path
-        if has_file_magic(path):
+        if files.is_pattern(entry):
             matches = tuple(candidate for candidate in expand_local_candidates(path) if os.path.isfile(candidate))
             collected = tuple(
                 concrete for concrete in matches
@@ -180,8 +181,7 @@ def local_manifest(files, status):
     execution failure do not retract already written bytes.
     """
     import os
-    from kkrunner.execution import FailurePhase, RunState
-    from kkrunner.runs.states import NO_EXECUTION_FAILURES
+    from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunState
 
     if status.failure_phase in NO_EXECUTION_FAILURES:
         return files.skip_pending_artifacts()
@@ -233,7 +233,7 @@ def _concrete_result_files(manifests):
     return tuple(paths)
 
 
-def _capturable_entries(entries, *, frozen=False):
+def _capturable_entries(manifest, entries, *, frozen=False):
     """Only versions actually delivered for this run enter its provenance.
 
     A skipped auxiliary output can still exist locally from an earlier run.
@@ -248,20 +248,19 @@ def _capturable_entries(entries, *, frozen=False):
         and entry.availability_state not in ("skipped", "failed")
         and (not frozen or entry.availability_state == "available")
         and (
-            entry.source_pattern is not None
-            or not has_file_magic(entry.local_path)
+            not manifest.is_pattern(entry)
             or (not frozen and entry.availability_state in (None, "pending"))
         )
     )
 
 
-def snapshot_file_entries(entries, *, sync=False):
+def snapshot_file_entries(entries, *, sync=False, is_pattern=FileEntry.is_pattern):
     """Capture concrete local files and declared directory contents."""
     paths = {}
     for entry in entries:
         if entry.local_path is None:
             continue
-        if entry.kind == "file" and entry.source_pattern is None and has_file_magic(entry.local_path):
+        if is_pattern(entry):
             paths.update(dict.fromkeys(_concrete_result_files((entry.local_path,)), "file"))
             continue
         # A published concrete artifact must have a version. If it disappeared
@@ -277,9 +276,17 @@ def snapshot_file_entries(entries, *, sync=False):
     return tuple(versions)
 
 
-def sync_result_files(manifests):
-    """Flush existing files selected by manifest paths before submission."""
-    for path in _concrete_result_files(manifests):
+def sync_result_files(entries, *, is_pattern=FileEntry.is_pattern):
+    """Flush existing regular files without reinterpreting concrete names."""
+    paths = {}
+    for entry in entries:
+        if entry is None or entry.local_path is None or entry.kind != "file":
+            continue
+        if is_pattern(entry):
+            paths.update(dict.fromkeys(_concrete_result_files((entry.local_path,))))
+        elif os.path.isfile(entry.local_path):
+            paths[os.path.abspath(entry.local_path)] = None
+    for path in paths:
         sync_file(path)
 
 
@@ -307,8 +314,13 @@ def capture_result_files(result_files, *, require_outputs=True, cache_versions=N
     cache_entries = tuple(item.file for item in result_files.caches)
     return replace(
         result_files,
-        output_versions=snapshot_file_entries(_capturable_entries(output_entries, frozen=frozen), sync=True),
-        cache_versions=(snapshot_file_entries(_capturable_entries(cache_entries, frozen=frozen))
-                        if cache_versions is None else cache_versions),
+        output_versions=snapshot_file_entries(
+            _capturable_entries(result_files, output_entries, frozen=frozen), sync=True,
+            is_pattern=result_files.is_pattern,
+        ),
+        cache_versions=(snapshot_file_entries(
+            _capturable_entries(result_files, cache_entries, frozen=frozen),
+            is_pattern=result_files.is_pattern,
+        ) if cache_versions is None else cache_versions),
         captured_at=datetime.now(timezone.utc).isoformat(),
     )

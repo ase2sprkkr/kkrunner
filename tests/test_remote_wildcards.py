@@ -356,9 +356,13 @@ def test_retry_does_not_publish_disappeared_wildcard_child(tmp_path):
         outputs=(
             FileEntry(str(pattern), str(remote / pattern.name)),
             FileEntry(str(stale), str(remote / stale.name), source_pattern=str(pattern)),
+            FileEntry(str(local / "result-new.dat"), str(remote / "result-new.dat"),
+                      source_pattern=str(pattern)),
         ),
         mapping=FileMapping(str(local), str(remote)),
+        remote_patterns_resolved=True,
     ).initialize_availability()
+    (remote / "result-late.dat").write_text("not in the frozen set")
     staging = StagingSpec.from_mapping(files.mapping)
     context = FileContext(_OperationLoopbackTransport(), staging)
     session = FileSession(
@@ -374,6 +378,7 @@ def test_retry_does_not_publish_disappeared_wildcard_child(tmp_path):
         assert {version.path.name for version in final.output_versions} == {"result-new.dat"}
         assert stale.read_text() == "unrelated old local data"
         assert (local / "result-new.dat").read_text() == "current result"
+        assert not (local / "result-late.dat").exists()
     finally:
         session.close()
 
@@ -458,3 +463,29 @@ def test_literal_cache_member_does_not_exclude_another_output(tmp_path):
     assert (workdir / "cache[1].dat").read_text() == "cache"
     assert "cache1.dat" in {version.path.name for version in run.files.output_versions}
     assert "cache[1].dat" not in {version.path.name for version in run.files.output_versions}
+
+
+
+@pytest.mark.parametrize("role", ["output_file", "error_file"])
+def test_remote_named_stream_is_transferred_and_captured_literally(tmp_path, role):
+    from dataclasses import replace
+
+    client, spec, workdir, _ = _text_run(
+        tmp_path, code=("print('literal stream')" if role == "output_file"
+                        else "import sys; print('literal stream', file=sys.stderr)"),
+    )
+    source = workdir / "stdout[1].log"
+    spec = replace(spec, output_file=None, output_files=(), **({"error_file": source} if role == "error_file" else {}))
+    if role == "output_file":
+        spec = replace(spec, output_file=source)
+    (workdir / "stdout1.log").write_text("unrelated")
+    run = _processed_run(client, spec)
+    assert run.run().return_code == 0
+    assert source.read_text() == "literal stream\n"
+    assert (workdir / "stdout1.log").read_text() == "unrelated"
+    assert run.state.value == "finished", (run.failure_phase, run.failure_message)
+    stream = run.files.stdout if role == "output_file" else run.files.stderr
+    assert stream.local_path == str(source), run.files
+    assert stream.availability_state == "available", run.files
+    assert run.files.captured_at is not None, run.files
+    assert tuple(version.path for version in run.files.output_versions) == (source,), run.files

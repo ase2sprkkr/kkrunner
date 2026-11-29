@@ -63,6 +63,14 @@ class FileEntry:
             raise ValueError("An availability error belongs to a failed file")
 
 
+    def is_pattern(self):
+        """Whether the entry itself declares a glob, independently of its role."""
+        from kkrunner.files.paths import has_file_magic
+
+        return (self.local_path is not None and self.source_pattern is None
+                and self.kind == "file" and has_file_magic(self.local_path))
+
+
 @dataclass(frozen=True)
 class CacheEntry:
     """Cache identity and its pre-execution remote signature."""
@@ -148,6 +156,7 @@ class FileManifest:
     cache_versions: tuple[FileVersion, ...] = ()
     # None: not attempted; True: complete membership frozen; False: discovery failed.
     remote_patterns_resolved: Optional[bool] = None
+    input: Optional[FileEntry] = None
 
     @classmethod
     def from_spec(cls, spec):
@@ -230,6 +239,7 @@ class FileManifest:
                 raise ValueError(f"Duplicate file declaration: cache collision {path}")
             caches[path] = CacheEntry(entry)
         return cls(
+            input=None if primary is None else inputs.pop(primary.local_path),
             inputs=tuple(inputs.values()),
             outputs=tuple(outputs.values()),
             caches=tuple(caches.values()),
@@ -246,7 +256,7 @@ class FileManifest:
                 name,
                 tuple(item if isinstance(item, cls) else cls(**item) for item in items),
             )
-        for name in ("stdout", "stderr", "stdin"):
+        for name in ("input", "stdout", "stderr", "stdin"):
             item = getattr(self, name)
             if isinstance(item, dict):
                 object.__setattr__(self, name, FileEntry(**item))
@@ -270,13 +280,15 @@ class FileManifest:
     def shared_filesystem(self):
         return self.mapping is not None and self.mapping.shared_filesystem
 
+    def is_pattern(self, entry):
+        """Whether this entry declares a glob rather than a concrete pathname."""
+        return entry.is_pattern() and entry not in (self.input, self.stdin, self.stdout, self.stderr)
+
     def output_excluded(self, path, *, remote=False):
         """Exclude input/cache namespaces and uncollected outputs from output globs."""
-        import os
-        from kkrunner.files.paths import declaration_paths, path_matches
+        from kkrunner.files.paths import declaration_matches, local_path_identities
 
-        if not remote:
-            path = os.path.realpath(path)
+        candidates = (path,) if remote else local_path_identities(path)
         entries = (
             *self.input_entries, *(cache.file for cache in self.caches),
             *(entry for entry in self.outputs if not entry.collect),
@@ -285,17 +297,11 @@ class FileManifest:
             declared = entry.remote_path if remote else entry.local_path
             if declared is None:
                 continue
-            if not remote:
-                declared = os.path.realpath(declared)
-            # Discovered cache members and remote-only cache baselines are
-            # concrete names. They do not declare any additional wildcard.
-            if entry.source_pattern is not None or entry.local_path is None or entry is self.stdin:
-                if path == declared:
-                    return True
-                continue
-            directory = entry.kind == "directory"
-            if any(path_matches(path, pattern, include_hidden=directory)
-                   for pattern in declaration_paths(declared, directory=directory)):
+            identities = (declared,) if remote else local_path_identities(declared)
+            pattern = self.is_pattern(entry)
+            if any(declaration_matches(candidate, identity, pattern=pattern,
+                                       directory=entry.kind == "directory")
+                   for identity in identities for candidate in candidates):
                 return True
         return False
 
@@ -429,15 +435,39 @@ class FileManifest:
 
     @property
     def input_file(self):
-        return self.inputs[0].local_path if self.inputs else None
+        return None if self.input is None else self.input.local_path
 
     @property
     def output_file(self):
         return self.stdout.local_path if self.stdout is not None else None
 
+    def stream_paths(self, *, remote=False):
+        """Named stdout/stderr paths on the filesystem of the observer."""
+        return tuple(
+            None if entry is None else (entry.remote_path if remote else entry.local_path)
+            for entry in (self.stdout, self.stderr)
+        )
+
     @property
     def input_entries(self):
-        return (*self.inputs, *((self.stdin,) if self.stdin is not None else ()))
+        return (*((self.input,) if self.input is not None else ()), *self.inputs,
+                *((self.stdin,) if self.stdin is not None else ()))
+
+    @property
+    def entries(self):
+        """All manifest entries, including uncollected and remote-only files.
+
+        Unlike artifacts, this view does not filter or deduplicate by local
+        path. Callers that need a namespace rather than collected results
+        must see both sides of every entry.
+        """
+        return (*self.input_entries, *self.outputs, *(cache.file for cache in self.caches),
+                *(entry for entry in (self.stdout, self.stderr) if entry is not None))
+
+    @property
+    def concrete_entries(self):
+        """Exact pathname declarations and discovered members, not glob declarations."""
+        return tuple(entry for entry in self.entries if not self.is_pattern(entry))
 
     @property
     def input_files(self):

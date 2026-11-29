@@ -7,7 +7,7 @@ from pathlib import Path
 from kkrunner.files.staging import staged_local_file
 
 from kkrunner.files.manifest import FileEntry
-from kkrunner.files.paths import declaration_paths, file_path, has_file_magic, path_matches, paths_overlap, relative_local_path
+from kkrunner.files.paths import declaration_matches, file_path, has_file_magic, local_path_identities, path_matches, relative_local_path
 
 
 def matching_file(manifest, path):
@@ -21,8 +21,8 @@ def matching_file(manifest, path):
             return entry
 
     for entry in entries:
-        if entry.source_pattern is not None:
-            continue  # Discovered members have literal names, not patterns.
+        if not manifest.is_pattern(entry):
+            continue
         if entry in manifest.outputs and manifest.output_excluded(path):
             continue
         if path_matches(path, os.path.abspath(entry.local_path)):
@@ -38,7 +38,7 @@ def snapshot_request(manifest, directory, file, destination):
         raise ValueError("Snapshot requires one concrete file, not a wildcard")
     entry = matching_file(manifest, path)
     if has_file_magic(path) and not (
-        entry is not None and entry.source_pattern is not None
+        entry is not None and not manifest.is_pattern(entry)
         and os.path.abspath(entry.local_path) == path
     ):
         raise ValueError("Snapshot requires one concrete file, not a wildcard")
@@ -62,21 +62,17 @@ def snapshot_destination(destination):
 def check_destination(manifest, source, destination):
     """Reject destinations in the run's declared file namespace."""
     target = os.path.abspath(os.fspath(destination))
-    originals = (
-        manifest.stdin, *manifest.inputs, manifest.stdout, manifest.stderr,
-        *manifest.outputs, *(c.file for c in manifest.caches),
-    )
     if os.path.realpath(source) == os.path.realpath(target):
         raise ValueError("Snapshot destination overlaps a declared file")
-    targets = (target, os.path.realpath(target))
-    for entry in originals:
-        if entry is None or entry.local_path is None:
+    targets = local_path_identities(target)
+    for entry in manifest.entries:
+        if entry.local_path is None:
             continue
-        path = os.path.abspath(entry.local_path)
-        for identity in (path, os.path.realpath(path)):
-            for reference in declaration_paths(identity, directory=entry.kind == "directory"):
-                if any(paths_overlap(candidate, reference) for candidate in targets):
-                    raise ValueError("Snapshot destination overlaps a declared file")
+        pattern = manifest.is_pattern(entry)
+        for identity in local_path_identities(entry.local_path):
+            if any(declaration_matches(candidate, identity, pattern=pattern,
+                                       directory=entry.kind == "directory", include_hidden=True) for candidate in targets):
+                raise ValueError("Snapshot destination overlaps a declared file")
     return Path(destination)
 
 
