@@ -11,14 +11,14 @@ from kkrunner.backends.contracts import UnsupportedCapability, decode_job_status
 from kkrunner.files.transport import requires_file_transfer
 from kkrunner.execution import ExecutionStatus, FailurePhase, RunFileState, RunState
 from kkrunner.runs.conflicts import (
-    FileReservation, conflicting_runs, filesystem_namespace, reservation_references,
+    FileReference, FileReservation, conflicting_runs, filesystem_namespace, reservation_references,
 )
 from kkrunner.runs import files as run_files
 from kkrunner.runs.processing import (
-    ProcessingPending, begin_processing, check_processing,
-    collection_fields, collect_result_files, process_captured_outcome, verify_processing_files,
+    ProcessingPending, check_processing, collection_fields, complete_processing,
+    finish_files, processing_claim_fields, publish_file_fields, verify_processing_files,
 )
-from kkrunner.runs.records import RunRecord, _now, _changed_record, _has_record_changes, validate_record_identity
+from kkrunner.runs.records import RunRecord, _now, _changed_record, validate_record_identity
 from kkrunner.runs.stores import resolve_record, store_for
 
 # Internal, process-wide reservations are not application run history.
@@ -85,11 +85,10 @@ class RunManager:
 
     def retrieve_result_files(self, run):
         """Restore missing results, verifying captured digests before replacement."""
-        def reserve(record, entries):
-            directory = record.execution.directory
+        def reserve(record, destinations, sources):
             scope = FileReservation(
-                local_writes=reservation_references(entries, directory.local, remote=False),
-                remote_reads=reservation_references(entries, directory.remote, remote=True),
+                local_writes=frozenset(map(FileReference, destinations)),
+                remote_reads=frozenset(map(FileReference, sources)),
                 target_namespace=filesystem_namespace(record),
             )
             return self._scoped_reservation(scope, conflict_stores=(record.store,))
@@ -109,13 +108,13 @@ class RunManager:
     def _needs_submission_recovery(record):
         return record.state == RunState.SUBMITTING and record.execution.backend_id is None
 
-    def _recover_submitting(self, record):
+    def _recover_submitting(self, record, *, retrieve_ended=False):
         """Return the current record and whether submission recovery handled this refresh."""
         with self._try_file_ownership(record) as (record, owned):
             if (not self._needs_submission_recovery(record) or not record.is_active
                     or record.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)):
                 return record, False
-            if not owned or not record.execution.available:
+            if owned is None or not record.execution.available:
                 return record, True
             from kkrunner.client.backend_execution import require_submission_recovery
 
@@ -153,14 +152,14 @@ class RunManager:
                 recovered = recovered.update_native(status)
             if not self._collection_pending(recovered):
                 return recovered, True
-            recovered = self._collect_observed_files_owned(recovered)
+            recovered = self._collect_observed_files_owned(recovered, retrieve_ended=retrieve_ended)
         run_files.acknowledge_receipts(recovered, result=True, client=client)
         return recovered, True
 
     def recover_preprocessing(self, record):
         """Recover abandoned preprocessing without consulting an execution backend."""
         with self._try_file_ownership(record) as (latest, owned):
-            if not owned or latest.file_state != RunFileState.PREPROCESSING:
+            if owned is None or latest.file_state != RunFileState.PREPROCESSING:
                 return latest
             return latest.update_files(
                 files=latest.files.skip_pending_files(),
@@ -179,14 +178,15 @@ class RunManager:
     def _scoped_reservation(self, reservation, *, conflict_stores=()):
         """Register a process-local filesystem operation until its scope exits."""
         stores = self._reservation_stores(*conflict_stores)
-        with self._reservation_locks(stores):
-            self._check_conflicts(reservation, stores)
-            _TEMPORARY_RESERVATIONS[reservation.key] = reservation
         try:
+            with self._reservation_locks(stores):
+                self._check_conflicts(reservation, stores)
+                _TEMPORARY_RESERVATIONS[reservation.key] = reservation
             yield reservation
         finally:
+            # Lock exit may fail after registration, before the operation starts.
             with _RESERVATION_LOCK:
-                del _TEMPORARY_RESERVATIONS[reservation.key]
+                _TEMPORARY_RESERVATIONS.pop(reservation.key, None)
 
     @contextmanager
     def _reservation_locks(self, stores):
@@ -262,7 +262,8 @@ class RunManager:
         """Reserve files for a destructive operation within this client process.
 
         Entries specify exact local paths (or remote paths in remote_of's
-        target namespace) and file/directory kinds. Check existing tracked
+        target namespace) and file/directory kinds. Relative remote paths require
+        a recorded target working directory. Check existing tracked
         reservations, then keep a process-local reservation until the operation
         returns. Unrelated submissions remain possible. Other processes cannot
         see the temporary reservation; no run is added to history.
@@ -273,18 +274,18 @@ class RunManager:
                    or not os.path.isabs(entry.local_path) for entry in entries):
                 raise ValueError("File mutation requires absolute local paths")
             scope = FileReservation(
-                local_writes=reservation_references(entries, os.getcwd(), remote=False),
+                local_writes=reservation_references(entries, None, remote=False),
             )
             conflict_stores = ()
         else:
             execution = remote_of.execution
             if not requires_file_transfer(execution.target, shared_filesystem=remote_of.files.shared_filesystem):
                 raise ValueError("File mutation requires a separate target filesystem")
-            if execution.directory.remote is None:
-                raise ValueError("Remote file mutation requires a target working directory")
             if any(entry.remote_path is None or entry.local_path is not None
                    for entry in entries):
                 raise ValueError("Remote file mutation requires remote-only paths")
+            if execution.directory.remote is None and any(not os.path.isabs(entry.remote_path) for entry in entries):
+                raise ValueError("Relative remote file mutation requires a target working directory")
             scope = FileReservation(
                 remote_writes=reservation_references(entries, execution.directory.remote, remote=True),
                 target_namespace=filesystem_namespace(remote_of),
@@ -308,35 +309,19 @@ class RunManager:
             raise busy_error
         raise RuntimeError("A live client owns this run's files; cancel it or wait for completion")
 
-    def _read_file_ownership(self, record, *, read_busy=True, required=False, busy_error=None):
-        """Acquire ownership and read history in one blocking operation."""
+    @contextmanager
+    def _try_file_ownership(self, record, *, read_busy=True, required=False, busy_error=None,
+                            transfer=False):
+        """Read under file ownership; a successful attach transfers the lock."""
         store, owner = self._claim_client_files(record, required=required, busy_error=busy_error)
         try:
             latest = resolve_record(record, store) if owner is not None or read_busy else None
-            return latest, owner
-        except BaseException:
-            if owner is not None:
-                owner.release()
-            raise
-
-    @contextmanager
-    def _try_file_ownership(self, record, *, read_busy=True, required=False, busy_error=None):
-        """Acquire ownership and read current history under the requested contention policy."""
-        latest, owner = self._read_file_ownership(
-            record, read_busy=read_busy, required=required, busy_error=busy_error,
-        )
-        try:
-            yield latest, owner is not None
+            yield latest, owner
+            if transfer:
+                owner = None
         finally:
             if owner is not None:
                 owner.release()
-
-    @staticmethod
-    def _publish_collection(record, fields):
-        """Under file ownership, unchanged progress needs no store transaction."""
-        if not _has_record_changes(record, fields):
-            return record
-        return record.update_files(**fields)
 
     @staticmethod
     def _collection_pending(record):
@@ -349,15 +334,21 @@ class RunManager:
         Cancellation only publishes known facts. Refresh may additionally
         collect files and acknowledge their receipt after releasing ownership.
         """
-        if not record.file_state.is_finalizing:
+        if not (record.file_state.is_finalizing or (
+                record.state == RunState.CANCELLED
+                and record.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING))):
             return record
         with self._try_file_ownership(record, read_busy=read_busy) as (latest, owned):
-            if not owned:
+            if owned is None:
                 return record if latest is None else latest
+            if (latest.state == RunState.CANCELLED
+                    and latest.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)):
+                # Captured results require no processor after cancellation.
+                return self._collect_observed_files_owned(latest)
             if not self._collection_pending(latest):
                 return latest
             if not collect:
-                return self._publish_collection(latest, collection_fields(latest))
+                return publish_file_fields(latest, collection_fields(latest))
             if (client is None and not latest.execution.target.available
                     and latest.file_failure_phase != FailurePhase.OUTPUT):
                 return latest
@@ -365,18 +356,13 @@ class RunManager:
         run_files.acknowledge_receipts(current, result=True, client=client, client_for=self.client_for)
         return current
 
-    def _collect_observed_files_owned(self, record, *, retrieve_ended=False):
-        """Collect confirmed terminal output under the caller's file ownership."""
-        def publish_progress(**fields):
-            nonlocal record
-            record = record.update_files(**fields)
-
-        fields, error = collect_result_files(
-            record, publish_progress=publish_progress, retrieve_ended=retrieve_ended,
-        )
-        if fields is None:
+    @staticmethod
+    def _collect_observed_files_owned(record, *, retrieve_ended=False):
+        """History consumes the same confirmed file completion as a live owner."""
+        current, _, error = finish_files(record, retrieve_ended=retrieve_ended)
+        if current is None:
             raise error
-        return self._publish_collection(record, fields)
+        return current
 
     def complete(self, record, status: ExecutionStatus):
         """Finalize supplied terminal facts without querying the backend or processing results."""
@@ -446,7 +432,7 @@ class RunManager:
             run, required=True, busy_error=ProcessingPending("Another client owns postprocessing"),
         ) as (record, _):
             if record.is_active:
-                claimed = begin_processing(record)
+                claimed = record.update_files(**processing_claim_fields(record))
             else:
                 check_processing(record)
                 try:
@@ -461,10 +447,9 @@ class RunManager:
                         file_failure_phase=record.file_failure_phase, file_message=record.file_message,
                     ) if latest.file_state == RunFileState.POSTPROCESSING else latest)
                     raise
-            result, fields, error = process_captured_outcome(claimed, process_result)
+            _, result, error = complete_processing(claimed, process_result)
             # Purely local processing; receipt cleanup, if still needed,
             # belongs to explicit acknowledgement reconciliation.
-            claimed.update_files(**fields)
             if error is not None:
                 raise error
             return result
@@ -472,8 +457,6 @@ class RunManager:
     def reconcile_acknowledgements(self, run):
         """Retry receipt ACKs for one selected run; return whether its outcome was removed."""
         record = resolve_record(run, self.store)
-        if not record.execution.available:
-            return False
         return run_files.acknowledge_receipts(
             record, submission=True, result=True, client_for=self.client_for,
         )
@@ -497,13 +480,12 @@ class RunManager:
                 if record.file_state == RunFileState.PREPROCESSING:
                     continue
             if record.is_active and record.execution.available and self._needs_submission_recovery(record):
-                record, handled = self._recover_submitting(record)
+                record, handled = self._recover_submitting(record, retrieve_ended=retrieve_ended)
                 current[key] = record
                 if handled:
                     continue
-            if record.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING):
-                continue
-            if record.state.is_terminal and record.file_state.is_finalizing:
+            if (record.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
+                    or self._collection_pending(record)):
                 # The producer's publication is already confirmed. Only the
                 # filesystem target is needed, not a backend or job identity.
                 current[key] = self._apply_file_observation(
@@ -563,9 +545,11 @@ class RunManager:
         for key, record in current.items():
             if (record.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
                     or (record.state.is_terminal and not record.is_active)
-                    or (record.execution.backend_id is None and record.state != RunState.NEW
-                        and record.is_active and not self._collection_pending(record)
-                        and not (record.execution.available and self._needs_submission_recovery(record)))):
+                    or (record.state != RunState.NEW and record.is_active
+                        and not self._collection_pending(record)
+                        and (not record.execution.available or (
+                            record.execution.backend_id is None
+                            and not self._needs_submission_recovery(record))))):
                 current[key] = resolve_record(record, record.store)
         return keys, current
 
@@ -608,8 +592,7 @@ class RunManager:
         """Open a tracked Run without starting execution or output observation."""
         from kkrunner.client.backend_execution import ExecutionBinding
         from kkrunner.runs.run import Run
-        record, owner = self._read_file_ownership(run, required=True)
-        try:
+        with self._try_file_ownership(run, required=True, transfer=True) as (record, owner):
             if not record.is_active:
                 raise RuntimeError("Run files are already finalized; use explicit retry")
             if record.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING):
@@ -622,14 +605,10 @@ class RunManager:
                 raise RuntimeError(f"Run {record.id} has no backend reference")
             client = self.client_for(record) if client is None else client
             status, = client.status(record.execution)
-            attached = Run(
+            # Successful construction transfers ownership to Run until wait() or close().
+            return Run(
                 ExecutionBinding(client.backend, client.target), client=client, manager=self, record=record,
                 process_result=process_result, callback=callback,
                 observation_lock=owner, initial_status=status, output_listener=output_listener,
             )
-        except BaseException:
-            owner.release()
-            raise
-        # Ownership was transferred to Run. The caller explicitly observes
-        # and finalizes it with wait(); no background work starts.
-        return attached
+

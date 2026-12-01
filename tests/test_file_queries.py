@@ -20,6 +20,7 @@ from kkrunner.files.transport import query_target_files
 from kkrunner.targets import LocalTarget
 
 from .test_transport import _LoopbackSshTransport
+from .transfer_helpers import local_query_files
 
 
 def _matching_paths(target, sources, root):
@@ -200,6 +201,26 @@ def test_digest_query_does_not_publish_mixed_file_observations(tmp_path, monkeyp
         assert error.value.errno == errno.EAGAIN
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO required")
+def test_digest_rejects_fifo_substituted_at_open(tmp_path, monkeypatch):
+    path = tmp_path / "input.dat"
+    path.write_bytes(b"old")
+    original_open = os.open
+
+    def replace_before_open(name, flags, *args, **kwargs):
+        if os.fspath(name) == str(path):
+            path.unlink()
+            os.mkfifo(path)
+            assert flags & os.O_NONBLOCK
+        return original_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace_before_open)
+    reply, = queries.query_files([str(path)], digest=True)
+    assert reply["status"] == "error"
+    assert "digest" not in reply
+    assert reply["error"]["errno"] == errno.EINVAL
+
+
 def test_literal_query_observes_repeated_paths_once(tmp_path, monkeypatch):
     first, second = tmp_path / "first", tmp_path / "[literal]*"
     missing, denied = tmp_path / "missing", tmp_path / "denied"
@@ -214,6 +235,7 @@ def test_literal_query_observes_repeated_paths_once(tmp_path, monkeypatch):
         return digest(path)
 
     def inspect(path, *args, **kwargs):
+        path = os.fspath(path)
         if path in paths:
             stats.append(path)
         if path == str(denied):
@@ -231,7 +253,7 @@ def test_literal_query_observes_repeated_paths_once(tmp_path, monkeypatch):
     results = queries.query_files(sources(), digest=True)
     assert [item["path"] for item in results] == list(dict.fromkeys(paths))
     assert calls == [str(first), str(second)]
-    assert stats == list(map(str, (first, first, missing, second, second, denied)))
+    assert stats == list(map(str, (first, first, first, missing, second, second, second, denied)))
     assert results[1] == {"path": str(missing), "status": "missing"}
     assert results[3]["status"] == "error"
     assert results[3]["error"]["errno"] == errno.EACCES
@@ -775,9 +797,7 @@ def test_query_accepts_single_pass_sources(tmp_path, factory, rooted):
         yield first
 
     items = query_target_files(factory(), sources(), root=tmp_path if rooted else None)
-    assert [item["path"] for item in items] == (
-        [str(first), str(second)] if rooted else [str(first), str(second), str(first)]
-    )
+    assert [item["path"] for item in items] == [str(first), str(second)]
     assert all(item["status"] == "ok" for item in items)
 
 
@@ -826,16 +846,20 @@ def test_query_hashes_only_matching_sizes_and_unconditional_paths(tmp_path, fact
 
 
 
-@pytest.mark.parametrize("factory", [LocalTarget, _LoopbackSshTransport])
-def test_additional_query_sources_preserve_primary_membership(tmp_path, factory):
+@pytest.mark.parametrize("factory, observe", [
+    (LocalTarget, query_target_files),
+    (_LoopbackSshTransport, query_target_files),
+    (LocalTarget, local_query_files),
+])
+def test_additional_query_sources_preserve_primary_membership(tmp_path, factory, observe):
     root = tmp_path / "work[1]"
     root.mkdir()
     for name in ("a.dat", "b.dat", "a.txt"):
         (root / name).write_text(name)
-    from kkrunner.targets.contracts import Operation
-    observed = factory().call(Operation.standalone(queries.query_files),
-                              ["*.dat", "./*.dat", "missing-*", "*.dat"], root=str(root),
-                              additional_sources=["a.*", "*.dat", "absent.txt"])
+    observed = observe(
+        factory(), ["*.dat", "./*.dat", "missing-*", "*.dat"], root=root,
+        additional_sources=(root / name for name in ("a.*", "*.dat", "absent.txt")),
+    )
     assert [(os.path.basename(item["path"]), item["matched"], item["status"])
             for item in observed] == [
         ("a.dat", True, "ok"), ("b.dat", True, "ok"),

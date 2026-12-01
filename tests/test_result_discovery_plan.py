@@ -62,7 +62,7 @@ def test_result_plan_classifies_missing_declarations(tmp_path, remote, kind, rol
 @pytest.mark.parametrize("remote", [False, True])
 def test_result_discovery_requests_keep_roles_and_literal_kinds(tmp_path, remote):
     local, target = tmp_path / "local", tmp_path / "remote"
-    stream = FileEntry(local / "out", target / "out")
+    stream = FileEntry(local / "out", target / "out", availability_state="available")
     pattern = FileEntry(local / "part*", target / "part*", kind="pattern")
     alias = FileEntry(local / "alias" / "part*", target / "part*", kind="pattern", optional=True)
     literal = FileEntry(local / "part*", target / "part*", kind="file")
@@ -72,7 +72,7 @@ def test_result_discovery_requests_keep_roles_and_literal_kinds(tmp_path, remote
     remote_only = FileEntry(remote_path=target / "cache")
     files = FileManifest( outputs=OutputDeclarations((pattern, alias, literal, tree, excluded, done), caches=(remote_only, pattern), stdout=stream),)
 
-    exact, expansions, requests = result_discovery_plan(files, remote=remote, include_streams=False)
+    exact, expansions, requests = result_discovery_plan(files.outputs, remote=remote)
     assert [(role, entry) for role, entry, _ in exact] == ([] if remote else [("output", literal)])
     assert [(role, entry) for role, entry, _ in expansions] == [
         ("output", pattern), ("output", alias), ("output", tree), ("cache", pattern),
@@ -138,3 +138,28 @@ def test_collection_and_capture_require_materialized_outputs(tmp_path, monkeypat
     with pytest.raises(ValueError, match="materialized output membership"):
         snapshot_result_files(files, sync=False)
     assert session.files is files
+
+
+@pytest.mark.parametrize("kind", ["empty", "uncollected", "remote_only", "output", "cache", "failed"])
+def test_collection_mapping_validation_uses_result_membership(tmp_path, monkeypatch, kind):
+    from kkrunner.client.file_session import validate_collection
+    from kkrunner.targets import SshTarget
+
+    entry = FileEntry(tmp_path / "result", collect=kind != "uncollected")
+    files = FileManifest(
+        outputs=OutputDeclarations(
+            (entry,) if kind in ("output", "uncollected") else (),
+            caches=(entry,) if kind == "cache" else (FileEntry(remote_path="/remote/cache"),) if kind == "remote_only" else (),
+        ),
+        failed_declarations=(FileEntry(tmp_path / "*.dat", kind="pattern", availability_state="failed"),) if kind == "failed" else (),
+    )
+
+    def unexpected(self):
+        pytest.fail("Mapping validation must not construct the result file projection")
+
+    monkeypatch.setattr(FileManifest, "result_files", property(unexpected))
+    if kind in ("output", "cache", "failed"):
+        with pytest.raises(ValueError, match="requires a committed file mapping"):
+            validate_collection(SshTarget("cluster"), files)
+    else:
+        assert validate_collection(SshTarget("cluster"), files) is files

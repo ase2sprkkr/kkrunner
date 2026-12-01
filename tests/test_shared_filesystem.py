@@ -75,8 +75,8 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
     assert request["input_file"] == str(remote / "in")
     assert request["output_file"] == str(remote / "stdout")
     assert request["argv"][-1] == str(remote / "in")
-    assert session.files.input_version(local / "in").is_current()
-    assert session.files.input_version(local / "tree" / "data").is_current()
+    assert session.files.inputs.version(local / "in").is_current()
+    assert session.files.inputs.version(local / "tree" / "data").is_current()
     assert not (local / "stdout").exists()
 
     (remote / "stdout").write_text("out")
@@ -88,11 +88,11 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
     files = discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
     assert files.shared_filesystem
     assert not files.failed_files
-    assert {version.path.name for version in files.output_versions} == {
+    assert {version.path.name for version in files.outputs.versions_by_path().values()} == {
         "stdout", "stderr", "result.dat", "result",
     }
     assert any(cache.availability_state == "available" for cache in files.caches)
-    assert all(version.is_current() for version in (*files.input_versions, *files.output_versions))
+    assert all(version.is_current() for version in (*files.inputs.versions, *files.outputs.versions_by_path().values()))
     assert FileManifest.from_dict(asdict(files)).mapping == files.mapping
 
 
@@ -180,7 +180,7 @@ def test_shared_missing_required_output_is_not_skipped(tmp_path):
     staging_directory, session = mapped_file_session(ExecutionClient(target=SharedMount()), spec.file_plan)
     _, staged_files = file_session_module.prepare_submission(session.target, session.files, staging_directory, spec=spec)
     session = attached_file_fixture(session.target, staged_files)
-    with pytest.raises(FileNotFoundError, match="Published output file is missing"):
+    with pytest.raises(FileNotFoundError, match="Required output file is missing"):
         discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
 
 
@@ -192,7 +192,8 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     client = ExecutionClient(target=SshTarget("cluster"))
-    manager.register_client(client)
+    from ._helpers import use_test_client
+    use_test_client(manager, client)
     output = tmp_path / "result.out"
     files = FileManifest(
         outputs=OutputDeclarations(stdout=FileEntry(str(output), "/work/result.out")),
@@ -211,20 +212,25 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
         ExecutionStatus(RunState.FINISHED, return_code=0),
     )))
     from kkrunner.client.file_access import FileAccess
-    monkeypatch.setattr(FileAccess, "collect_ended_files",
-                        lambda *args: pytest.fail("No download of shared files"))
+    from kkrunner.files import transport
+    def unexpected_transfer(*args, **kwargs):
+        pytest.fail("No transfer of shared files")
+
+    monkeypatch.setattr(transport, "get_files", unexpected_transfer)
+    monkeypatch.setattr(transport, "put_files", unexpected_transfer)
     monkeypatch.setattr(client, "acknowledge", lambda *args: None)
 
     output.write_text("shared result")
     finished = manager.refresh((record,))[0]
     assert finished.state == RunState.FINISHED
     assert finished.files.shared_filesystem
-    assert finished.files.output_versions[0].is_current()
-    assert manager.snapshot_file(finished, output) == b"shared result"
+    assert tuple(finished.files.outputs.versions_by_path().values())[0].is_current()
+    assert FileAccess(client.target).snapshot_file(finished, output) == b"shared result"
 
     # No separate copy is available if a shared result is later deleted.
     output.unlink()
-    monkeypatch.setattr(FileAccess, "resolve_result_files",
+    from kkrunner.runs import files as run_files
+    monkeypatch.setattr(run_files, "plan_result_downloads",
                         lambda *args: pytest.fail("No separate shared file copy"))
     assert manager.retrieve_result_files(finished) == finished
 
@@ -239,7 +245,9 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
     failed = manager.refresh((missing,))[0]
     assert failed.state == RunState.FINISHED
     assert failed.file_state == RunFileState.FAILED
-    assert failed.file_failure_phase == FailurePhase.FILES
+    assert failed.file_failure_phase == FailurePhase.DISCOVERY
+    assert failed.files.stdout.availability_state == "failed"
+    assert failed.files.captured_at is None
 
 
 def test_update_with_captured_shared_results_needs_no_download(tmp_path):
@@ -296,8 +304,8 @@ def test_shared_input_versions_use_already_selected_pattern_members(tmp_path, mo
     )
     staging_directory, session = mapped_file_session(ExecutionClient(target=SharedMount()), spec.file_plan)
     _, staged_files = file_session_module.prepare_submission(session.target, session.files, staging_directory, spec=spec)
-    assert tuple(version.path for version in staged_files.input_versions) == (original,)
-    assert staged_files.input_versions[0].is_current()
+    assert tuple(version.path for version in staged_files.inputs.versions) == (original,)
+    assert staged_files.inputs.versions[0].is_current()
     assert synced == [str(original)]
     assert later.exists()
 

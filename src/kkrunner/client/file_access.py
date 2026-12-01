@@ -7,10 +7,97 @@ from subprocess import SubprocessError
 
 from kkrunner.files.paths import directory_entry_path, relative_local_path
 from kkrunner.targets.contracts import Operation
-from kkrunner.files.manifest import FileEntry
+from kkrunner.files.versions import FileVersion, FileVersionCaptureError
 from kkrunner.files.queries import remote_file_cleanup
 from kkrunner.files.snapshots import local_snapshot, snapshot_request
 from kkrunner.files import transport
+
+
+def plan_result_downloads(mapping, files, versions, *, overwrite=False):
+    """Resolve and group literal destinations before any transfer or reservation."""
+    if mapping is None:
+        raise ValueError("Remote file access requires a committed file mapping")
+    mapping = mapping.validated()
+    remote_root = mapping.remote_root
+    transfers, errors = {}, {}
+    for path, recorded in files.items():
+        try:
+            local = os.path.abspath(os.fspath(path))
+            destination = directory_entry_path(local)
+            if overwrite and recorded is not None:
+                # Normal collection replaces the final entry, not its symlink target.
+                Path(destination).relative_to(mapping.local_root)
+                remote = recorded
+            else:
+                remote = mapping.map_local(local, recorded=recorded)
+            remote = posixpath.normpath(posixpath.join(remote_root, remote))
+            if (remote == remote_root
+                    or posixpath.commonpath((remote_root, remote)) != remote_root):
+                raise ValueError(f"File {remote} is outside source root {remote_root}")
+        except (OSError, SubprocessError) as exc:
+            errors[path] = exc
+            continue
+        previous, digest, aliases = transfers.get(destination, (remote, None, []))
+        if previous != remote:
+            raise ValueError(f"Different result sources map to {destination}")
+        for key in (path, destination):
+            version = versions.get(key)
+            if version is None or version.digest is None:
+                continue
+            if digest is not None and digest != version.digest:
+                raise ValueError(f"Conflicting result versions map to {destination}")
+            digest = version.digest
+        aliases.append(path)
+        transfers[destination] = remote, digest, aliases
+    return transfers, errors
+
+
+def download_result_files(target, transfers, *, source_directory, destination_directory,
+                          overwrite, mark, digest=True, best_effort=False):
+    """Publish transport-verified receipts, including interrupted batches."""
+    if not transfers:
+        return
+    received = {}
+    conditions = {path: (overwrite, expected)
+                  for path, (_, expected, _) in transfers.items()
+                  if not overwrite or expected is not None}
+    options = dict(results=received, digest=digest)
+    if conditions:
+        options["conditions"] = conditions
+        if not digest:
+            options["digest"] = tuple(path for path, (_, expected) in conditions.items()
+                                      if expected is not None)
+    if best_effort:
+        options["best_effort"] = True
+    error = None
+    try:
+        transport.get_files(
+            target, [(remote, path) for path, (remote, _, _) in transfers.items()],
+            source_directory=source_directory, destination_directory=destination_directory,
+            **options,
+        )
+    except (OSError, SubprocessError, RuntimeError) as exc:
+        if not best_effort:
+            raise
+        for path in transfers:
+            received.setdefault(path, str(exc))
+    finally:
+        for destination, (_, _, aliases) in transfers.items():
+            if destination not in received:
+                continue
+            result = received[destination]
+            for path in aliases:
+                try:
+                    if isinstance(result, FileVersion):
+                        mark(path, "available", version=result)
+                    else:
+                        mark(path, "failed", result)
+                        error = error or OSError(result)
+                except FileVersionCaptureError as exc:
+                    mark(path, "failed", str(exc))
+                    error = error or exc
+    if error is not None and not best_effort:
+        raise error
 
 
 class FileAccess:
@@ -49,32 +136,6 @@ class FileAccess:
         return transport.snapshot_file(
             self.target, normalized, destination=destination, source_directory=root,
         )
-
-    def resolve_result_files(self, run, files):
-        """Iterate selected path resolutions without observing the target."""
-        self._validate_target(run)
-        if not transport.requires_file_transfer(self.target, shared_filesystem=run.files.shared_filesystem):
-            return None, iter(())  # No independent target copy exists.
-        if run.files.mapping is None:
-            raise ValueError("Remote file access requires a committed file mapping")
-        mapping = run.files.mapping.validated()
-        remote_root = mapping.remote_root
-        def resolved():
-            for value, recorded in files.items():
-                try:
-                    local = os.path.abspath(os.fspath(value))
-                    remote = mapping.map_local(local, recorded=recorded)
-                    remote = posixpath.normpath(posixpath.join(remote_root, remote))
-                    if (remote == remote_root
-                            or posixpath.commonpath((remote_root, remote)) != remote_root):
-                        raise ValueError(f"File {remote} is outside source root {remote_root}")
-                    # Resolve the parent without following the final destination
-                    # symlink. The transfer owns remote existence and containment.
-                    yield value, FileEntry(local_path=directory_entry_path(local), remote_path=remote)
-                except (OSError, SubprocessError) as exc:
-                    yield value, exc
-
-        return remote_root, resolved()
 
     def _remote_cleanup(self, run, paths, *, expected=None):
         """Operate on declared remote files, including TAUDIR outside the run directory."""

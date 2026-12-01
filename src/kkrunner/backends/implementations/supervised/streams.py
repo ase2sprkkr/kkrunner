@@ -7,7 +7,6 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO
 
 from kkrunner.files.streams import _close_distinct, deliver_output, open_new_output, validate_offsets
 from kkrunner.support.durability import fsync_directory
@@ -45,17 +44,10 @@ async def receive(reader):
         await frames.aclose()
 
 
-@dataclass
-class _Channel:
-    path: str | None
-    size: int = 0
-    spool: BinaryIO | None = None
-
-
 @dataclass(eq=False)
 class _Connection:
     writer: asyncio.StreamWriter
-    offsets: dict | None = None
+    offsets: dict | None = None  # Named replay cursors; None until registered.
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     enabled: bool = True
     owner: bool = False
@@ -70,7 +62,9 @@ class SupervisorStreams:
     """
 
     def __init__(self, channels):
-        self.channels = {kind: _Channel(path) for kind, path in channels.items()}
+        self.channels = dict(channels)
+        self._sizes = dict.fromkeys(self.channels, 0)
+        self._spools = {}
         # Explicit cancellation or loss of the attached owner stops execution.
         self.stop_requested = asyncio.get_running_loop().create_future()
         # Each active connection is registered with its cleanup-owning handler.
@@ -86,9 +80,9 @@ class SupervisorStreams:
     async def start(self, socket_path):
         """Open resources; the caller must finish even after partial startup."""
         self.socket_path = socket_path
-        for channel in self.channels.values():
-            if channel.path is not None:
-                channel.spool = open_new_output(channel.path, "w+b", buffering=0)
+        for kind, path in self.channels.items():
+            if path is not None:
+                self._spools[kind] = open_new_output(path, "w+b", buffering=0)
         self._server = await asyncio.start_unix_server(self._start_connection, self.socket_path)
         os.chmod(self.socket_path, 0o600)
 
@@ -98,19 +92,18 @@ class SupervisorStreams:
         if not data:
             return
         data = bytes(data)
-        channel = self.channels[kind]
-        offset = channel.size
-        if channel.spool is not None:
-            if channel.spool.write(data) != len(data):
-                raise OSError("Incomplete process output write")
-        channel.size += len(data)
+        offset = self._sizes[kind]
+        spool = self._spools.get(kind)
+        if spool is not None and spool.write(data) != len(data):
+            raise OSError("Incomplete process output write")
+        self._sizes[kind] += len(data)
         wire = None
         drain_writer = None
         for follower in self._connections:
             writer = follower.writer
             if follower.offsets is None or not follower.enabled or writer.is_closing():
                 continue
-            if channel.path is not None:
+            if spool is not None:
                 # The open file is the sole source of named output. The
                 # follower drains it independently of the producer.
                 follower.wake.set()
@@ -122,30 +115,25 @@ class SupervisorStreams:
                 if wire is None:
                     wire = encode_frame(kind, data, offset=offset)
                 writer.write(wire)
-                follower.offsets[kind] += len(data)
                 if writer.transport.get_write_buffer_size() >= _HIGH:
                     if follower.owner:
                         drain_writer = writer
                     else:
                         writer.transport.abort()
-            except (ConnectionError, OSError):
-                if follower.owner:
-                    self.request_stop()
+            except OSError:
                 writer.transport.abort()
         if drain_writer is not None:
             try:
                 await drain_writer.drain()
-            except (ConnectionError, OSError):
-                self.request_stop()
+            except OSError:
                 drain_writer.transport.abort()
 
     def sync(self):
         """Durability barrier before publishing successful terminal outcome."""
         directories = {}
-        for channel in self.channels.values():
-            if channel.spool is not None:
-                os.fsync(channel.spool.fileno())
-                directories[Path(channel.path).parent] = None
+        for kind, spool in self._spools.items():
+            os.fsync(spool.fileno())
+            directories[Path(self.channels[kind]).parent] = None
         for directory in directories:
             fsync_directory(directory)
 
@@ -153,16 +141,16 @@ class SupervisorStreams:
         validate_offsets(self.channels, offsets)
         cursors = {}
         for kind, offset in offsets.items():
-            channel = self.channels[kind]
-            if offset is None:
-                # from_bytes=None means observe only newly arriving bytes.
-                cursors[kind] = channel.size
-                continue
-            if channel.path is not None and offset > channel.size:
-                raise ValueError("Offset is beyond the spool")
-            if output and channel.path is None and offset != channel.size:
-                raise ValueError("Requested live-only output is no longer available")
-            cursors[kind] = offset
+            size = self._sizes[kind]
+            # from_bytes=None means observe only newly arriving bytes.
+            offset = size if offset is None else offset
+            if self.channels[kind] is None:
+                if output and offset != size:
+                    raise ValueError("Requested live-only output is no longer available")
+            else:
+                if offset > size:
+                    raise ValueError("Offset is beyond the spool")
+                cursors[kind] = offset
         connection.writer.transport.set_write_buffer_limits(high=_HIGH, low=_LOW)
         connection.writer.write(STREAM_MAGIC)
         connection.offsets = cursors
@@ -176,12 +164,19 @@ class SupervisorStreams:
             self._register_follower(
                 follower, dict.fromkeys(self.channels, 0), output=output,
             )
+        except OSError:
+            # Losing the initial socket is observer loss, not launch failure.
+            pass
         except BaseException:
             writer.close()
             raise
-        if follower.owner and (reader.at_eof() or writer.is_closing()):
+        else:
+            if not reader.at_eof() and not writer.is_closing():
+                self._start_connection(reader, writer, connection=follower)
+                return
+        writer.transport.abort()
+        if owner:
             self.request_stop()
-        self._start_connection(reader, writer, connection=follower)
 
     def _start_connection(self, reader, writer, *, connection=None):
         # A connection accepted just before server.close() can arrive here
@@ -234,17 +229,8 @@ class SupervisorStreams:
             async def read_control():
                 while line := await reader.readline():
                     command = line.strip()
-                    if command == b"unfollow":
-                        follower.enabled = False
-                    elif command == b"follow":
-                        if not follower.enabled:
-                            # Named files resume at their previous cursor.
-                            # Unrecorded bytes from an unsubscribed interval
-                            # cannot be replayed.
-                            for kind, channel in self.channels.items():
-                                if channel.path is None:
-                                    follower.offsets[kind] = channel.size
-                            follower.enabled = True
+                    if command in (b"follow", b"unfollow"):
+                        follower.enabled = command == b"follow"
                     else:
                         raise ValueError("Unknown supervisor control command")
                     follower.wake.set()
@@ -260,19 +246,18 @@ class SupervisorStreams:
                 follower.wake.set()
 
             disconnect_watch.add_done_callback(on_disconnect)
-            paths = {kind: channel.path for kind, channel in self.channels.items() if channel.path is not None}
-            sources = {kind: self.channels[kind].spool for kind in paths}
             while True:
                 if disconnect_watch.done():
                     return
-                if follower.enabled and any(follower.offsets[kind] < self.channels[kind].size for kind in paths):
+                if follower.enabled and any(offset < self._sizes[kind] for kind, offset in follower.offsets.items()):
                     await writer.drain()
                     if not follower.enabled or disconnect_watch.done():
                         continue
-                    limits = {kind: self.channels[kind].size for kind in paths}
+                    # No await during iteration: published sizes and open
+                    # sources are stable until this batch is sent.
                     copied = False
                     for kind, data in read_output_chunks(
-                        paths, follower.offsets, sources, max_sizes=limits, chunk_size=_CHUNK,
+                        self.channels, follower.offsets, self._spools, max_sizes=self._sizes, chunk_size=_CHUNK,
                     ):
                         writer.write(encode_frame(kind, data, offset=follower.offsets[kind]))
                         copied = True
@@ -292,6 +277,7 @@ class SupervisorStreams:
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, asyncio.IncompleteReadError):
             pass
         finally:
+            # Socket failures in publish() also retire this handler.
             if follower.owner and self._terminal is None:
                 self.request_stop()
             if disconnect_watch is not None:
@@ -321,7 +307,7 @@ class SupervisorStreams:
         await asyncio.gather(*self._connections.values(), return_exceptions=True)
         if self._server is not None:
             await self._server.wait_closed()
-        _close_distinct(channel.spool for channel in self.channels.values())
+        _close_distinct(self._spools.values())
 
 
 async def follow_socket(path, offsets, stdout, stderr, *, paths,
@@ -381,11 +367,8 @@ async def follow_socket(path, offsets, stdout, stderr, *, paths,
             await frames.aclose()
     finally:
         if relay is not None:
-            if not relay.done():
-                relay.cancel()
-                await asyncio.gather(relay, return_exceptions=True)
-            elif not relay.cancelled():
-                relay.exception()
+            relay.cancel()
+            await asyncio.gather(relay, return_exceptions=True)
         if not writer.is_closing():
             writer.close()
         try:

@@ -9,19 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import json
 import subprocess
 import threading
 import time
 from collections import deque
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from contextlib import suppress
 
 from kkrunner.targets.implementations.ssh.worker import WORKER_SOURCE
 
-from ...rpc import operation_reply_value
-from .source import portable_bundle
-from .helpers import ssh_function
+from ...rpc import RemoteOperationError, decode_operation_reply, operation_payload, operation_reply_value
+from .source import operation_bundle
 
 
 class _Session:
@@ -48,7 +46,7 @@ class _Session:
         threading.Thread(target=read_handshake, daemon=True).start()
         try:
             greeting = handshake.result(timeout=60)
-        except TimeoutError as exc:
+        except FutureTimeoutError as exc:
             raise TimeoutError("Timed out starting remote Python session") from exc
         if greeting != b"KKRUNNER_SESSION_1\n":
             raise ConnectionError("Remote Python session did not start: " + self.error_text())
@@ -75,11 +73,9 @@ class _Session:
         if not line:
             raise ConnectionError("Remote Python session closed: " + self.error_text())
         try:
-            reply = json.loads(line)
-        except (ValueError, UnicodeError) as exc:
+            reply = decode_operation_reply(line)
+        except RemoteOperationError as exc:
             raise ConnectionError("Invalid remote Python session response") from exc
-        if not isinstance(reply, dict) or reply.get("version") != 1:
-            raise ConnectionError("Invalid remote Python session response")
         self.loaded.update(name for name, _ in missing)
         return reply
 
@@ -126,8 +122,7 @@ class SshSessionPool:
         )
 
     def _invoke(self, operation, args, kwargs, token):
-        function = ssh_function(operation)
-        symbol, definitions = portable_bundle(function)
+        symbol, definitions = operation_bundle(operation)
         session = None
         reusable = False
         try:
@@ -137,7 +132,6 @@ class SshSessionPool:
                 if self._idle:
                     _, session = self._idle.pop()
                     self._pending[token] = session
-                    _CHANGED.notify()
 
             if session is None:
                 session = _Session(self.target)
@@ -161,9 +155,7 @@ class SshSessionPool:
             # Only retire the lease if the actual exchange fails.
             reusable = True
             missing = [(name, source) for name, source in definitions if name not in session.loaded]
-            request = {"definitions": missing, "function": symbol,
-                       "args": args, "kwargs": kwargs}
-            message = json.dumps(request, allow_nan=False, separators=(",", ":")).encode("utf8") + b"\n"
+            message = operation_payload(args, kwargs, definitions=missing, function=symbol).encode("utf8") + b"\n"
             reusable = False
             reply = session.invoke(message, missing)
             reusable = True
@@ -242,15 +234,20 @@ def _submit_pooled(transport, operation, args, kwargs):
     return pool, future, token
 
 
+def _cancel_pooled(pool, future, token):
+    with _CHANGED:
+        pool._cancel(token)
+    future.cancel()
+
+
 def call_pooled(transport, operation, *args, rpc_timeout=None, **kwargs):
     pool, future, token = _submit_pooled(transport, operation, args, kwargs)
     try:
         return future.result(timeout=rpc_timeout)
-    except (KeyboardInterrupt, TimeoutError):
-        if not future.done():
-            with _CHANGED:
-                pool._cancel(token)
-            future.cancel()
+    except (KeyboardInterrupt, FutureTimeoutError) as exc:
+        _cancel_pooled(pool, future, token)
+        if isinstance(exc, FutureTimeoutError):
+            raise TimeoutError(str(exc) or "SSH operation timed out") from exc
         raise
 
 
@@ -259,8 +256,7 @@ async def call_pooled_async(transport, operation, *args, **kwargs):
     try:
         return await asyncio.wrap_future(future)
     except asyncio.CancelledError:
-        with _CHANGED:
-            pool._cancel(token)
+        _cancel_pooled(pool, future, token)
         raise
 
 

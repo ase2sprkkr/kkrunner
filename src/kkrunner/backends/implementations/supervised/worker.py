@@ -9,11 +9,10 @@ import socket
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
 from uuid import uuid4
 
 from kkrunner.backends.implementations.supervised.streams import SupervisorStreams, _CHUNK
-from kkrunner.backends.implementations.supervised.mailbox import publish_outcome, publish_submission
+from kkrunner.backends.implementations.supervised.mailbox import publish_state, publish_submission
 from kkrunner.remote.handles import encode_handle
 from kkrunner.support.process_identity import ProcessIdentity
 from kkrunner.execution import FailurePhase, RunState
@@ -32,13 +31,6 @@ def _exception_message(exc):
     return message
 
 
-def _set_active_state(active, facts):
-    """Publish encoded transient facts without a gap in status queries."""
-    temporary = active.with_suffix(".next")
-    temporary.write_text(json.dumps(facts))
-    temporary.replace(active)
-
-
 def _send_submission(response, facts, remote_id):
     """Send the native submission reply and close its one-shot channel."""
     with response:
@@ -54,8 +46,7 @@ async def _run(spec, remote_id):
     process = None
     owns_pipes = False
     initial_socket = None
-    active = Path(spec["socket_path"]).with_name("active")
-    exited = asyncio.get_running_loop().create_future()
+    receipt_id = spec["receipt_id"]
     response = os.fdopen(spec["handshake_fd"], "w", encoding="utf-8")
     try:
         if "initial_follower_fd" in spec:
@@ -63,14 +54,15 @@ async def _run(spec, remote_id):
         elif not detached:
             raise ValueError("Attached supervisor requires an initial observer")
         await streams.start(spec["socket_path"])
-        _set_active_state(active, status_reply(RunState.RUNNING))
+        running = status_reply(RunState.RUNNING)
+        publish_state(receipt_id, running)
         if initial_socket is not None:
             await streams.attach_initial(
                 initial_socket, owner=not detached, output=spec.get("initial_output", True),
             )
             initial_socket = None  # The asyncio stream now owns the socket.
         try:
-            _send_submission(response, status_reply(RunState.RUNNING), remote_id)
+            _send_submission(response, running, remote_id)
         except (BrokenPipeError, ConnectionResetError):
             if not detached:
                 raise
@@ -83,8 +75,8 @@ async def _run(spec, remote_id):
         if spec.get("stdin"):
             stdin = open(spec["stdin"], "rb")
         try:
-            process = await start_piped_process(
-                spec["argv"], cwd=spec["directory"], stdin=stdin, exited=exited,
+            process, exited = await start_piped_process(
+                spec["argv"], cwd=spec["directory"], stdin=stdin,
                 merge_stderr="err" not in streams.channels, limit=_CHUNK,
             )
         finally:
@@ -101,19 +93,16 @@ async def _run(spec, remote_id):
                 output_error = exc
                 streams.request_stop()
 
-        native_facts = None
-
         def native_exit(code, stopped):
-            nonlocal native_facts
-            native_facts = process_exit_reply(code, cancelled=stopped and output_error is None)
-            _set_active_state(active, dict(native_facts, output_pending=True))
+            facts = process_exit_reply(code, cancelled=stopped and output_error is None)
+            publish_state(receipt_id, dict(facts, output_pending=True))
+            return facts
 
         owns_pipes = True
-        await collect_piped_process(
+        outcome = await collect_piped_process(
             process, exited, streams.stop_requested, streams.publish,
             on_exit=native_exit, on_output_error=report_output_error, chunk_size=_CHUNK,
         )
-        outcome = native_facts
     except Exception as exc:
         if process is not None and process.returncode is None and not owns_pipes:
             await stop_process_group(process.pid, exited)
@@ -138,7 +127,7 @@ async def _run(spec, remote_id):
             if outcome is not None:
                 if file_error is not None:
                     outcome["file_error"] = file_error
-                publish_outcome(spec["receipt_id"], outcome)
+                publish_state(receipt_id, outcome)
         except OSError as exc:
             # No durable terminal receipt exists. The client must preserve its
             # active run and retry recovery, never commit FINISHED from a socket.
@@ -155,10 +144,7 @@ async def _run(spec, remote_id):
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:
-                try:
-                    active.unlink(missing_ok=True)
-                finally:
-                    await streams.finish(outcome)
+                await streams.finish(outcome)
     return return_code if return_code is not None else _LAUNCH_FAILURE_RETURN_CODE
 
 

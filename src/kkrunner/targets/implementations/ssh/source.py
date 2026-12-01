@@ -15,7 +15,7 @@ from hashlib import sha256
 
 def _function_node(fn, *, name):
     """Extract source, erasing client-side decorators and annotations."""
-    source = textwrap.dedent(getattr(fn, "__source__", None) or inspect.getsource(fn))
+    source = textwrap.dedent(inspect.getsource(fn))
     node = ast.parse(source).body[0]
     # Client-side decorators have no meaning on the target. Tests reject
     # unsupported ones, avoiding the need to validate on every operation.
@@ -29,6 +29,28 @@ def _function_node(fn, *, name):
     return node
 
 
+def _symbol(module, qualname):
+    return "_kkrunner_" + sha256(f"{module}.{qualname}".encode("utf8")).hexdigest()[:24]
+
+
+def operation_bundle(operation):
+    """Compile the selected operation, importing an installed backend only remotely."""
+    function = operation.resolve()
+    if operation.backend is None or getattr(function, "__kkrunner_portable__", False):
+        return portable_bundle(function)
+    backend, method = operation.backend, operation.method
+    module, name = backend.__module__, backend.__name__
+    if not all(part.isidentifier() for part in module.split(".")):
+        raise ValueError("Backend module is not importable")
+    symbol = _symbol(module, f"{name}.{method}")
+    source = (
+        f"def {symbol}(*args, **kwargs):\n"
+        f"    from {module} import {name}\n"
+        f"    return {name}.{method}(*args, **kwargs)\n"
+    )
+    return symbol, ((symbol, source),)
+
+
 @lru_cache(maxsize=None)
 def portable_bundle(function):
     """Compile a portable function and its dependencies into stable globals.
@@ -38,32 +60,26 @@ def portable_bundle(function):
     Returns (entrypoint, ((name, source), ...)), in dependency order.
     """
 
-    def symbol(fn):
-        identity = f"{fn.__module__}.{fn.__qualname__}"
-        return "_kkrunner_" + sha256(identity.encode("utf8")).hexdigest()[:24]
-
-    compiled = {}
-    visiting = set()
-    emitted = set()
+    compiled = {}  # None marks a function on the active dependency path.
+    definitions = {}
 
     def visit(fn):
         if fn in compiled:
-            return compiled[fn][0]
+            if compiled[fn] is None:
+                raise TypeError("Cyclic remote source dependencies")
+            return compiled[fn]
         if not getattr(fn, "__kkrunner_portable__", False):
             raise TypeError("Remote operation must be marked with @portable")
-        if fn in visiting:
-            raise TypeError("Cyclic remote source dependencies")
-        visiting.add(fn)
+        compiled[fn] = None
         bindings = {}
         for dependency in fn.__source_dependencies__:
             if dependency.__name__ in bindings:
                 raise TypeError(f"Duplicate remote dependency name: {dependency.__name__}")
             bindings[dependency.__name__] = visit(dependency)
 
-        name = symbol(fn)
-        if name in emitted:
+        name = _symbol(fn.__module__, fn.__qualname__)
+        if name in definitions:
             raise TypeError(f"Conflicting remote dependency identity: {fn.__module__}.{fn.__qualname__}")
-        emitted.add(name)
         node = _function_node(fn, name=name)
         aliases = [
             ast.Assign(
@@ -76,9 +92,9 @@ def portable_bundle(function):
             index = int(ast.get_docstring(node, clean=False) is not None)
             node.body[index:index] = aliases
             ast.fix_missing_locations(node)
-        compiled[fn] = name, ast.unparse(node) + "\n"
-        visiting.remove(fn)
+        definitions[name] = ast.unparse(node) + "\n"
+        compiled[fn] = name
         return name
 
     entrypoint = visit(function)
-    return entrypoint, tuple(compiled.values())
+    return entrypoint, tuple(definitions.items())

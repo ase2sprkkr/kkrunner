@@ -90,9 +90,13 @@ def test_slurm_mpi_reserves_tasks_and_selects_launcher(monkeypatch, tmp_path, la
     from kkrunner.backends.implementations.slurm.backend import _submission
     from kkrunner.backends.support.messages import normalize_request
 
-    request = normalize_request(request_at(tmp_path, mpi_argv=("mpi-program", "input"),
-        mpi=MpiSpec(required=True, autodetect=launcher is None, process_count=4, launcher=launcher or ()), stdin="input",
-        mpi_uses_stdin=False))
+    request = normalize_request(local_execution_request(ExecutionSpec(
+        ("program", "argument"),
+        file_plan=FilePlan(directory=tmp_path, stdin="input"),
+        mpi_argv=("mpi-program", "input"),
+        mpi=MpiSpec(required=True, autodetect=launcher is None, process_count=4, launcher=launcher or ()),
+        mpi_uses_stdin=False,
+    )))
     args, script = _submission(request, {"cluster": None}, "kkrunner:test")
     assert "--ntasks=4" in args
     assert "--input=/dev/null" in args
@@ -597,7 +601,10 @@ def test_queue_status_and_recovery_share_conflict_policy(monkeypatch, states, ex
         assert status["error"] == "Ambiguous Slurm queue states"
     identity, recovered = slurm.recover("run-123")
     assert identity == ("123", marker)
-    assert (recovered.state.value if recovered is not None else "unknown") == expected
+    if expected == "unknown":
+        assert recovered is None
+    else:
+        assert recovered == status
     assert calls == ["squeue", "squeue"]
 
 
@@ -711,7 +718,7 @@ def test_cancel_reuses_validated_identity_and_native_status(monkeypatch, cancel_
     assert queries == [({("123", name())}, "test")]
 
 
-@pytest.mark.parametrize("invalid", ["cardinality", "state"])
+@pytest.mark.parametrize("invalid", ["cardinality", "state", "missing", "not_dict"])
 def test_slurm_waiter_rejects_invalid_batch_as_one_observation(monkeypatch, invalid):
     monkeypatch.setattr(waits, "_INITIAL_BATCH_DELAY", 0.05)
     monkeypatch.setattr(waits, "_POLL_INTERVAL", 0.01)
@@ -721,7 +728,8 @@ def test_slurm_waiter_rejects_invalid_batch_as_one_observation(monkeypatch, inva
         calls.append(set(ids))
         if invalid == "cardinality":
             return [status_reply(RunState.FINISHED, 0)]
-        return [status_reply(RunState.FINISHED, 0), {"state": "not-a-state"}]
+        bad = {"state": "not-a-state"} if invalid == "state" else {} if invalid == "missing" else None
+        return [status_reply(RunState.FINISHED, 0), bad]
 
     monkeypatch.setattr(LocalTarget, "call_async", call)
 
@@ -735,7 +743,8 @@ def test_slurm_waiter_rejects_invalid_batch_as_one_observation(monkeypatch, inva
 
     errors = run_on_client_loop_sync(asyncio.wait_for, run(), 3)
     assert calls == [{handle("1"), handle("2")}]
-    diagnostic = "cardinality mismatch" if invalid == "cardinality" else "not-a-state"
+    diagnostic = {"cardinality": "cardinality mismatch", "state": "not-a-state",
+                  "missing": "Invalid backend status reply", "not_dict": "Invalid backend status reply"}[invalid]
     assert all(isinstance(exc, ValueError) and diagnostic in str(exc) for exc in errors)
 
 
@@ -1100,6 +1109,9 @@ def test_explicit_slurm_status_joins_inflight_poll_and_cancellation_is_independe
             await all_registered()
             with pytest.raises(ValueError, match="Invalid remote execution id"):
                 await waits.status_slurm(target, ["corrupt-handle"])
+            with pytest.raises(ValueError, match="Invalid remote execution id"):
+                await asyncio.wait_for(waits.wait_slurm(target, "corrupt-handle"), 1)
+            assert len(waits._groups[target].pending) == 3
             requests[0].cancel()
             with pytest.raises(asyncio.CancelledError):
                 await requests[0]
@@ -1116,3 +1128,46 @@ def test_explicit_slurm_status_joins_inflight_poll_and_cancellation_is_independe
     run_on_client_loop_sync(asyncio.wait_for, exercise(), 5)
     assert calls == [[identity]]
     assert target not in waits._groups
+
+
+@pytest.mark.parametrize("inflight", [False, True])
+def test_new_slurm_waiter_gets_initial_status_without_poll_interval(monkeypatch, inflight):
+    monkeypatch.setattr(waits, "_INITIAL_BATCH_DELAY", 0)
+    monkeypatch.setattr(waits, "_POLL_INTERVAL", 60)
+    target = LocalTarget()
+    first, second = handle("1"), handle("2")
+    calls = []
+
+    async def exercise():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def call(self, operation, ids):
+            calls.append(set(ids))
+            if len(calls) == 1:
+                entered.set()
+                if inflight:
+                    await release.wait()
+                return [status_reply(RunState.QUEUED) for _ in ids]
+            return [status_reply(RunState.FINISHED, 0) for _ in ids]
+
+        monkeypatch.setattr(LocalTarget, "call_async", call)
+        original = asyncio.create_task(waits.wait_slurm(target, first))
+        newcomer = None
+        try:
+            await entered.wait()
+            newcomer = asyncio.create_task(waits.wait_slurm(target, second))
+            await asyncio.sleep(0)
+            release.set()
+            replies = await asyncio.gather(original, newcomer)
+            assert all(reply["state"] == "finished" for reply in replies)
+        finally:
+            release.set()
+            tasks = [original] if newcomer is None else [original, newcomer]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    run_on_client_loop_sync(asyncio.wait_for, exercise(), 3)
+    assert calls == [{first}, {first, second}]
+    assert target not in waits._groups
+

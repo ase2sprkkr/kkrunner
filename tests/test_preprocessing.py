@@ -223,7 +223,10 @@ def test_live_preprocessing_cannot_be_manually_overridden(tmp_path, memory):
         with pytest.raises(RuntimeError, match="live client"):
             manager.complete(reserved, ExecutionStatus(RunState.FINISHED))
         assert manager.conflicts(proposed) == (reserved,)
-    manager.complete(reserved, ExecutionStatus(RunState.FINISHED))
+    recovered = manager.recover_preprocessing(reserved)
+    assert recovered.state == RunState.NEW
+    assert recovered.file_state == RunFileState.FAILED
+    assert recovered.file_failure_phase == FailurePhase.PREPROCESSING
     assert not manager.conflicts(proposed)
     manager.reserve(proposed)
 
@@ -268,12 +271,14 @@ def test_backend_terminal_observation_cannot_finish_live_run(tmp_path):
     client = ExecutionClient(SupervisedBackend)
     record = manager.store.save(manager.new_record(directory=tmp_path, target=client.target,
                                 backend=client.backend))
-    active = save_snapshot(record, state=RunState.RUNNING,
+    active = save_snapshot(record, state=RunState.RUNNING, file_state=RunFileState.WAITING,
                                 execution=record.execution.submitted("job"))
     with manager.store.observation_lock(active):
         ended = active.update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
         assert ended.state == RunState.FINISHED
-        assert ended.file_state == active.file_state
+        assert ended.file_state == RunFileState.DISCOVERING
+        assert ended.is_active
+        assert ended.files == active.files
         assert active.update_native(ExecutionStatus(RunState.CANCELLED)) == ended
         assert manager.store.get(active.id) == ended
 
@@ -287,10 +292,12 @@ def test_attachment_cannot_open_files_owned_by_another_client(tmp_path, monkeypa
                                 backend=client.backend))
     active = save_snapshot(record, state=RunState.RUNNING,
                                 execution=record.execution.submitted("job"))
-    async def open_owned_files(*args, **kwargs):
-        pytest.fail("opened owned files")
+    def open_owned_files(*args, **kwargs):
+        pytest.fail("attachment accessed a run owned by another client")
 
-    monkeypatch.setattr(client, "open_execution_async", open_owned_files)
+    monkeypatch.setattr(client, "status", open_owned_files)
+    from kkrunner.client.backend_execution import ExecutionBinding
+    monkeypatch.setattr(ExecutionBinding, "__init__", open_owned_files)
     with manager.store.observation_lock(active):
         with pytest.raises(RuntimeError, match="live client"):
             manager.attach(active, client=client)
@@ -308,7 +315,9 @@ def test_writable_input_aliases_merge_and_stream_flush_is_reserved(tmp_path):
         ),
         )
         manifest = FileManifest.from_plan(spec.file_plan)
-        assert not manifest.inputs
+        assert len(manifest.inputs) == 1
+        assert manifest.inputs[0] is manifest.input
+        assert manifest.input is manifest.stdin
         assert manifest.input.write is True
         assert manifest.stdin.write is True
         ordinary = FileManifest.from_plan(replace(spec.file_plan, input_files=()))
@@ -436,7 +445,7 @@ def test_save_only_reservation_does_not_synchronize_files(tmp_path, monkeypatch)
         output_files=("*.aux",),
     ),
     )
-    monkeypatch.setattr(availability, "sync_file",
+    monkeypatch.setattr(availability, "sync_file_data",
                         lambda path: pytest.fail(f"Reservation synchronized {path}"))
     with manager.preprocessing_reservation(spec.file_plan):
         for name in ("input[1]", "stdout[1].log", "one.aux"):
@@ -524,10 +533,11 @@ def test_processing_rejects_changed_captured_output_before_callback(tmp_path, mo
     run = ExecutionClient().create_run(spec, tracked=manager, process_result=unexpected)
     set_state = run._set_file_state
 
-    def change_after_capture(state, **kwargs):
-        set_state(state, **kwargs)
-        if state == RunFileState.READY:
+    def change_after_capture(file_state, **kwargs):
+        record = set_state(file_state, **kwargs)
+        if file_state == RunFileState.READY:
             output.write_text("changed after capture")
+        return record
 
     monkeypatch.setattr(run, "_set_file_state", change_after_capture)
     with pytest.raises(ValueError, match="unchanged captured artifacts"):
@@ -656,3 +666,64 @@ def test_completion_publishes_files_before_releasing_reservation(tmp_path, outco
     if outcome != "preprocessing-error":
         assert seen == [current.file_state]
         assert (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_scoped_reservation_released_on_activation_lock_exit_failure(tmp_path, monkeypatch, memory):
+    from contextlib import contextmanager
+    from kkrunner import MemoryRunStore
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    plan = FilePlan(directory=tmp_path, input_files=(FileSpec("input", write=True),))
+    candidate = manager.new_record(directory=tmp_path, files=FileManifest.from_plan(plan))
+    original = store.submission_lock
+
+    @contextmanager
+    def interrupted():
+        with original():
+            yield
+        raise KeyboardInterrupt("activation interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "submission_lock", interrupted)
+        with pytest.raises(KeyboardInterrupt, match="activation interrupted"):
+            with manager.preprocessing_reservation(plan):
+                pytest.fail("Activation did not complete")
+
+    assert not manager.conflicts(candidate)
+    assert not store.runs()
+    assert manager.reserve(candidate).store is store
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_attach_transfers_file_ownership_only_on_success(tmp_path, monkeypatch, memory):
+    from kkrunner import MemoryRunStore
+    from kkrunner.backends import SupervisedBackend
+    from kkrunner.execution import ExecutionStatus
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    client = ExecutionClient(SupervisedBackend)
+    record = store.save(manager.new_record(directory=tmp_path, target=client.target,
+                                           backend=client.backend))
+    active = save_snapshot(record, state=RunState.RUNNING, file_state=RunFileState.WAITING,
+                           execution=record.execution.submitted("job"))
+
+    def interrupted(*args):
+        raise KeyboardInterrupt("status interrupted")
+
+    monkeypatch.setattr(client, "status", interrupted)
+    with pytest.raises(KeyboardInterrupt, match="status interrupted"):
+        manager.attach(active, client=client)
+
+    monkeypatch.setattr(client, "status", lambda *args: (ExecutionStatus(RunState.RUNNING),))
+    attached = manager.attach(active, client=client)
+    try:
+        with pytest.raises(RuntimeError, match="live client"):
+            manager.attach(active, client=client)
+    finally:
+        attached.close()
+
+    reopened = manager.attach(active, client=client)
+    reopened.close()

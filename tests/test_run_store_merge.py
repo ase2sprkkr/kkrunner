@@ -100,9 +100,9 @@ def test_owned_collection_preserves_materialized_inputs_and_native_facts(tmp_pat
         published = owned.update_files(files=captured, file_state=RunFileState.DONE)
         assert published.return_code == 7
         assert published.files == captured
-        assert published.files.input_versions[0].fingerprint == baseline.fingerprint
-        assert published.files.input_versions[0].digest == baseline.digest
-    assert store.get(record.id).files.input_versions[0].fingerprint == baseline.fingerprint
+        assert published.files.inputs.versions[0].fingerprint == baseline.fingerprint
+        assert published.files.inputs.versions[0].digest == baseline.digest
+    assert store.get(record.id).files.inputs.versions[0].fingerprint == baseline.fingerprint
 
 
 def test_late_uncaptured_manifest_cannot_destroy_historical_snapshot(tmp_path):
@@ -120,10 +120,10 @@ def test_late_uncaptured_manifest_cannot_destroy_historical_snapshot(tmp_path):
     running = save_snapshot(original, state=RunState.RUNNING)
     completed = manager.complete(running, ExecutionStatus(RunState.FINISHED, return_code=0))
     assert completed.files.captured_at is not None
-    assert len(completed.files.output_versions) == 1
+    assert len(completed.files.outputs.versions_by_path()) == 1
     late = running.update_native(ExecutionStatus(RunState.RUNNING))
     assert late.files == completed.files
-    assert late.files.output_versions == completed.files.output_versions
+    assert late.files.outputs.versions_by_path() == completed.files.outputs.versions_by_path()
     assert manager.store.get(running.id).files == completed.files
 
 
@@ -235,7 +235,7 @@ def test_submission_acceptance_binds_identity_without_replacing_configuration(tm
     assert running.update_native(status) == running
     with pytest.raises(ValueError, match="assigned backend identity"):
         running.update_native(status, backend_id="different")
-    with pytest.raises(ValueError, match="Backend identity cannot change"):
+    with pytest.raises(ValueError, match="assigned backend identity"):
         submitting.update_native(status, backend_id="different")
     assert manager.store.get(running.id) == running
 
@@ -701,7 +701,7 @@ def test_restored_availability_timestamps_only_actual_changes(tmp_path, monkeypa
     assert failed.updated_at == stamps[0]
     assert len(stamps) == 1
     assert failed.files.stdout.availability_state == "failed"
-    assert failed.files.output_versions == completed.files.output_versions
+    assert failed.files.outputs.versions_by_path() == completed.files.outputs.versions_by_path()
     assert failed.finished_at == completed.finished_at
     assert failed.state == completed.state
     assert failed.file_state == completed.file_state
@@ -792,3 +792,68 @@ def test_collection_publication_uses_record_change_predicate(tmp_path, memory, m
     assert writes == [True]
     assert refreshed.files.stdout.version.fingerprint == updated.fingerprint
     assert store.get(record.id).files.stdout.version.fingerprint == updated.fingerprint
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_first_native_acceptance_preserves_current_working_directory(tmp_path, memory):
+    from dataclasses import replace
+    from kkrunner import MemoryRunStore
+    from kkrunner.runs import WorkingDirectory
+    from kkrunner.targets import SshTarget
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    record = store.save(manager.new_record(
+        directory=tmp_path, target=SshTarget("cluster"), remote_directory="~/work",
+    ))
+    stale = save_snapshot(record, state=RunState.SUBMITTING)
+    current = save_snapshot(stale, execution=replace(
+        stale.execution, directory=WorkingDirectory(str(tmp_path), "/home/user/work"),
+    ))
+    status = ExecutionStatus(RunState.RUNNING)
+    accepted = stale.update_native(status, backend_id=42)
+    assert accepted.execution == current.execution.submitted("42")
+    assert accepted.state == RunState.RUNNING
+    # Repeated acceptance must compare the normalized native identity, not
+    # replace the current execution configuration with the caller's snapshot.
+    assert stale.update_native(status, backend_id=42) == accepted
+    assert store.get(record.id) == accepted
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_record_transactions_keep_the_callers_target(tmp_path, memory):
+    from kkrunner import MemoryRunStore
+    from kkrunner.runs.stores import resolve_record
+    from kkrunner.targets import SshTarget
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    target = SshTarget("cluster")
+    initial = store.save(RunManager(store).new_record(directory=tmp_path, target=target))
+    caller = SshTarget("cluster")
+    marker = object()
+    caller.runtime_cache["marker"] = marker
+    reference = replace(initial, execution=replace(initial.execution, target=caller))
+
+    # Concurrent writes supply the facts, not a replacement runtime target.
+    peer = initial.update(lambda latest: replace(latest, message="peer"))
+    resolved = resolve_record(reference, store)
+    assert resolved.message == peer.message
+    assert resolved.execution.target is caller
+
+    def change(latest):
+        assert latest.execution.target is caller
+        assert latest.message == "peer"
+        return replace(latest, message="updated")
+
+    updated = reference.update(change)
+    assert updated.execution.target is caller
+    assert updated.execution.target.runtime_cache["marker"] is marker
+    assert updated.update(lambda latest: latest).execution.target is caller
+    assert store.get(initial.id).message == "updated"
+
+    # A stale/incorrect configuration never replaces the authoritative one.
+    wrong = replace(reference, execution=replace(reference.execution, target=SshTarget("other")))
+    assert resolve_record(wrong, store).execution.target == target
+    assert wrong.update(lambda latest: latest).execution.target == target
+    if not memory:
+        assert "marker" not in store.get(initial.id).execution.target.runtime_cache

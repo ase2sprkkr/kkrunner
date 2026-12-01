@@ -387,11 +387,25 @@ def test_conflict_scan_resolves_candidate_namespace_once(tmp_path, monkeypatch):
         calls.append(record.id)
         return original(record)
 
+    projections = []
+    original_accesses = conflicts._reservation_accesses
+
+    def accesses(record, *, remote):
+        projections.append((record.id, remote))
+        return original_accesses(record, remote=remote)
+
     monkeypatch.setattr(conflicts, "filesystem_namespace", namespace)
+    monkeypatch.setattr(conflicts, "_reservation_accesses", accesses)
     assert [other for other, _ in conflicts.conflicting_runs(
         candidate, (first, second, third),
     )] == [first, third]
     assert calls == [candidate.id, first.id, second.id, third.id]
+    assert projections == [
+        (candidate.id, False), (candidate.id, True),
+        (first.id, False), (first.id, True),
+        (second.id, False),
+        (third.id, False), (third.id, True),
+    ]
 
 
 def test_exact_conflicts_do_not_require_pairwise_overlap_checks(tmp_path, monkeypatch):
@@ -681,3 +695,43 @@ def test_scoped_read_write_resolves_each_local_path_once(tmp_path, monkeypatch):
     }
     assert calls.count(str(alias)) == 1
     assert calls.count(str(actual)) == 1
+
+
+@pytest.mark.parametrize("directory, path", [(None, "/work/tree[1]"), ("/work", "tree[1]")])
+def test_remote_mutation_reserves_paths_in_target_namespace(tmp_path, directory, path):
+    from kkrunner import MemoryRunStore
+    from kkrunner.files import FileMapping
+    from kkrunner.runs import DuplicateSubmissionError
+    from kkrunner.targets import SshTarget
+
+    store = MemoryRunStore()
+    manager = RunManager(store)
+    owner = manager.new_record(
+        directory=tmp_path, remote_directory=directory, target=SshTarget("cluster"),
+        files=FileManifest(mapping=FileMapping(str(tmp_path), "/work", filesystem_id="cluster-fs")),
+    )
+
+    def writer(filesystem_id, name):
+        return manager.new_record(
+            directory=tmp_path, remote_directory="/work", target=SshTarget("cluster"),
+            files=FileManifest(
+                outputs=OutputDeclarations((FileEntry(remote_path=name),)),
+                mapping=FileMapping(str(tmp_path), "/work", filesystem_id=filesystem_id),
+            ),
+        )
+
+    matching = writer("cluster-fs", "/work/tree[1]/result")
+    with manager.file_mutation((FileEntry(remote_path=path, kind="directory"),), remote_of=owner):
+        scope, = manager.conflicts(matching)
+        assert scope.remote_writes == frozenset((FileReference("/work/tree[1]", directory=True),))
+        assert not scope.local_reads and not scope.local_writes and not scope.remote_reads
+        with pytest.raises(DuplicateSubmissionError):
+            manager.reserve(matching)
+        assert not manager.conflicts(writer("cluster-fs", "/work/tree1/result"))
+        assert not manager.conflicts(writer("other-fs", "/work/tree[1]/result"))
+
+    assert not manager.conflicts(matching)
+    if directory is None:
+        with pytest.raises(ValueError, match="target working directory"):
+            with manager.file_mutation((FileEntry(remote_path="relative"),), remote_of=owner):
+                pytest.fail("A relative path requires a known root")

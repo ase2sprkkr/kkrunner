@@ -30,8 +30,6 @@ def _unavailable_status_replies(identities, exc):
 def _validate_status_replies(identities, replies):
     if not isinstance(replies, (list, tuple)) or len(replies) != len(identities):
         raise ValueError("Backend status batch cardinality mismatch")
-    if any(not isinstance(reply, dict) or "state" not in reply for reply in replies):
-        raise ValueError("Invalid backend status reply")
     return replies
 
 
@@ -47,6 +45,14 @@ def query_native_status(backend, target, identities):
     except (OSError, SubprocessError) as exc:
         return _unavailable_status_replies(identities, exc)
     return _validate_status_replies(identities, replies)
+
+
+def receipt_identity(execution, operation):
+    """Return the saved identity for a supported acknowledgement operation."""
+    backend = execution.backend
+    if not backend.available or not hasattr(backend.implementation, operation):
+        return None
+    return execution.submission_key if operation == "acknowledge_submission" else execution.backend_id
 
 
 def require_submission_recovery(backend, submission_key):
@@ -113,9 +119,7 @@ class ExecutionBinding:
         if method != "submit":
             async def open_submission():
                 # Read subscription on the loop at the actual invocation boundary.
-                output = (direct and not detached) or (
-                    not submit_only and (output_requested is None or output_requested.enabled)
-                )
+                output = not submit_only and (output_requested is None or output_requested.enabled)
                 self._call = await self.target.open_call(
                     operation,
                     request, self._output_receiver(on_output, follow_options),
@@ -199,9 +203,6 @@ class ExecutionBinding:
                 subscription=output_requested,
             )
         else:
-            if not detached and not self._call.observe_only:
-                # Attached Direct delivers native pipes, not named-file output.
-                output_requested = None
             facts = await self._call.wait(output_requested)
         status = decode_job_status(facts)
         if facts.get("output_error") is not None:
@@ -209,7 +210,9 @@ class ExecutionBinding:
         # A subscription can cross the terminal frame, including a fast
         # submission that completes before the live follower starts. Replay
         # named streams only when their delivery has not been confirmed.
+        # Attached native pipes are live-only even when a file sink is present.
         if (output_requested is not None and output_requested.enabled
+                and not (self._call is not None and not detached and not self._call.observe_only)
                 and status.state.is_terminal
                 and facts.get("output_drained") is not True
                 and status.failure_phase not in (FailurePhase.LAUNCH, FailurePhase.SUBMISSION)):

@@ -217,34 +217,6 @@ class FileMapping:
             posixpath.normpath(self.remote_root), *relative.parts,
         )
 
-    def map_footprint(self, manifest, directory):
-        """Interpret the working directory and declarations in the same namespace."""
-        mapped_paths = {}
-
-        def mapped_path(path):
-            path = os.fspath(path)
-            if path not in mapped_paths:
-                mapped_paths[path] = self.map_local(path)
-            return mapped_paths[path]
-
-        def mapped(entry):
-            if entry is None or entry.local_path is None:
-                return entry
-            path = mapped_path(entry.local_path)
-            return entry if path == entry.remote_path else replace(entry, remote_path=path)
-
-        inputs = tuple(map(mapped, manifest.inputs))
-        if isinstance(manifest.inputs, InputFiles):
-            inputs = replace(manifest.inputs, entries=inputs)
-        files = replace(
-            manifest, mapping=self, inputs=inputs,
-            outputs=replace(manifest.outputs, entries=tuple(map(mapped, manifest.outputs.entries)),
-                            caches=tuple(map(mapped, manifest.outputs.caches)),
-                            stdout=mapped(manifest.stdout), stderr=mapped(manifest.stderr)),
-            failed_declarations=tuple(map(mapped, manifest.failed_declarations)),
-        )
-        return files, replace(directory, remote=mapped_path(directory.local))
-
     def map_remote(self, path):
         """Map an absolute target name back, preserving its local spelling."""
         path = posixpath.normpath(os.fspath(path))
@@ -317,18 +289,18 @@ class OutputDeclarations:
     def stream_entries(self):
         return tuple(entry for entry in (self.stdout, self.stderr) if entry is not None)
 
-    def collected(self, *, include_streams=True):
+    def collected(self):
         """Iterate collected outputs, including remote-only entries and named streams."""
-        return chain(self.stream_entries if include_streams else (),
+        return chain(self.stream_entries,
                      (entry for entry in self.entries if entry.collect))
 
-    def result_groups(self, *, include_streams=True, remote=False):
+    def result_groups(self, *, remote=False):
         """Iterate local result destinations by role; remote collection requires both paths."""
         def selected(entries):
             return (entry for entry in entries if entry.local_path is not None
                     and (not remote or entry.remote_path is not None))
 
-        return (("output", selected(self.collected(include_streams=include_streams))),
+        return (("output", selected(self.collected())),
                 ("cache", selected(entry for entry in self.caches if entry.collect)))
 
     def versions_by_path(self):
@@ -675,57 +647,56 @@ class FileManifest:
 
     def fail_pending_files(self, message):
         """Mark unresolved files failed without retracting published files."""
-        failed = self._map_results(
+        return self._map_results(
             lambda item, role: replace(item, availability_state="failed", availability_message=message)
             if item.availability_state in (None, "pending") else item,
+            retire_failed=True,
         )
-        if isinstance(failed.outputs, OutputFiles):
-            return failed
-        diagnostics = []
-        def selected(entries):
-            for entry in entries:
-                if (entry.collect and entry.kind in ("pattern", "tree")
-                        and entry.availability_state == "failed"):
-                    diagnostics.append(entry)
-                    if entry.remote_baseline is not None:
-                        # Keep the observed target root for explicit cleanup.
-                        yield FileEntry(remote_path=entry.remote_path,
-                                        kind="directory" if entry.remote_baseline == ("directory",) else "file",
-                                        remote_baseline=entry.remote_baseline)
-                else:
-                    yield entry
 
-        outputs, caches = tuple(selected(failed.outputs)), tuple(selected(failed.caches))
-        if not diagnostics:
-            return failed
-        return replace(failed, outputs=replace(failed.outputs, entries=outputs, caches=caches),
-                       failed_declarations=(*failed.failed_declarations, *diagnostics))
+    def _map_results(self, transform, *, captured_at=None, retire_failed=False):
+        """Update results and their lifecycle facts in one reconstruction."""
+        diagnostics = [] if retire_failed and not isinstance(self.outputs, OutputFiles) else None
 
-    def _map_results(self, transform, *, captured_at=None):
-        """Update collected results and, at capture, retire all cache baselines."""
         def mapped(entry, role):
             if entry is None:
                 return None
             if entry.collect and entry.local_path is not None:
                 entry = transform(entry, role)
+            if (diagnostics is not None and entry.collect and entry.kind in ("pattern", "tree")
+                    and entry.availability_state == "failed"):
+                diagnostics.append(entry)
+                if entry.remote_baseline is None:
+                    return None
+                # Preserve observed target roots for explicit cleanup.
+                return FileEntry(remote_path=entry.remote_path,
+                                 kind="directory" if entry.remote_baseline == ("directory",) else "file",
+                                 remote_baseline=entry.remote_baseline)
             if captured_at is not None and role == "cache" and entry.remote_baseline is not None:
                 entry = replace(entry, remote_baseline=None)
             return entry
 
         def mapped_collection(entries, role):
-            transformed = tuple(mapped(entry, role) for entry in entries)
-            return entries if all(before is after for before, after in zip(entries, transformed)) else transformed
+            transformed = []
+            changed = False
+            for entry in entries:
+                member = mapped(entry, role)
+                changed |= member is not entry
+                if member is not None:
+                    transformed.append(member)
+            return tuple(transformed) if changed else entries
 
         stdout, stderr = mapped(self.stdout, "output"), mapped(self.stderr, "output")
         entries = mapped_collection(self.outputs.entries, "output")
         caches = mapped_collection(self.outputs.caches, "cache")
+        if (captured_at is None and not diagnostics and entries is self.outputs.entries
+                and caches is self.outputs.caches and stdout is self.stdout and stderr is self.stderr):
+            return self
         changes = dict(entries=entries, caches=caches, stdout=stdout, stderr=stderr)
         if captured_at is not None:
             changes["captured_at"] = captured_at
-        elif (entries is self.outputs.entries and caches is self.outputs.caches
-              and stdout is self.stdout and stderr is self.stderr):
-            return self
-        return replace(self, outputs=replace(self.outputs, **changes))
+        return replace(self, outputs=replace(self.outputs, **changes),
+                       failed_declarations=(*self.failed_declarations, *diagnostics)
+                       if diagnostics else self.failed_declarations)
 
     def publish_results(self, *, availability=None, versions=None, captured_at=None):
         """Publish concrete local result facts together.
@@ -802,26 +773,12 @@ class FileManifest:
         return tuple(dict.fromkeys(entry.local_path for entry in self.inputs if entry.local_path is not None))
 
     @property
-    def input_versions(self):
-        """Read-only view of the captured identities owned by the input entries."""
-        return self.inputs.versions if isinstance(self.inputs, InputFiles) else ()
-
-    def input_version(self, path):
-        """Return the first pre-launch version matching a normalized local pathname."""
-        return self.inputs.version(path) if isinstance(self.inputs, InputFiles) else None
-
-    @property
     def output_files(self):
         return tuple(dict.fromkeys(
             entry.local_path
             for entry in self.outputs.collected()
             if entry.local_path is not None
         ))
-
-    @property
-    def output_versions(self):
-        """Read-only view of the captured identities owned by collected outputs."""
-        return tuple(sorted(self.outputs.versions_by_path().values(), key=lambda version: version.path))
 
     @property
     def state(self):

@@ -4,7 +4,10 @@ import pytest
 
 from kkrunner.runs import FailurePhase
 from kkrunner import RunState
+from kkrunner.backends import SupervisedBackend
 from kkrunner.backends.support.messages import status_reply
+from kkrunner.remote.handles import encode_handle
+from kkrunner.support.process_identity import ProcessIdentity
 from kkrunner.backends.implementations.supervised import mailbox as remote_mailbox
 
 
@@ -13,66 +16,119 @@ def isolated_mailbox(tmp_path, monkeypatch):
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path))
 
 
-def test_terminal_outcome_survives_reads_until_ack(tmp_path):
-    key = uuid4().hex
-    assert remote_mailbox.read_outcome(key) is None
-    assert remote_mailbox.publish_outcome(key, status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION))
-    expected = {"state": "failed", "return_code": 7, "failure_phase": "execution", "error": None}
-    assert remote_mailbox.read_outcome(key) == expected
-    assert remote_mailbox.read_outcome(key) == expected
-    assert remote_mailbox.acknowledge_outcome(key, active_path=tmp_path / "active")
-    assert not remote_mailbox.acknowledge_outcome(key, active_path=tmp_path / "active")
-    assert remote_mailbox.read_outcome(key) is None
+def _handle(tmp_path, key):
+    return encode_handle({
+        "kind": "kkrunner",
+        "identity": ProcessIdentity(123, 456, "epoch").to_dict(),
+        "receipt_id": key,
+        "socket_path": str(tmp_path / "socket"),
+    })
 
 
-def test_terminal_receipt_preserves_encoded_facts():
+def test_state_becomes_terminal_receipt_in_the_same_file(tmp_path, monkeypatch):
     key = uuid4().hex
-    facts = status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION,
-                         error="process failed", file_error="output sync failed")
-    assert remote_mailbox.publish_outcome(key, facts)
-    assert remote_mailbox.read_outcome(key) == facts
+    handle = _handle(tmp_path, key)
+    monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: True)
+    assert remote_mailbox.read_state(key) is None
+    running = status_reply(RunState.RUNNING)
+    remote_mailbox.publish_state(key, running)
+    path = remote_mailbox._path(key)
+    assert list(tmp_path.rglob("*.json")) == [path]
+    assert remote_mailbox.read_state(key) == running
+    assert not SupervisedBackend.acknowledge(handle)
+    pending = status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, output_pending=True)
+    remote_mailbox.publish_state(key, pending)
+    assert remote_mailbox.read_state(key) == pending
+    assert not SupervisedBackend.acknowledge(handle)
+    expected = status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, file_error="sync failed")
+    remote_mailbox.publish_state(key, expected)
+    assert list(tmp_path.rglob("*.json")) == [path]
+    assert remote_mailbox.read_state(key) == expected
+    assert remote_mailbox.read_state(key) == expected
+    assert SupervisedBackend.acknowledge(handle)
+    assert not SupervisedBackend.acknowledge(handle)
+    assert remote_mailbox.read_state(key) is None
+
+
+def test_state_replacement_syncs_only_receipt_directory(tmp_path, monkeypatch):
+    from kkrunner.support import durability
+
+    key = uuid4().hex
+    path = remote_mailbox._path(key)
+    synced = []
+    real_sync = durability.fsync_directory
+
+    def sync(directory):
+        synced.append(directory)
+        real_sync(directory)
+
+    monkeypatch.setattr(durability, "fsync_directory", sync)
+    remote_mailbox.publish_state(key, status_reply(RunState.RUNNING))
+    assert synced == [path.parent.parent, path.parent]
+    synced.clear()
+    remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0, output_pending=True))
+    remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
+    assert synced == [path.parent, path.parent]
+
+
+def test_initial_state_retries_directory_barrier_before_publication(tmp_path, monkeypatch):
+    from kkrunner.support import durability
+
+    key = uuid4().hex
+    path = remote_mailbox._path(key)
+    synced = []
+    real_sync = durability.fsync_directory
+
+    def sync(directory):
+        synced.append(directory)
+        if len(synced) == 1:
+            raise OSError("directory preparation failed")
+        real_sync(directory)
+
+    monkeypatch.setattr(durability, "fsync_directory", sync)
+    with pytest.raises(OSError, match="directory preparation failed"):
+        remote_mailbox.publish_state(key, status_reply(RunState.RUNNING))
+    assert path.parent.is_dir()
+    assert not path.exists()
+    remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
+    assert synced == [path.parent.parent, path.parent.parent, path.parent]
 
 
 @pytest.mark.parametrize("changes", [
-    {"state": "running"},
+    {"state": "unknown"},
+    {"state": "running", "output_pending": True},
     {"failure_phase": "invalid"},
-    {"output_pending": True},
+    {"output_pending": False},
+    {"output_pending": 1},
     {"output_drained": True},
     {"return_code": ...},
     {"return_code": True},
     {"error": 1},
     {"file_error": None},
 ])
-def test_terminal_receipt_rejects_noncanonical_facts(changes):
+def test_state_rejects_noncanonical_facts(changes):
     import json
 
     key = uuid4().hex
     facts = status_reply(RunState.FINISHED, 0)
-    assert remote_mailbox.publish_outcome(key, facts)
+    remote_mailbox.publish_state(key, facts)
     for name, value in changes.items():
         if value is ...:
             facts.pop(name)
         else:
             facts[name] = value
     with pytest.raises(ValueError):
-        remote_mailbox.publish_outcome(uuid4().hex, facts)
+        remote_mailbox.publish_state(uuid4().hex, facts)
     remote_mailbox._path(key).write_text(json.dumps(facts))
-    with pytest.raises(ValueError, match="Invalid terminal receipt"):
-        remote_mailbox.read_outcome(key)
+    with pytest.raises(ValueError, match="Invalid supervisor state"):
+        remote_mailbox.read_state(key)
 
 
-def test_first_writer_wins_even_when_cancel_races_with_completion():
-    key = uuid4().hex
-    assert remote_mailbox.publish_outcome(key, status_reply(RunState.FINISHED, 0))
-    assert not remote_mailbox.publish_outcome(key, status_reply(RunState.CANCELLED))
-    assert remote_mailbox.read_outcome(key)["state"] == "finished"
-
-
-def test_rejects_invalid_id_and_nonterminal_state(tmp_path):
+def test_rejects_invalid_id_and_unpublishable_state(tmp_path):
     with pytest.raises(ValueError, match="receipt ID"):
-        remote_mailbox.read_outcome("../outside")
-    with pytest.raises(ValueError, match="terminal"):
-        remote_mailbox.publish_outcome(uuid4().hex, status_reply(RunState.RUNNING))
+        remote_mailbox.read_state("../outside")
+    with pytest.raises(ValueError, match="supervisor state"):
+        remote_mailbox.publish_state(uuid4().hex, status_reply(RunState.UNKNOWN))
     assert list(tmp_path.rglob("*.json")) == []
 
 
@@ -88,34 +144,66 @@ def test_receipt_state_root_respects_override_and_xdg(tmp_path, monkeypatch, ove
         root = tmp_path / "xdg" / "kkrunner"
     assert remote_mailbox._path(key) == root / "remote-outcomes" / f"{key}.json"
 
-def test_acknowledgement_retires_transient_state_only_if_receipt_exists(tmp_path, monkeypatch):
-    from kkrunner.backends import SupervisedBackend
-    from kkrunner.remote.handles import encode_handle
 
+def test_status_reads_once_after_liveness_probe(tmp_path, monkeypatch):
+    from kkrunner.backends.implementations.supervised.backend import _status
     key = uuid4().hex
-    socket_path = tmp_path / "socket"
-    active = tmp_path / "active"
-    active.write_text("pending")
-    handle = encode_handle({
-        "kind": "kkrunner",
-        "identity": {"pid": 123, "start_time": 456, "time_basis": "linux-ticks", "boot_id": "12345678-1234-4234-8234-123456789abc"},
+    handle = {
+        "identity": ProcessIdentity(123, 456, "epoch").to_dict(),
         "receipt_id": key,
-        "socket_path": str(socket_path),
-    })
-    assert not SupervisedBackend.acknowledge(handle)
-    assert active.read_text() == "pending"
-    assert remote_mailbox.publish_outcome(key, status_reply(RunState.FINISHED, 0))
-    # The client is acknowledging a result it has already committed.
-    # Acknowledgement must not depend on reading that result again.
-    monkeypatch.setattr(remote_mailbox, "read_outcome",
-                        lambda *_: pytest.fail("acknowledgement must not read the outcome"))
-    unlink = remote_mailbox.durable_unlink
+    }
+    pending = status_reply(RunState.FINISHED, 0, output_pending=True)
+    final = status_reply(RunState.FINISHED, 0)
+    remote_mailbox.publish_state(key, pending)
+    calls = []
+    read = remote_mailbox.read_state
 
-    def retire_receipt(path, **kwargs):
-        assert not active.exists()
-        return unlink(path, **kwargs)
+    def exited(self):
+        calls.append("probe")
+        # Publication may complete during the identity probe.
+        remote_mailbox.publish_state(key, final)
+        return False
 
-    monkeypatch.setattr(remote_mailbox, "durable_unlink", retire_receipt)
+    def observe(receipt):
+        calls.append("read")
+        return read(receipt)
+
+    monkeypatch.setattr(ProcessIdentity, "is_running", exited)
+    monkeypatch.setattr(remote_mailbox, "read_state", observe)
+    assert _status(handle) == final
+    assert calls == ["probe", "read"]
+
+
+@pytest.mark.parametrize("running", [True, None])
+def test_acknowledgement_cannot_delete_active_state(tmp_path, monkeypatch, running):
+    key = uuid4().hex
+    handle = _handle(tmp_path, key)
+    monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: running)
+    for facts in (status_reply(RunState.RUNNING), status_reply(RunState.FINISHED, 0, output_pending=True)):
+        remote_mailbox.publish_state(key, facts)
+        assert not SupervisedBackend.acknowledge(handle)
+        assert remote_mailbox.read_state(key) == facts
+    remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
     assert SupervisedBackend.acknowledge(handle)
-    assert not remote_mailbox._path(key).exists()
+    assert not SupervisedBackend.acknowledge(handle)
+
+
+def test_acknowledge_confirmed_exit_after_worker_died_before_publication(tmp_path, monkeypatch):
+    key = uuid4().hex
+    handle = _handle(tmp_path, key)
+    monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: False)
+    remote_mailbox.publish_state(key, status_reply(RunState.RUNNING))
+    assert not SupervisedBackend.acknowledge(handle)
+    assert remote_mailbox.read_state(key)["state"] == "running"
+
+    pending = status_reply(RunState.FINISHED, 0, output_pending=True)
+    remote_mailbox.publish_state(key, pending)
+    facts, = SupervisedBackend.status([handle])
+    assert facts["state"] == "finished"
+    assert facts["return_code"] == 0
+    assert facts["output_pending"] is False
+    assert facts["file_error"]
+    assert remote_mailbox.read_state(key) == pending
+    assert SupervisedBackend.acknowledge(handle)
+    assert remote_mailbox.read_state(key) is None
     assert not SupervisedBackend.acknowledge(handle)

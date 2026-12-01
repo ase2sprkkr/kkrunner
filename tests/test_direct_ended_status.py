@@ -286,7 +286,9 @@ def test_update_only_persists_supplied_status(tmp_path, monkeypatch):
         pytest.fail("Updating status must not use a client or inspect result files")
 
     monkeypatch.setattr(manager, "client_for", unexpected)
-    monkeypatch.setattr("kkrunner.client.file_session.FileSession.discover", unexpected)
+    monkeypatch.setattr("kkrunner.client.file_session.discover_results", unexpected)
+    monkeypatch.setattr("kkrunner.client.file_session.collect_results", unexpected)
+    monkeypatch.setattr(SshTarget, "call", unexpected)
     updated = record.update_native(ExecutionStatus(RunState.FINISHED))
     assert updated.state == RunState.FINISHED
     assert updated.file_state == RunFileState.DISCOVERING
@@ -295,8 +297,13 @@ def test_update_only_persists_supplied_status(tmp_path, monkeypatch):
     assert not local.exists()
 
 
+@pytest.mark.parametrize("reference", [None, ""])
+def test_direct_status_requires_nonempty_native_identity(reference):
+    with pytest.raises(ValueError, match="Status requires a list of nonempty native identities"):
+        DirectBackend.status([reference])
+
+
 @pytest.mark.parametrize("reference, message", [
-    (None, "A verifiable direct process identity is unavailable"),
     ("direct", "A verifiable direct process identity is unavailable"),
     ("direct:42:1", "A verifiable direct process identity is unavailable"),
     ("direct:42:1:invalid:extra", "A verifiable direct process identity is unavailable"),

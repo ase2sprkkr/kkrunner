@@ -201,8 +201,25 @@ class RunRecord:
 
         def update(latest):
             changes = _native_changes(observed, latest, status, backend_id=backend_id)
-            native = changes.get("state", latest.state)
-            if latest.file_state in (RunFileState.NEW, RunFileState.WAITING):
+            if "state" not in changes:
+                # A stale native reply cannot decide producer publication either.
+                return _changed_record(latest, **changes)
+            native = changes["state"]
+            if (latest.state == RunState.NEW and native == RunState.CANCELLED
+                    and latest.file_state == RunFileState.NEW
+                    and latest.execution.backend_id is None and backend_id is None):
+                # No producer or staging owner exists. Settle unused declarations
+                # directly rather than pretending output has been published.
+                from kkrunner.files.transport import requires_file_transfer
+                from kkrunner.runs.processing import skipped_collection_fields
+
+                changes.update(skipped_collection_fields(
+                    latest.files, transfers_files=requires_file_transfer(
+                        latest.execution.target, shared_filesystem=latest.files.shared_filesystem,
+                    ),
+                ))
+                changes["finished_at"] = _now()
+            elif latest.file_state in (RunFileState.NEW, RunFileState.WAITING):
                 # The producer supplied its final decision, not a file plan.
                 # Discovery and collection retain the same file reservation.
                 if native.is_terminal:
@@ -215,8 +232,8 @@ class RunRecord:
                     elif status.output_pending:
                         changes.update(file_state=RunFileState.WAITING,
                                        file_failure_phase=None, file_message=None)
-                elif "state" in changes and (status.file_error is not None
-                                             or latest.file_failure_phase == FailurePhase.OUTPUT):
+                elif (status.file_error is not None
+                      or latest.file_failure_phase == FailurePhase.OUTPUT):
                     # An error before a confirmed exit is diagnostic only.
                     changes.update(file_failure_phase=FailurePhase.OUTPUT if status.file_error is not None else None,
                                    file_message=status.file_error)
@@ -337,13 +354,8 @@ def _native_changes(record, latest, status, *, backend_id=None):
     """Merge a possibly stale observation, independently of file ownership."""
     changes = {}
     if backend_id is not None:
-        # Keep the authoritative binding (including its resolved directory)
-        # when this observation merely repeats the accepted identity.
-        if (latest.execution.backend_id == backend_id
-                and record.execution.backend_id in (None, backend_id)):
-            changes["execution"] = latest.execution
-        else:
-            changes["execution"] = record.execution.submitted(backend_id)
+        # Acceptance changes only the identity on the authoritative binding.
+        changes["execution"] = latest.execution.submitted(backend_id)
     requested = status.state
     if not requested.is_terminal and (
         latest.execution.backend_id != record.execution.backend_id
@@ -381,6 +393,16 @@ def validate_record_identity(current, reference):
     """Reject a stale reference to a different incarnation of the same run ID."""
     if not isinstance(reference, str) and current.created_at != reference.created_at:
         raise ValueError("Run id already belongs to a different persistent identity")
+
+
+def retain_target(current, reference):
+    """Reuse the caller's live target only for the same persisted configuration."""
+    if isinstance(reference, str):
+        return current
+    target = reference.execution.target
+    if current.execution.target is not target and current.execution.target == target:
+        return replace(current, execution=replace(current.execution, target=target))
+    return current
 
 
 def select_history(records, *, active=None, limit=None, newest=False):
@@ -470,7 +492,7 @@ class RunStore:
             return
         if destination.exists():
             raise CorruptRunRecord(destination, "duplicate run identity across date shards")
-        durable_mkdir(destination.parent, parents=True, exist_ok=True, mode=0o700)
+        durable_mkdir(destination.parent)
         durable_replace(source, destination)
 
     def _run_lock_path(self, run_id):
@@ -530,14 +552,11 @@ class RunStore:
         path = previous_path if previous_path is not None and not record.is_active else destination
         if previous_path is not None and previous_path != path:
             self._move_record(previous_path, path)
-        else:
-            durable_mkdir(path.parent, parents=True, exist_ok=True, mode=0o700)
         if record.store is not self:
             record = replace(record, store=self)
         durable_write_json(
             path,
             data,
-            mode=0o600,
             sort_keys=True,
             default=self._json_default,
         )
@@ -546,7 +565,7 @@ class RunStore:
 
     @contextmanager
     def submission_lock(self):
-        durable_mkdir(self.directory, parents=True, exist_ok=True, mode=0o700)
+        durable_mkdir(self.directory)
         with FileLock(self.directory / ".submit.lock"):
             if not self._layout_marker.is_file():
                 if ((self.directory / ".active-layout").exists()
@@ -556,7 +575,7 @@ class RunStore:
                         self.directory, "Unsupported unmarked run store; finish or recover existing "
                         "runs with their original KKRunner version and archive the old store",
                     )
-                durable_write_text(self._layout_marker, "1\n", mode=0o600)
+                durable_write_text(self._layout_marker, "1\n")
             yield
 
     def save(self, record: RunRecord):
@@ -575,6 +594,7 @@ class RunStore:
         self._ensure_layout()
         with self._locked_record(record.id) as (previous_path, latest):
             validate_record_identity(latest, record)
+            latest = retain_target(latest, record)
             return self._commit_update(previous_path, latest, latest._apply_update(updater))
 
     def _commit_update(self, previous_path, current, updated):

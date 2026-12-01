@@ -142,11 +142,12 @@ async def finish_owned_task(task):
 
 @portable
 @depends_on(stop_process_group, finish_owned_task)
-async def start_piped_process(argv, *, cwd, stdin, exited, merge_stderr=False, limit=65536):
-    """Start an owned child and signal native exit independently of pipe EOF."""
+async def start_piped_process(argv, *, cwd, stdin, merge_stderr=False, limit=65536):
+    """Return an owned child and its native exit future, independent of pipe EOF."""
     import asyncio
 
     loop = asyncio.get_running_loop()
+    exited = loop.create_future()
 
     class ExitProtocol(asyncio.subprocess.SubprocessStreamProtocol):
         def process_exited(self):
@@ -176,7 +177,7 @@ async def start_piped_process(argv, *, cwd, stdin, exited, merge_stderr=False, l
         finally:
             transport.close()
         raise
-    return asyncio.subprocess.Process(transport, protocol, loop)
+    return asyncio.subprocess.Process(transport, protocol, loop), exited
 
 
 @portable
@@ -187,6 +188,8 @@ async def collect_piped_process(process, exited, stop_requested, emit, *,
 
     The caller owns the control channel and supplies its stop request.
     Report native exit before draining descendants' remaining output.
+    Return the exit callback's result (or the return code without a callback)
+    only after the pipes have been drained.
     Without an output-error handler, a failed pipe or sink fails execution;
     a supervisor can instead record the error and drain surviving pipes.
     """
@@ -221,8 +224,8 @@ async def collect_piped_process(process, exited, stop_requested, emit, *,
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             if exited in done:
                 exited.result()
-                if on_exit is not None:
-                    on_exit(process.returncode, stopped_before_exit)
+                result = (process.returncode if on_exit is None
+                          else on_exit(process.returncode, stopped_before_exit))
             for task in pumps:
                 if task in done:
                     task.result()
@@ -233,7 +236,7 @@ async def collect_piped_process(process, exited, stop_requested, emit, *,
                 pending.add(stopping)
             if stopping in done:
                 stopping.result()
-        return process.returncode
+        return result
     except BaseException:
         # Keep draining during termination. Native exit is independent of
         # pipe EOF, even if a failed reader left a full pipe behind.

@@ -186,14 +186,11 @@ def record_result_patterns(files, observations, *, remote_to_local=None, require
     # A glob expression is not an identity: another glob can match a literal
     # pathname containing exactly the same characters.
     known = {}
-    concrete = {}
-    for role, entries in files.outputs.result_groups():
+    for _, entries in files.outputs.result_groups():
         for entry in entries:
             if entry.kind == "pattern":
                 continue
             known[entry.local_path] = entry
-            if not remote or entry.remote_path is not None:
-                concrete[role, entry.local_path] = entry.remote_path if remote else entry.local_path
     map_other = cache(remote_to_local) if remote else None
     excluded = {}
     exclude = None
@@ -229,17 +226,16 @@ def record_result_patterns(files, observations, *, remote_to_local=None, require
             local = member.local_path
             previous = known.get(local)
             if previous is None:
-                member = replace(member, availability_state="pending" if remote else "available",
+                previous = replace(member, availability_state="pending" if remote else "available",
                                  availability_message=None, optional=kind == "cache" or declaration.optional,
                                  write=False)
-                known[local] = member
-                concrete[kind, local] = path
-                members[kind].append(member)
+                known[local] = previous
+                members[kind].append(previous)
             elif ("directory" if previous.kind == "tree" else previous.kind) != member_kind:
                 raise ValueError(f"Conflicting result member kinds: {local}")
-            if concrete.get((kind, local)) == path and kind == "output" and not declaration.optional:
-                required_paths.add(local)
-            if not remote and (known[local].availability_state == "available" or is_directory and local == pattern):
+            if kind == "output" and not declaration.optional:
+                required_paths.add((local, path))
+            if not remote and (previous.availability_state == "available" or is_directory and local == pattern):
                 local_available = True
 
         if remote and matched:
@@ -274,7 +270,8 @@ def record_result_patterns(files, observations, *, remote_to_local=None, require
         for entry in chain(selected, members[role]):
             if entry is None:
                 continue
-            if role == "output" and entry.optional and entry.local_path in required_paths:
+            source = entry.remote_path if remote else entry.local_path
+            if role == "output" and entry.optional and (entry.local_path, source) in required_paths:
                 entry = replace(entry, optional=False)
             yield entry
 
@@ -286,7 +283,7 @@ def record_result_patterns(files, observations, *, remote_to_local=None, require
                    failed_declarations=(*files.failed_declarations, *diagnostics))
 
 
-def result_discovery_plan(files, *, remote=False, include_streams=True):
+def result_discovery_plan(outputs, *, remote=False):
     """Select typed declarations once; deduplicate requests, not their roles.
 
     Remote discovery freezes only expansions; concrete remote files are
@@ -294,7 +291,7 @@ def result_discovery_plan(files, *, remote=False, include_streams=True):
     pending literal files and directories.
     """
     exact, expansions = [], []
-    for role, entries in files.outputs.result_groups(include_streams=include_streams, remote=remote):
+    for role, entries in outputs.result_groups(remote=remote):
         for entry in entries:
             expanded = entry.kind in ("pattern", "tree")
             if remote:
@@ -310,9 +307,9 @@ def result_discovery_plan(files, *, remote=False, include_streams=True):
     return exact, expansions, requests
 
 
-def discover_local_files(files, *, include_streams=True, require_outputs=True):
+def discover_local_files(files, *, require_outputs=True):
     """Resolve pending local declarations and retain individual wildcard matches."""
-    exact, patterns, requests = result_discovery_plan(files, include_streams=include_streams)
+    exact, patterns, requests = result_discovery_plan(files.outputs)
     if not requests:
         return files.freeze_outputs()
     discovered = dict(zip(requests, discover_members(requests)))
@@ -333,70 +330,50 @@ def discover_local_files(files, *, include_streams=True, require_outputs=True):
 
 
 def local_manifest(files, status):
-    """Resolve local availability after collection has been authorized.
-
-    The supervisor writes streams directly during execution. Cancellation and
-    execution failure do not retract already written bytes.
-    """
+    """Discover published streams together with the other local results."""
     from kkrunner.execution import FailurePhase, RunState
 
-    published = status.state in (RunState.FINISHED, RunState.CANCELLED) or (
-        status.state == RunState.FAILED and status.failure_phase == FailurePhase.EXECUTION
-    )
-    changes = {}
-    for path in dict.fromkeys(files.stream_paths()):
-        if path is None:
-            continue
-        if status.failure_phase in (FailurePhase.FILES, FailurePhase.OUTPUT):
-            state, message = "failed", status.message or "Output publication failed"
-        elif published:
-            exists = os.path.isfile(path)
-            state, message = (
-                ("available", None) if exists else
-                ("failed", "Published output file is missing")
-                if status.state == RunState.FINISHED and status.return_code == 0
-                else ("skipped", None)
-            )
-        else:
-            state, message = "skipped", None
-        changes[path] = state, message
+    required = status.state == RunState.FINISHED and status.return_code == 0
+    if status.failure_phase in (FailurePhase.FILES, FailurePhase.OUTPUT):
+        decision = "failed", status.message or "Output publication failed"
+    elif status.state in (RunState.FINISHED, RunState.CANCELLED) or (
+            status.state == RunState.FAILED and status.failure_phase == FailurePhase.EXECUTION):
+        return discover_local_files(files, require_outputs=required)
+    else:
+        decision = "skipped", None
 
     return discover_local_files(
-        files.publish_results(availability=changes), include_streams=False,
-        require_outputs=status.state == RunState.FINISHED and status.return_code == 0,
+        files.publish_results(availability={
+            path: decision for path in files.stream_paths() if path is not None
+        }),
+        require_outputs=required,
     )
 
 
 def snapshot_paths(paths, *, sync, previous=None, digest_regular_files=True):
-    """Synchronize and capture concrete regular-file paths."""
+    """Synchronize and capture distinct concrete regular-file paths."""
     versions = {}
     directories = set()
-    for path in sorted(set(paths)):
+    previous = previous or {}
+    for path in sorted(paths):
         if sync:
             sync_file_data(path)
             directories.add(os.path.dirname(path))
-        version = None if previous is None else previous.get(path)
-        if version is not None:
-            if version.digest is None:
-                # A metadata-only receipt has no old digest to compare against.
-                # Never replace its identity by hashing subsequently changed bytes.
-                if digest_regular_files or not version.is_current():
-                    raise FileVersionCaptureError(f"Published output changed before capture: {path}")
-                versions[path] = version
-            else:
-                current = version.current(require_digest=True)
-                if current.digest != version.digest:
-                    raise FileVersionCaptureError(f"Published output changed before capture: {path}")
-                versions[path] = current
-        elif not digest_regular_files:
-            # A live, untracked consumer needs only a cheap local observation.
-            # Do not silently accept a disappeared or wrongly typed file.
-            version = FileVersion.capture(path, digest=False)
+        version = previous.get(path)
+        if version is None:
+            version = FileVersion.capture(path, digest=digest_regular_files,
+                                          require_digest=digest_regular_files)
             if version.fingerprint is None or not stat.S_ISREG(version.fingerprint.mode):
                 raise FileVersionCaptureError(f"Expected regular file at {path}")
-            versions[path] = version
-        else:
-            versions[path] = FileVersion.capture(path, require_digest=True)
+        elif version.digest is not None:
+            current = version.current(require_digest=True)
+            if current.digest != version.digest:
+                raise FileVersionCaptureError(f"Published output changed before capture: {path}")
+            version = current
+        elif digest_regular_files or not version.is_current():
+            # A metadata-only receipt must never acquire a new content identity.
+            raise FileVersionCaptureError(f"Published output changed before capture: {path}")
+        versions[path] = version
     for directory in sorted(directories):
         fsync_directory(directory)
     return versions
@@ -417,14 +394,17 @@ def snapshot_result_files(result_files, *, sync=True, digest_regular_files=True)
         raise ValueError("File capture requires materialized output membership")
     # Only the concrete entries selected by discovery or transfer belong to
     # this calculation, regardless of which filesystem they came from.
-    paths = set()
+    paths, previous = set(), {}
     for entry in result_files.outputs.collected():
-        if entry.local_path is None or entry.availability_state != "available":
+        path = entry.local_path
+        if entry.version is not None:
+            previous[path] = entry.version
+        if path is None or entry.availability_state != "available":
             continue
         if entry.kind == "file":
-            paths.add(entry.local_path)
-        elif entry.kind == "directory" and not stat.S_ISDIR(os.lstat(entry.local_path).st_mode):
-            raise FileVersionCaptureError(f"Expected directory at {entry.local_path}")
-    versions = snapshot_paths(paths, sync=sync, previous=result_files.outputs.versions_by_path(),
+            paths.add(path)
+        elif entry.kind == "directory" and not stat.S_ISDIR(os.lstat(path).st_mode):
+            raise FileVersionCaptureError(f"Expected directory at {path}")
+    versions = snapshot_paths(paths, sync=sync, previous=previous,
                               digest_regular_files=digest_regular_files)
     return result_files.publish_results(versions=versions, captured_at=datetime.now(timezone.utc).isoformat())

@@ -19,14 +19,18 @@ from kkrunner.runs.base import ExecutionSpec
 from kkrunner.runs.model import WorkingDirectory
 
 
-def mapped_request(spec, *, selected_entries=None):
+def mapped_request(spec, *, selected_entries=()):
     """Exercise the actual remote manifest mapping without staging or SSH I/O."""
     from kkrunner.files.manifest import FileManifest, FileMapping
 
     directory = WorkingDirectory(spec.file_plan.directory)
     mapping = FileMapping(Path(directory.local).resolve(), "/remote/job")
-    files, directory = mapping.map_footprint(
-        FileManifest.from_plan(spec.file_plan, directory=directory.local), directory,
+    from kkrunner.client.file_session import map_submission
+    from kkrunner.targets import SshTarget
+
+    directory, files = map_submission(
+        SshTarget("cluster"), FileManifest.from_plan(spec.file_plan, directory=directory.local),
+        directory, mapping,
     )
     return target_request(spec, directory, files, selected_entries=selected_entries)
 
@@ -70,8 +74,8 @@ def test_remote_paths_are_never_guessed(tmp_path):
     assert spec.file_plan.input_file == "input.dat"
 
 
-@pytest.mark.parametrize("selection", [None, (), ("input1.dat",)])
-def test_request_protects_only_unresolved_input_patterns_and_all_cache_patterns(tmp_path, selection):
+@pytest.mark.parametrize("selection", [(), ("input1.dat",)])
+def test_request_protects_selected_inputs_and_all_cache_patterns(tmp_path, selection):
     from kkrunner import FileSpec
 
     spec = ExecutionSpec(
@@ -82,17 +86,12 @@ def test_request_protects_only_unresolved_input_patterns_and_all_cache_patterns(
         cache_files=("cache*.dat", FileSpec("cache[1]", kind="directory")),
     ),
     )
-    selected = None if selection is None else (
-        FileEntry(tmp_path / name, "/remote/job/" + name) for name in selection
-    )
+    selected = (FileEntry(tmp_path / name, "/remote/job/" + name) for name in selection)
     request = mapped_request(spec, selected_entries=selected)
     assert request["protected_files"] == [
-        *("/remote/job/" + name for name in selection or ()), "/remote/job/fixed.dat", "/remote/job/cache[1]",
+        *("/remote/job/" + name for name in selection), "/remote/job/fixed.dat", "/remote/job/cache[1]",
     ]
-    assert request["protected_patterns"] == [
-        *(["/remote/job/input*.dat"] if selection is None else []),
-        "/remote/job/cache*.dat",
-    ]
+    assert request["protected_patterns"] == ["/remote/job/cache*.dat"]
 
 
 def test_execution_spec_requires_command(tmp_path):
@@ -564,22 +563,29 @@ def test_execution_spec_normalizes_single_pass_declarations(tmp_path):
 
 def test_named_file_validation_distinguishes_live_local_and_remote_streams(tmp_path):
     from kkrunner.files.manifest import FileManifest
-    from kkrunner.targets import SshTarget
+    from kkrunner.client import ExecutionClient
+    from kkrunner.targets import LocalTarget, SshTarget
+
+    target = LocalTarget()
+    directory = WorkingDirectory(tmp_path)
 
     for field in ("stdin", "output_file", "error_file"):
         spec = ExecutionSpec(("true",), file_plan=FilePlan(directory=tmp_path, **{field: io.BytesIO()}))
         files = FileManifest.from_plan(spec.file_plan)
         with pytest.raises(ValueError, match="A named file or path is required"):
-            target_request(spec, WorkingDirectory(tmp_path), files)
-        target_request(spec, WorkingDirectory(tmp_path), files, allow_live_streams=True)
+            file_session_module.prepare_submission(target, files, directory, spec=spec, sync=False)
+        file_session_module.prepare_submission(
+            target, files, directory, spec=spec, sync=False, allow_live_streams=True,
+        )
         with pytest.raises(ValueError, match="Remote execution requires named files"):
-            from kkrunner.client import ExecutionClient
             mapped_file_session(ExecutionClient(target=SshTarget("cluster")), spec.file_plan)
 
     spec = ExecutionSpec(("true",), file_plan=FilePlan(directory=tmp_path, input_file=io.BytesIO()))
     files = FileManifest.from_plan(spec.file_plan)
     with pytest.raises(ValueError, match="A named file or path is required"):
-        target_request(spec, WorkingDirectory(tmp_path), files, allow_live_streams=True)
+        file_session_module.prepare_submission(
+            target, files, directory, spec=spec, sync=False, allow_live_streams=True,
+        )
 
 
 def test_remote_request_uses_prepared_local_directory_after_cwd_change(tmp_path, monkeypatch):
@@ -793,7 +799,7 @@ def test_explicit_input_wins_over_discovered_member(tmp_path, explicit_first):
     assert not entry.optional
     assert entry.write
     assert entry.availability_state == "available"
-    version, = staged_files.input_versions
+    version, = staged_files.inputs.versions
     assert entry.version is version
     assert version.path == path
     assert version.fingerprint is not None
@@ -833,7 +839,7 @@ def test_native_driver_borrows_local_streams_without_staging_session(tmp_path, m
     stream = io.BytesIO()
     spec = ExecutionSpec(("true",), file_plan=FilePlan(directory=tmp_path, output_file=stream))
     run = ExecutionClient(DirectBackend).create_run(spec)
-    request = target_request(spec, run.execution.directory, run.files, allow_live_streams=True)
+    request = target_request(spec, run.execution.directory, run.files, selected_entries=())
 
     def execute(*, request, submit_only, local_io, follow_options):
         assert local_io() == ({"out": stream}, None)
