@@ -2,14 +2,42 @@
 
 from __future__ import annotations
 
-import os
-from contextlib import ExitStack
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
-
-from kkrunner.files.paths import file_path
 from kkrunner.support.decorators import portable
+
+
+@portable
+def validate_offsets(paths, offsets):
+    """Validate the FOLLOW cursor shape independently of available bytes."""
+    if not isinstance(offsets, dict) or offsets.keys() != paths.keys():
+        raise ValueError("Invalid stream offsets")
+    for kind, offset in offsets.items():
+        if offset is not None and (type(offset) is not int or offset < 0):
+            raise ValueError(f"Invalid {kind} output offset")
+
+
+@portable
+def select_stream_paths(paths, *, include_unnamed=False):
+    """Select distinct named channels in declaration order.
+
+    Unnamed channels are independent live streams when explicitly retained.
+    Compare absolute normalized path names, without resolving symlinks or
+    inspecting files that may not exist yet. Keep the first role of a merge.
+    """
+    import os
+
+    selected = {}
+    seen = set()
+    for kind, path in paths.items():
+        if path is None:
+            if include_unnamed:
+                selected[kind] = None
+            continue
+        path = os.fspath(path)
+        key = os.path.abspath(path)
+        if key not in seen:
+            selected[kind] = path
+            seen.add(key)
+    return selected
 
 
 @portable
@@ -41,6 +69,18 @@ def open_new_output(path, mode="wb", *, buffering=-1):
         return stream
 
 
+@portable
+async def deliver_output(sink, data):
+    """Deliver a chunk completely before the caller advances its cursor."""
+    import inspect
+
+    pending = sink.write(data)
+    if inspect.isawaitable(pending):
+        await pending
+    sink.flush()
+
+
+@portable
 def _close_distinct(resources, *, suppress_errors=False):
     """Close distinct resources with an idempotent close() contract."""
     seen = set()
@@ -56,49 +96,3 @@ def _close_distinct(resources, *, suppress_errors=False):
                 first_error = exc
     if first_error is not None and not suppress_errors:
         raise first_error
-
-
-def close_output_files(*files):
-    """Close distinct output handles, including merged stdout/stderr.
-
-    Paths and absent streams need no closing. An error must not leave another
-    open output handle behind; propagate the first error after cleanup.
-    """
-    _close_distinct(file for file in files if not isinstance(file, (str, bytes, os.PathLike, int)))
-
-
-
-
-@dataclass
-class OutputStreams:
-    """Own output targets from acquisition through final closure.
-
-    Acquiring supplied handles need not create any declared output paths.
-    Streaming backends materialize path declarations only when needed.
-    """
-
-    output_file: Any = None
-    error_file: Any = None
-
-    def open(self, directory):
-        """Open still-unmaterialized paths once; preserve merged streams."""
-        with ExitStack() as acquired:
-            opened = {}
-            targets = {}
-            for name in ("output_file", "error_file"):
-                value = getattr(self, name)
-                if isinstance(value, (str, bytes, os.PathLike)):
-                    path = file_path(value, directory)
-                    if path not in opened:
-                        Path(os.fsdecode(path)).parent.mkdir(parents=True, exist_ok=True)
-                        opened[path] = acquired.enter_context(open_new_output(path))
-                    value = opened[path]
-                targets[name] = value
-            self.output_file = targets["output_file"]
-            self.error_file = targets["error_file"]
-            acquired.pop_all()
-
-    def close(self):
-        output, error = self.output_file, self.error_file
-        self.output_file = self.error_file = None
-        close_output_files(output, error)

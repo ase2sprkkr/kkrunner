@@ -1,27 +1,34 @@
+from kkrunner import FilePlan
+from ._helpers import use_test_client
+
 from subprocess import CalledProcessError
 from threading import Event
+from tests._helpers import live_cancel, NativeBinding
+
 import pytest
 
+from ._helpers import save_snapshot
+
+from kkrunner.files.availability import capture_result_files
 from kkrunner import RunFileState
-from kkrunner.runs import DuplicateSubmissionError, FailurePhase, RunStatus
-from kkrunner.client.contracts import JobAttachment
+from kkrunner.runs import DuplicateSubmissionError, FailurePhase
+from kkrunner.execution import ExecutionStatus
 from kkrunner import ExecutionOutcome, RunState, RunStore
 from kkrunner.backends import SupervisedBackend
-from kkrunner.backends.contracts import JobStatus
+from kkrunner.execution import ExecutionStatus
 from kkrunner.client import ExecutionClient
-from kkrunner.client.pool import ClientPool
 from kkrunner import ExecutionSpec
 from kkrunner.runs.manager import RunManager
 
+class _RawRunner(NativeBinding):
 
-class _RawRunner:
     def __init__(self, on_submit=None):
+        super().__init__()
         self.on_submit = on_submit
         self.state = RunState.NEW
-        self.backend_id = None
         self.result = ExecutionOutcome(return_code=None)
         self.exception = None
-        self.output_error = None
+
         self.failure_phase = None
         self.failure_message = None
         self._done = Event()
@@ -30,31 +37,22 @@ class _RawRunner:
     def return_code(self):
         return self.result.return_code
 
-    def configure_detached(self, detached):
-        pass
-
-    def configure_submission(self, request, **observation):
-        pass
-
-    def status(self):
-        return JobStatus(self.state, return_code=self.return_code,
+    def status(self, backend_id):
+        return ExecutionStatus(self.state, return_code=self.return_code,
                          failure_phase=self.failure_phase, message=self.failure_message)
 
-    async def submit_async(self, *, on_submitted=None):
+    def submit(self, request, on_output, **options):
         if self.on_submit:
             self.on_submit()
-        self.backend_id = "native-1"
         self.state = RunState.QUEUED
-        if on_submitted is not None:
-            await on_submitted()
-        return self.status()
+        return "native-1", self.status("native-1"), None
 
-    def configure_observation(self, **observation):
-        pass
-
-    async def wait_async(self):
+    async def _observe(self, backend_id, on_output, **options):
         assert self._done.is_set(), "The test must complete the native job before waiting"
-        return self.status()
+        return self.status(backend_id), None
+
+    def close(self):
+        return None, None
 
     def finish(self, return_code=0):
         self.result.return_code = return_code
@@ -68,16 +66,11 @@ class _RawRunner:
             self.failure_message = f"process exited with {return_code}"
         self._done.set()
 
-    def cancel(self):
+    @live_cancel
+    async def cancel(self, backend_id, *, detached):
         self.state = RunState.CANCELLED
         self._done.set()
-
-    def add_output_listener(self, callback):
-        pass
-
-    def add_output_error_listener(self, callback):
-        pass
-
+        return self.status(backend_id)
 
 class _Executor(ExecutionClient):
     def __init__(self):
@@ -86,35 +79,32 @@ class _Executor(ExecutionClient):
         self.status_calls = []
         self.on_submit = None
 
-    def create_run_parts(self, spec, *, submission_key=None):
+    def create_run(self, spec, **kwargs):
+        run = super().create_run(spec, **kwargs)
         runner = _RawRunner(on_submit=self.on_submit)
         runner.spec = spec
         self.runners.append(runner)
-        return runner, self.file_session(spec)
+        run._binding = runner
+        return run
 
-    async def acknowledge_submission_async(self, record):
+    def acknowledge_submission(self, execution):
         pass
 
-    async def acknowledge_async(self, record):
+    def acknowledge(self, record):
         pass
 
-    async def status_async(self, *runs):
+    def status(self, *runs):
         self.status_calls.append(runs)
-        return tuple((RunStatus(RunState.RUNNING, backend_id=run.execution.backend_id) for run in runs))
-
+        return tuple(ExecutionStatus(RunState.RUNNING) for run in runs)
 
 def _spec(tmp_path, *, dataset="case"):
     return ExecutionSpec(
         argv=("test-executable",),
-        directory=str(tmp_path),
-        input_file=None,
-        output_file=str(tmp_path / f"{dataset}.out"),
+        file_plan=FilePlan(directory=str(tmp_path), input_file=None, output_file=str(tmp_path / f"{dataset}.out")),
     )
 
-
 def _manager(tmp_path):
-    return RunManager(RunStore(tmp_path / "runs"), client_pool=ClientPool())
-
+    return RunManager(RunStore(tmp_path / "runs"))
 
 def test_submit_persists_submitting_before_backend_call(tmp_path):
     manager = _manager(tmp_path)
@@ -132,10 +122,9 @@ def test_submit_persists_submitting_before_backend_call(tmp_path):
     stored = manager.store.get(run.id)
     assert stored.state == RunState.QUEUED
     assert stored.finished_at is None
-    assert stored.execution.backend_id == executor.runners[0].backend_id
+    assert stored.execution.backend_id == run.backend_id == "native-1"
     assert stored.metadata["test"]["task"] == "ARPES"
     assert stored.metadata["test"]["dataset"] == "case"
-
 
 @pytest.mark.parametrize(
     "return_code, expected_state, expected_phase",
@@ -170,27 +159,83 @@ def test_completion_postprocesses_native_outcomes(tmp_path, return_code, expecte
         assert stored.return_code == return_code
 
 
-def test_refresh_batches_status_queries(tmp_path):
+def test_cancelled_run_collects_without_postprocessing(tmp_path):
     manager = _manager(tmp_path)
     executor = _Executor()
-    manager.register_client(executor)
+    processed = []
+    run = executor.create_run(
+        _spec(tmp_path), tracked=manager,
+        process_result=processed.append,
+    )
+    run.submit()
+    (tmp_path / "case.out").write_text("partial result")
+    run.cancel()
+
+    result = run.wait()
+
+    assert result.state == RunState.CANCELLED
+    assert processed == []
+    stored = manager.store.get(run.id)
+    assert stored.processing_required
+    assert stored.state == RunState.CANCELLED
+    assert stored.file_state == RunFileState.DONE
+    assert stored.files.captured_at is not None
+
+
+@pytest.mark.parametrize("file_state", [
+    RunFileState.READY, RunFileState.POSTPROCESSING, RunFileState.FAILED,
+])
+def test_cancelled_history_rejects_processing_retry(tmp_path, file_state):
+    from dataclasses import replace
+    from kkrunner.runs.processing import collection_fields
+
+    manager = _manager(tmp_path)
+    record = manager.new_record(directory=tmp_path, processing_required=True)
+    record = manager.store.save(replace(
+        record, state=RunState.CANCELLED, file_state=file_state,
+        files=capture_result_files(record.files),
+        file_failure_phase=(FailurePhase.POSTPROCESSING
+                            if file_state == RunFileState.FAILED else None),
+    ))
+    if file_state == RunFileState.READY:
+        assert collection_fields(record)["file_state"] == RunFileState.DONE
+    processed = []
+    with pytest.raises(ValueError, match="Cancelled calculations"):
+        manager.retry_postprocessing(record, processed.append)
+    assert processed == []
+    assert manager.store.get(record.id) == record
+
+
+def test_refresh_batches_status_queries(tmp_path, monkeypatch):
+    manager = _manager(tmp_path)
+    executor = _Executor()
+    clients = []
+
+    def fresh_client(record):
+        client = _Executor()
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(manager, "client_for", fresh_client)
     records = []
     for index in range(2):
         record = manager.store.save(manager.new_record(
             directory=tmp_path / str(index),
-            target=executor.target, backend=executor.backend_config,
+            target=executor.target, backend=executor.backend,
             metadata={"test": {"task": "DOS"}},
             processing_required=True,
         ))
-        record = manager.transition(record, state=RunState.QUEUED, execution=record.execution.submitted(str(index)))
+        record = save_snapshot(record, state=RunState.QUEUED, execution=record.execution.submitted(str(index)))
         records.append(record)
     # Duplicate input occurrences retain their positions in the result, but
     # must not trigger repeated queries or completion of the same execution.
     refreshed = manager.refresh((*records, records[0]))
     assert [record.state for record in refreshed] == [RunState.RUNNING] * 3
+    assert [record.key for record in refreshed] == [records[0].key, records[1].key, records[0].key]
+    assert refreshed[0] is refreshed[2]
     assert refreshed[0] == refreshed[2]
-    assert executor.status_calls == [tuple(JobAttachment(record.execution, record.files) for record in records)]
-
+    assert len(clients) == 1
+    assert clients[0].status_calls == [tuple(record.execution for record in records)]
 
 def test_duplicate_submission_is_blocked_by_persisted_namespace(tmp_path):
     manager = _manager(tmp_path)
@@ -209,29 +254,28 @@ def test_duplicate_submission_is_blocked_by_persisted_namespace(tmp_path):
     with pytest.raises(DuplicateSubmissionError):
         second.submit()
 
-
 @pytest.mark.parametrize("error", [OSError("unreachable"), CalledProcessError(255, ["ssh"])])
 def test_refresh_preserves_successful_statuses_when_one_query_fails(tmp_path, monkeypatch, error):
     manager = _manager(tmp_path)
     client = ExecutionClient("psij")
-    manager.register_client(client)
+    use_test_client(manager, client)
     records = []
     for identity in ("first", "unreachable", "last"):
         record = manager.store.save(manager.new_record(
-            directory=tmp_path / identity, target=client.target, backend=client.backend_config,
+            directory=tmp_path / identity, target=client.target, backend=client.backend,
         ))
-        records.append(manager.transition(
+        records.append(save_snapshot(
             record, state=RunState.QUEUED, execution=record.execution.submitted(identity),
         ))
 
-    async def invoke(operation, identity):
-        assert operation == "status"
+    def observe(identity):
         if identity == "unreachable":
             raise error
         return {"state": "running" if identity == "first" else "finished",
                 "return_code": None if identity == "first" else 0}
 
-    monkeypatch.setattr(client, "_invoke", invoke)
+    from kkrunner.backends.implementations.psij import backend as operations
+    monkeypatch.setattr(operations, "_status_for_identity", observe)
     refreshed = manager.refresh(records)
     assert [record.state for record in refreshed] == [
         RunState.RUNNING, RunState.UNKNOWN, RunState.FINISHED,
@@ -239,77 +283,133 @@ def test_refresh_preserves_successful_statuses_when_one_query_fails(tmp_path, mo
     assert "Cannot query execution status" in refreshed[1].message
     assert refreshed[2].return_code == 0
 
-
 def test_failed_status_query_does_not_replace_a_newer_observation(tmp_path, monkeypatch):
     manager = _manager(tmp_path)
     client = ExecutionClient(SupervisedBackend)
-    manager.register_client(client)
+    use_test_client(manager, client)
     record = manager.store.save(manager.new_record(
-        directory=tmp_path, target=client.target, backend=client.backend_config,
+        directory=tmp_path, target=client.target, backend=client.backend,
     ))
-    record = manager.transition(record, state=RunState.QUEUED,
+    record = save_snapshot(record, state=RunState.QUEUED,
                                 execution=record.execution.submitted("native"))
 
-    async def invoke(operation, identity):
-        assert operation == "status"
-        manager.transition(record, state=RunState.RUNNING)
+    def invoke(self, operation, identities):
+        assert operation.method == "status"
+        assert identities == ["native"]
+        record.update_native(ExecutionStatus(RunState.RUNNING))
         raise OSError("connection lost")
 
-    monkeypatch.setattr(client, "_invoke", invoke)
+    monkeypatch.setattr(type(client.target), "call", invoke)
     (refreshed,) = manager.refresh((record,))
     assert refreshed.state == RunState.RUNNING
     assert refreshed.message is None
 
-
-
 def test_refresh_observes_job_submitted_after_preprocessing_snapshot(tmp_path):
     manager = _manager(tmp_path)
     executor = _Executor()
-    manager.register_client(executor)
+    use_test_client(manager, executor)
     record = manager.new_record(
-        directory=tmp_path, target=executor.target, backend=executor.backend_config,
+        directory=tmp_path, target=executor.target, backend=executor.backend,
     )
     stale = manager.reserve(record, preprocessing=True)
-    submitting = manager.begin_submission(stale)
-    queued = manager.transition(
-        submitting, state=RunState.QUEUED,
-        execution=submitting.execution.submitted("native"),
-    )
+    with manager.store.observation_lock(stale):
+        submitting = stale.begin_submission()
+    queued = submitting.update_native(ExecutionStatus(RunState.QUEUED), backend_id="native")
 
     refreshed, = manager.refresh((stale,))
     assert refreshed.state == RunState.RUNNING
-    assert executor.status_calls == [(JobAttachment(queued.execution, queued.files),)]
+    assert executor.status_calls == [(queued.execution,)]
 
-
-def test_refresh_uses_backend_identity_assigned_after_snapshot(tmp_path):
+@pytest.mark.parametrize("busy", [False, True])
+def test_refresh_uses_backend_identity_assigned_after_snapshot(tmp_path, monkeypatch, busy):
     manager = _manager(tmp_path)
     executor = _Executor()
-    manager.register_client(executor)
+    use_test_client(manager, executor)
     record = manager.store.save(manager.new_record(
-        directory=tmp_path, target=executor.target, backend=executor.backend_config,
+        directory=tmp_path, target=executor.target, backend=executor.backend,
     ))
-    stale = manager.transition(record, state=RunState.SUBMITTING)
-    current = manager.transition(stale, state=RunState.QUEUED,
+    stale = save_snapshot(record, state=RunState.SUBMITTING)
+    current = save_snapshot(stale, state=RunState.QUEUED,
                                  execution=stale.execution.submitted("native"))
-    refreshed, = manager.refresh((stale,))
-    assert refreshed.state == RunState.RUNNING
-    assert executor.status_calls == [(JobAttachment(current.execution, current.files),)]
+    other = manager.store.save(manager.new_record(
+        directory=tmp_path / "other", target=executor.target, backend=executor.backend,
+    ))
+    other = save_snapshot(other, state=RunState.QUEUED, execution=other.execution.submitted("other"))
+    reads = []
+    get = manager.store.get
+
+    def read(run_id):
+        reads.append(run_id)
+        return get(run_id)
+
+    monkeypatch.setattr(manager.store, "get", read)
+    owner = manager.store.observation_lock(stale)
+    if busy:
+        assert owner.acquire(blocking=False)
+    try:
+        refreshed = manager.refresh((stale, other))
+        assert [item.state for item in refreshed] == [RunState.RUNNING, RunState.RUNNING]
+        assert executor.status_calls == [(current.execution, other.execution)]
+        assert reads == [stale.id]
+    finally:
+        if busy:
+            owner.release()
+    assert owner.acquire(blocking=False)
+    owner.release()
+
+@pytest.mark.parametrize("memory", [False, True])
+@pytest.mark.parametrize("source", ["history", "processing", "completed"])
+def test_refresh_reads_processing_records_only_once(tmp_path, monkeypatch, memory, source):
+    from dataclasses import replace
+    from kkrunner import MemoryRunStore
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    record = manager.new_record(directory=tmp_path, processing_required=True)
+    ready = store.save(replace(
+        record, state=RunState.FINISHED, return_code=0,
+        file_state=RunFileState.READY,
+        files=capture_result_files(record.files),
+    ))
+    completed = ready.update_files(file_state=RunFileState.FAILED)
+    current = completed.update_files(file_state=RunFileState.POSTPROCESSING)
+    get = store.get
+    reads = []
+
+    def read(run_id):
+        reads.append(run_id)
+        return get(run_id)
+
+    monkeypatch.setattr(store, "get", read)
+    if source == "history":
+        assert manager.refresh() == (current,)
+        assert reads == []
+    else:
+        snapshot = ready if source == "processing" else completed
+        refreshed = manager.refresh((snapshot, snapshot))
+        assert refreshed == (current, current)
+        assert refreshed[0] is refreshed[1]
+        assert reads == [record.id]
 
 
 def test_refresh_uses_assigned_identity_without_preliminary_store_read(tmp_path, monkeypatch):
     manager = _manager(tmp_path)
     executor = _Executor()
-    manager.register_client(executor)
+    use_test_client(manager, executor)
     record = manager.store.save(manager.new_record(
-        directory=tmp_path, target=executor.target, backend=executor.backend_config,
+        directory=tmp_path, target=executor.target, backend=executor.backend,
         processing_required=True,
     ))
-    stale = manager.transition(record, state=RunState.RUNNING,
+    stale = save_snapshot(record, state=RunState.RUNNING,
                                execution=record.execution.submitted("native"))
-    current = manager.complete(stale, state=RunState.FINISHED,
-                               file_state=RunFileState.POSTPROCESSING, return_code=0,
-                               artifacts_available=True)
-    status = executor.status_async
+    current = save_snapshot(
+        stale,
+        state=RunState.FINISHED,
+        file_state=RunFileState.POSTPROCESSING,
+        return_code=0,
+        files=capture_result_files(stale.files),
+    )
+    status = executor.status
     get = manager.store.get
     reads = []
 
@@ -317,11 +417,185 @@ def test_refresh_uses_assigned_identity_without_preliminary_store_read(tmp_path,
         reads.append(run_id)
         return get(run_id)
 
-    async def query(*attachments):
+    def query(*attachments):
         assert not reads
-        return await status(*attachments)
+        return status(*attachments)
 
     monkeypatch.setattr(manager.store, "get", read)
-    monkeypatch.setattr(executor, "status_async", query)
+    monkeypatch.setattr(executor, "status", query)
     assert manager.refresh((stale,)) == (current,)
-    assert executor.status_calls == [(JobAttachment(stale.execution, stale.files),)]
+    assert executor.status_calls == [(stale.execution,)]
+
+
+@pytest.mark.parametrize("memory", [False, True])
+@pytest.mark.parametrize("busy", [False, True])
+def test_refresh_without_native_identity_resolves_collection_history_once(tmp_path, monkeypatch, memory, busy):
+    from kkrunner import MemoryRunStore
+    from kkrunner.execution import FailurePhase
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    record = store.save(manager.new_record(directory=tmp_path))
+    stale = record.update_native(ExecutionStatus(RunState.FAILED, failure_phase=FailurePhase.LAUNCH))
+    assert stale.execution.backend_id is None
+    assert stale.file_state == RunFileState.DISCOVERING
+    current = stale if busy else stale.update_files(file_state=RunFileState.DONE)
+    get = store.get
+    reads = []
+
+    def read(run_id):
+        reads.append(run_id)
+        return get(run_id)
+
+    monkeypatch.setattr(store, "get", read)
+    monkeypatch.setattr(manager, "client_for", lambda *_: pytest.fail("No native status query"))
+    owner = store.observation_lock(stale)
+    if busy:
+        assert owner.acquire(blocking=False)
+    try:
+        assert manager.refresh((stale,)) == (current,)
+        assert reads == [stale.id]
+    finally:
+        if busy:
+            owner.release()
+    assert owner.acquire(blocking=False)
+    owner.release()
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_refresh_does_not_merge_distinct_incarnations_of_same_id(tmp_path, monkeypatch, memory):
+    from dataclasses import replace
+    from kkrunner import MemoryRunStore
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    record = store.save(manager.new_record(directory=tmp_path))
+    stale = replace(record, created_at=record.created_at[:10] + "T00:00:00+00:00")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get", lambda *_: pytest.fail("Validate identities before reading"))
+        patch.setattr(manager, "client_for", lambda *_: pytest.fail("No backend query"))
+        with pytest.raises(ValueError, match="different persistent identity"):
+            manager.refresh((stale, record))
+    assert store.get(record.id) == record
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_sync_refresh_without_pending_work_never_enters_client_loop(tmp_path, monkeypatch, memory):
+    from threading import get_ident
+    from kkrunner import MemoryRunStore
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    caller = get_ident()
+    scans = []
+    runs = store.runs
+
+    def scan(**kwargs):
+        assert get_ident() == caller
+        scans.append(kwargs)
+        return runs(**kwargs)
+
+    monkeypatch.setattr(store, "runs", scan)
+    monkeypatch.setattr("kkrunner.support.client_loop._client_loop",
+                        lambda *a, **k: pytest.fail("No pending work needs the client loop"))
+    assert manager.refresh() == ()
+    record = store.save(manager.new_record(directory=tmp_path, processing_required=True))
+    current = save_snapshot(record, state=RunState.FINISHED, return_code=0,
+                            file_state=RunFileState.READY, files=capture_result_files(record.files))
+    assert manager.refresh() == (current,)
+    assert scans == [{"active": True}, {"active": True}]
+    get = store.get
+    reads = []
+
+    def read(run_id):
+        assert get_ident() == caller
+        reads.append(run_id)
+        return get(run_id)
+
+    monkeypatch.setattr(store, "get", read)
+    assert manager.refresh((current, current)) == (current, current)
+    assert reads == [record.id]
+
+
+@pytest.mark.parametrize("memory", [False, True])
+@pytest.mark.parametrize("owned", [False, True])
+def test_refresh_preprocessing_only_needs_no_client_loop(tmp_path, monkeypatch, memory, owned):
+    from threading import get_ident
+    from kkrunner import MemoryRunStore
+    from kkrunner.execution import FailurePhase
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    record = manager.reserve(manager.new_record(directory=tmp_path), preprocessing=True)
+    caller = get_ident()
+    recover = manager.recover_preprocessing
+    calls = []
+
+    def recover_local(snapshot):
+        assert get_ident() == caller
+        calls.append(snapshot.key)
+        return recover(snapshot)
+
+    monkeypatch.setattr(manager, "recover_preprocessing", recover_local)
+    monkeypatch.setattr("kkrunner.support.client_loop._client_loop",
+                        lambda *a, **k: pytest.fail("Local preprocessing needs no client loop"))
+    monkeypatch.setattr(manager, "client_for", lambda *_: pytest.fail("No native operation"))
+    owner = store.observation_lock(record)
+    if owned:
+        assert owner.acquire(blocking=False)
+    try:
+        first, second = manager.refresh((record, record))
+        assert first == second == store.get(record.id)
+        assert calls == [record.key]
+        if owned:
+            assert first == record
+        else:
+            assert first.file_state == RunFileState.FAILED
+            assert first.file_failure_phase == FailurePhase.PREPROCESSING
+    finally:
+        if owned:
+            owner.release()
+    assert owner.acquire(blocking=False)
+    owner.release()
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_running_refresh_queries_and_commits_on_caller_thread(tmp_path, monkeypatch, remote):
+    from threading import get_ident
+    from kkrunner import MemoryRunStore
+    from kkrunner.targets import SshTarget, LocalTarget
+
+    target = SshTarget("cluster") if remote else LocalTarget()
+    manager = RunManager(MemoryRunStore())
+    client = ExecutionClient(SupervisedBackend, target=target)
+    use_test_client(manager, client)
+    record = manager.store.save(manager.new_record(
+        directory=tmp_path, target=target, backend=client.backend,
+    ))
+    record = save_snapshot(record, state=RunState.QUEUED,
+                           execution=record.execution.submitted("native"))
+    caller = get_ident()
+    queries = []
+    writes = []
+    update = manager.store.update
+
+    def query(self, operation, identities):
+        assert get_ident() == caller
+        assert operation.method == "status"
+        queries.append(identities)
+        return [{"state": "running"}]
+
+    def publish(*args, **kwargs):
+        assert get_ident() == caller
+        writes.append(True)
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(type(target), "call", query)
+    monkeypatch.setattr(manager.store, "update", publish)
+    monkeypatch.setattr("kkrunner.support.client_loop._client_loop",
+                        lambda *a, **k: pytest.fail("Running refresh needs no collection loop"))
+    first, second = manager.refresh((record, record))
+    assert first is second
+    assert first.state == RunState.RUNNING
+    assert queries == [["native"]]
+    assert writes

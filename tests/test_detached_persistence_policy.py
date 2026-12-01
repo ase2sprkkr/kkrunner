@@ -1,5 +1,8 @@
 """Behavioral regression coverage for orthogonal persistence and detachment."""
 
+from kkrunner import FilePlan
+from tests._helpers import create_native_run_parts
+
 import json
 import os
 from pathlib import Path
@@ -10,40 +13,38 @@ import time
 import pytest
 
 from kkrunner import ExecutionSpec, Run, RunManager, RunState, RunStore
-from kkrunner.client import ExecutionClient, SshTarget, StagingSpec
+from kkrunner.client import ExecutionClient, SshTarget
+from kkrunner.files import FileMapping
 from kkrunner.backends import SupervisedBackend
 from kkrunner.backends import DirectBackend
-from kkrunner.client.contracts import Operation
+from kkrunner.targets.contracts import Operation
 from kkrunner.targets.implementations.ssh.rpc import operation_command
-WORKER_SOURCE = operation_command(Operation.for_backend(DirectBackend, "stream"), framed="execute")[-1]
+WORKER_SOURCE = operation_command(Operation.for_backend(DirectBackend, "stream"), submitting=True)[-1]
 
 
-def test_explicit_and_contextual_persistence(tmp_path):
+def test_explicit_persistence(tmp_path):
     direct = ExecutionClient(DirectBackend)
-    spec = ExecutionSpec((sys.executable, "-c", "print(42)"), directory=str(tmp_path))
-    assert direct.create_run(spec).record is None
+    spec = ExecutionSpec((sys.executable, "-c", "print(42)"), file_plan=FilePlan(directory=str(tmp_path)))
+    assert direct.create_run(spec).record.store is None
 
     manager = RunManager(RunStore(tmp_path / "records"))
     tracked = direct.create_run(spec, tracked=manager)
     assert tracked.manager is manager
     assert tracked.record.execution.submission_key
     assert tracked.record.execution.backend_id is None
-    with RunManager.as_default(manager):
-        assert RunManager.get_default() is manager
-        assert direct.create_run(spec, tracked=True).manager is manager
-    assert RunManager.get_default() is not manager
 
     # A backend's natural recovery capability never forces tracked records.
     untracked_supervised = ExecutionClient(SupervisedBackend).create_run(spec, tracked=False)
-    assert untracked_supervised.record is None
-    assert untracked_supervised._job.execution._submission_request({})["submission_key"] is None
-    assert tracked._job.execution._submission_request({})["submission_key"] == tracked.record.execution.submission_key
+    assert untracked_supervised.record.store is None
+    assert untracked_supervised.record.execution.submission_key is None
+    assert not hasattr(untracked_supervised._binding, "_submission_key")
+    assert not hasattr(tracked._binding, "_submission_key")
 
 
 def test_tracked_direct_completes_without_recoverable_handle(tmp_path):
     spec = ExecutionSpec(
         (sys.executable, "-c", "print('hello')"),
-        directory=str(tmp_path), output_file="out.txt",
+        file_plan=FilePlan(directory=str(tmp_path), output_file="out.txt"),
     )
     manager = RunManager(RunStore(tmp_path / "records"))
     run = ExecutionClient(DirectBackend).create_run(spec, tracked=manager)
@@ -85,7 +86,7 @@ root, marker = sys.argv[1:]
 spec = ExecutionSpec(
     (sys.executable, "-c",
      "import pathlib,time; time.sleep(.6); pathlib.Path(%r).write_text('survived')" % marker),
-    directory=root, output_file=str(Path(root) / "stdout.txt"),
+    file_plan=FilePlan(directory=root, output_file=str(Path(root) / "stdout.txt")),
 )
 ExecutionClient(DirectBackend).create_run(spec, detached=True).submit()
 """
@@ -144,10 +145,12 @@ def test_direct_ssh_detached_waits_and_retrieves_declared_streams(tmp_path):
     spec = ExecutionSpec(
         (sys.executable, "-c",
          "import sys; print('out', flush=True); print('err', file=sys.stderr, flush=True)"),
+        file_plan=FilePlan(
         directory=str(local),
         output_file=str(local / "stdout.txt"),
         error_file=str(local / "stderr.txt"),
-        staging=StagingSpec(local_root=local, remote_root=remote),
+        mapping=FileMapping(local_root=local, remote_root=remote),
+    ),
     )
     run = ExecutionClient(DirectBackend, target=_LoopbackSshTransport()).create_run(spec, detached=True)
     result = run.run()
@@ -159,28 +162,22 @@ def test_direct_ssh_detached_waits_and_retrieves_declared_streams(tmp_path):
 
 
 def test_supervised_job_never_owns_client_manifest(tmp_path):
-    job, _ = ExecutionClient(SupervisedBackend).create_run_parts(
-        ExecutionSpec((sys.executable, "-c", "print('ok')"), directory=str(tmp_path)),
+    job, _ = create_native_run_parts(ExecutionClient(SupervisedBackend), 
+        ExecutionSpec((sys.executable, "-c", "print('ok')"), file_plan=FilePlan(directory=str(tmp_path))),
     )
     assert not hasattr(job, "set_manifest")
     assert not hasattr(job, "files")
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-@pytest.mark.parametrize("entrypoint", ["run", "run_async"])
-def test_single_submission_path_with_and_without_store(tmp_path, tracked, entrypoint):
+def test_single_submission_path_with_and_without_store(tmp_path, tracked):
     manager = RunManager(RunStore(tmp_path / "stored"))
     spec = ExecutionSpec(
         (sys.executable, "-c", "print('finished')"),
-        output_file=str(tmp_path / "out.txt"),
-        directory=str(tmp_path),
+        file_plan=FilePlan(output_file=str(tmp_path / "out.txt"), directory=str(tmp_path)),
     )
     run = ExecutionClient(DirectBackend).create_run(spec, tracked=manager if tracked else False)
-    if entrypoint == "run_async":
-        import asyncio
-        result = asyncio.run(run.run_async())
-    else:
-        result = run.run()
+    result = run.run()
     assert result.return_code == 0
     assert run.backend_id is not None
     assert run.state == RunState.FINISHED
@@ -188,16 +185,19 @@ def test_single_submission_path_with_and_without_store(tmp_path, tracked, entryp
     if tracked:
         assert manager.store.get(run.id).state == RunState.FINISHED
     else:
-        assert run.id is None
+        assert run.id == run.record.id
+        assert run.record.store is None
 
 
 def test_detached_local_delivers_named_output_on_request(tmp_path):
     spec = ExecutionSpec(
         (sys.executable, "-u", "-c",
          "import sys,time; print('first', flush=True); time.sleep(.15); print('second', file=sys.stderr, flush=True)"),
+        file_plan=FilePlan(
         directory=str(tmp_path),
         output_file=str(tmp_path / "out.txt"),
         error_file=str(tmp_path / "err.txt"),
+    ),
     )
     run = ExecutionClient(DirectBackend).create_run(spec, detached=True)
     received = []
@@ -220,7 +220,7 @@ def test_detached_direct_can_stop_observing_without_stopping_process(tmp_path, t
          "deadline=time.monotonic()+5; "
          "exec('while not gate.exists() and time.monotonic()<deadline: time.sleep(.02)'); "
          "pathlib.Path(%r).write_text('done')" % (str(gate), str(marker))),
-        directory=str(tmp_path), output_file=str(tmp_path / "out.txt"),
+        file_plan=FilePlan(directory=str(tmp_path), output_file=str(tmp_path / "out.txt")),
     )
     manager = RunManager(MemoryRunStore()) if tracked else False
     run = ExecutionClient(DirectBackend).create_run(spec, tracked=manager, detached=True)
@@ -231,14 +231,12 @@ def test_detached_direct_can_stop_observing_without_stopping_process(tmp_path, t
         future = pool.submit(run.run, on_submitted=lambda _: accepted.set())
         try:
             assert accepted.wait(5)
-            with pytest.raises(RuntimeError, match="Cannot close resources"):
-                run.close()
             run.stop_observation()
             assert future.result(timeout=5).return_code is None
         finally:
             run.stop_observation()
     try:
-        assert run.wait().return_code is None
+        assert run.result.return_code is None
         assert run.state == RunState.UNKNOWN
         if tracked:
             before = manager.store.get(run.id)
@@ -264,7 +262,7 @@ def test_attached_stops_listeners_but_drains_output(tmp_path, backend, monkeypat
          "gate=pathlib.Path(%r); deadline=time.monotonic()+5; "
          "exec('while not gate.exists() and time.monotonic()<deadline: time.sleep(.02)'); "
          "print('finished', flush=True)" % str(gate)),
-        directory=str(tmp_path), output_file=str(tmp_path / "out.txt"),
+        file_plan=FilePlan(directory=str(tmp_path), output_file=str(tmp_path / "out.txt")),
     )
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
     run = ExecutionClient(backend).create_run(spec, detached=False, tracked=False)
@@ -303,7 +301,7 @@ def test_local_direct_submit_survives_event_loop_and_gc(tmp_path):
          "deadline=time.monotonic()+10; "
          "exec('while not gate.exists() and time.monotonic()<deadline: time.sleep(.02)'); "
          "pathlib.Path('marker').touch()"),
-        directory=tmp_path, output_file="out", error_file="err",
+        file_plan=FilePlan(directory=tmp_path, output_file="out", error_file="err"),
     )
     run = ExecutionClient(DirectBackend).create_run(spec, detached=True)
     try:
@@ -389,8 +387,12 @@ def test_detached_direct_rejects_descriptorless_stdin_before_launch(tmp_path, op
 
     spec = ExecutionSpec(
         (sys.executable, "-c", "from pathlib import Path; Path('launched').touch()"),
-        directory=tmp_path, stdin=io.BytesIO(b"x" * (256 * 1024)),
-        output_file="out", error_file="err",
+        file_plan=FilePlan(
+        directory=tmp_path,
+        stdin=io.BytesIO(b"x" * (256 * 1024)),
+        output_file="out",
+        error_file="err",
+    ),
     )
     run = ExecutionClient(DirectBackend).create_run(spec, detached=True)
     with pytest.raises(SubmissionNotStarted, match="Detached stdin requires a file descriptor"):
@@ -405,7 +407,7 @@ def test_attached_direct_preserves_descriptorless_stdin(tmp_path):
     data = b"x" * (256 * 1024)
     spec = ExecutionSpec(
         (sys.executable, "-c", "import sys; print(len(sys.stdin.buffer.read()))"),
-        directory=tmp_path, stdin=io.BytesIO(data), output_file="out", error_file="err",
+        file_plan=FilePlan(directory=tmp_path, stdin=io.BytesIO(data), output_file="out", error_file="err"),
     )
     run = ExecutionClient(DirectBackend).create_run(spec, detached=False)
     assert run.run().return_code == 0
@@ -425,13 +427,13 @@ def test_detached_direct_accepts_named_open_files(tmp_path, operation):
         spec = ExecutionSpec(
             (sys.executable, "-c",
              "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); print('error', file=sys.stderr)"),
-            directory=tmp_path, stdin=stdin, output_file=out, error_file=err,
+            file_plan=FilePlan(directory=tmp_path, stdin=stdin, output_file=out, error_file=err),
         )
         run = ExecutionClient(DirectBackend).create_run(spec, detached=True)
         if operation == "submit":
             run.submit()
             assert out.closed and err.closed
-            asyncio.run(asyncio.wait_for(run.wait_async(), timeout=5))
+            asyncio.run(asyncio.wait_for(asyncio.to_thread(run.wait), timeout=5))
         else:
             assert run.run().return_code == 0
         assert run.state == RunState.FINISHED
@@ -457,14 +459,14 @@ def test_detached_direct_accepts_identity_of_already_exited_child(tmp_path, monk
 
     monkeypatch.setattr(subprocess, "Popen", launch)
     run = ExecutionClient(DirectBackend).create_run(
-        ExecutionSpec((sys.executable, "-c", "pass"), directory=tmp_path),
+        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
         detached=True,
     )
     try:
         run.submit()
         assert len(children) == 1
         assert run.backend_id.startswith("direct:")
-        asyncio.run(asyncio.wait_for(run.wait_async(), timeout=5))
+        asyncio.run(asyncio.wait_for(asyncio.to_thread(run.wait), timeout=5))
         assert run.state == RunState.FINISHED
     finally:
         for child in children:
@@ -483,7 +485,7 @@ def test_detached_direct_cancel_during_acceptance_preserves_native_outcome(tmp_p
         run = ExecutionClient(DirectBackend).create_run(
             ExecutionSpec(
                 (sys.executable, "-c", "import time; time.sleep(20)"),
-                directory=tmp_path,
+                file_plan=FilePlan(directory=tmp_path),
             ),
             detached=True,
         )
@@ -493,18 +495,18 @@ def test_detached_direct_cancel_during_acceptance_preserves_native_outcome(tmp_p
                 requests.append(current.cancel())
 
             if operation == "submit":
-                await asyncio.wait_for(run.submit_async(on_submitted=accepted), 5)
-                result = await asyncio.wait_for(run.wait_async(), 5)
+                await asyncio.wait_for(asyncio.to_thread(run.submit, on_submitted=accepted), 5)
+                result = await asyncio.wait_for(asyncio.to_thread(run.wait), 5)
             else:
-                result = await asyncio.wait_for(run.run_async(on_submitted=accepted), 5)
+                result = await asyncio.wait_for(asyncio.to_thread(run.run, on_submitted=accepted), 5)
             assert len(requests) == 1
-            reply = await asyncio.wait_for(asyncio.wrap_future(requests[0]), 5)
+            reply = requests[0]
             assert reply.state == RunState.CANCELLED
             assert run.state == RunState.CANCELLED
             assert result.return_code == reply.return_code
         finally:
             if (sys.platform.startswith("linux") and run.backend_id is not None
-                    and DirectBackend.status(run.backend_id)["state"] == "running"):
+                    and DirectBackend.status([run.backend_id])[0]["state"] == "running"):
                 await asyncio.to_thread(DirectBackend.cancel, run.backend_id)
             run.close()
 

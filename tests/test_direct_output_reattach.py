@@ -1,5 +1,8 @@
 """Direct attachments follow saved output without re-submitting a computation."""
 
+from tests._helpers import open_native_run_parts
+from kkrunner.files import OutputDeclarations
+
 import asyncio
 import subprocess
 import sys
@@ -9,7 +12,7 @@ import pytest
 from kkrunner.backends import DirectBackend
 from kkrunner.backends.config import BackendConfig
 from kkrunner.client import ExecutionClient, LocalTarget, SshTarget
-from kkrunner.client.contracts import JobAttachment, Operation
+from kkrunner.targets.contracts import Operation
 from kkrunner.files import FileEntry, FileManifest
 from kkrunner.runs import ExecutionMetadata, WorkingDirectory
 
@@ -35,24 +38,24 @@ def test_direct_output_attachment_does_not_submit(tmp_path):
     output = tmp_path / "output.txt"
     output.write_text("existing")
     endpoint = ExecutionClient(DirectBackend)
-    attachment = JobAttachment(
-        ExecutionMetadata(
-            LocalTarget(), WorkingDirectory(str(tmp_path)),
-            backend=BackendConfig("direct"), backend_id="legacy-opaque-id",
-        ),
-        FileManifest(stdout=FileEntry(local_path=str(output))),
+    execution = ExecutionMetadata(
+        LocalTarget(), WorkingDirectory(str(tmp_path)),
+        backend=BackendConfig("direct"), backend_id="legacy-opaque-id",
     )
-    part_job, part_files = endpoint.open_run_parts(attachment)
-    try:
-        assert part_job.backend_id == "legacy-opaque-id"
-        assert part_job.spec.argv is None
-        assert part_files.spec.output_file == str(output)
-        part_job.configure_observation(**part_files.observation())
-        status = asyncio.run(asyncio.wait_for(part_job.wait_async(), timeout=3))
-        assert status.state.value == "unknown"
-        assert "identity" in status.message
-    finally:
-        part_files.close()
+    files = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output))))
+    run = open_native_run_parts(endpoint, execution, files)
+    assert run.backend_id == "legacy-opaque-id"
+    assert not hasattr(run, "_file_session")
+    assert run.files == files
+    options = run._configure_observation()
+    assert options["stdout_path"] == str(output)
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(run._execute_native, follow_options=options).result(timeout=3)
+    record = run.record
+    assert record.state.value == "unknown"
+    assert "identity" in record.message
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux process identity")
@@ -153,6 +156,10 @@ def test_unverifiable_direct_identity_ends_observation(tmp_path, remote):
         Operation.for_backend(DirectBackend, "follow"), "legacy-opaque-id",
         lambda *_: None, stdout_path=str(tmp_path / "out"), poll_interval=0.05,
     ), timeout=3))
+    status = asyncio.run(transport.call_async(
+        Operation.for_backend(DirectBackend, "status"), "legacy-opaque-id",
+    ))
+    assert result == status
     assert result["state"] == "unknown"
     assert result["return_code"] is None
     assert "identity" in result["error"]

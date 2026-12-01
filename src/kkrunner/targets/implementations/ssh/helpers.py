@@ -1,6 +1,5 @@
 """Create source-portable import-only wrappers for managed backend operations."""
 
-import inspect
 from functools import lru_cache
 from kkrunner.support.decorators import portable
 
@@ -11,13 +10,11 @@ def _imported_method(backend, method):
     module, name = backend.__module__, backend.__name__
     if not all(part.isidentifier() for part in module.split(".")):
         raise ValueError("Backend module is not importable")
-    asynchronous = inspect.iscoroutinefunction(getattr(backend, method))
-    prefix = "async " if asynchronous else ""
-    awaiting = "await " if asynchronous else ""
+    # The framed bootstrap awaits asynchronous observation operations directly.
     source = (
-        f"{prefix}def {method}(*args, **kwargs):\n"
+        f"def {method}(*args, **kwargs):\n"
         f"    from {module} import {name}\n"
-        f"    return {awaiting}{name}.{method}(*args, **kwargs)\n"
+        f"    return {name}.{method}(*args, **kwargs)\n"
     )
     namespace = {"__name__": module}
     exec(compile(source, f"<{name}.{method} SSH helper>", "exec"), namespace)
@@ -29,9 +26,7 @@ def _imported_method(backend, method):
 
 def ssh_function(operation):
     """Deliver the operation itself if portable, otherwise import its backend."""
-    if operation.function is not None:
-        return operation.function
-    function = getattr(operation.backend, operation.method)
-    if getattr(function, "__kkrunner_portable__", False):
+    function = operation.resolve()
+    if operation.backend is None or getattr(function, "__kkrunner_portable__", False):
         return function
     return _imported_method(operation.backend, operation.method)

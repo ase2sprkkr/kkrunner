@@ -5,13 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
-from kkrunner.targets import Target, require_persistable_target, target_from_dict
+from kkrunner.targets import Target, target_from_dict
 from kkrunner.backends.config import BackendConfig
 
 
 @dataclass(frozen=True)
 class WorkingDirectory:
-    """Local working directory and its optional target-side counterpart."""
+    """Absolute local working directory and its optional target-side counterpart."""
 
     local: str
     remote: Optional[str] = None
@@ -19,7 +19,7 @@ class WorkingDirectory:
     def __post_init__(self):
         import os
 
-        object.__setattr__(self, "local", os.fspath(self.local))
+        object.__setattr__(self, "local", os.path.abspath(self.local))
         if self.remote is not None:
             object.__setattr__(self, "remote", os.fspath(self.remote))
 
@@ -42,13 +42,8 @@ class ExecutionMetadata:
     backend: BackendConfig = field(default_factory=BackendConfig)
 
     def __post_init__(self):
-        if isinstance(self.target, dict):
-            object.__setattr__(self, "target", target_from_dict(self.target))
-        if isinstance(self.directory, dict):
-            object.__setattr__(self, "directory", WorkingDirectory(**self.directory))
-        require_persistable_target(self.target)
-        if isinstance(self.backend, dict):
-            object.__setattr__(self, "backend", BackendConfig(**self.backend))
+        if not isinstance(self.target, Target):
+            raise TypeError("ExecutionMetadata.target must be a Target")
         if not isinstance(self.backend, BackendConfig):
             raise TypeError("ExecutionMetadata.backend must be a BackendConfig")
         if not isinstance(self.directory, WorkingDirectory):
@@ -62,12 +57,29 @@ class ExecutionMetadata:
                 raise ValueError("backend_id cannot be empty")
             object.__setattr__(self, "backend_id", identifier)
 
+    @classmethod
+    def from_dict(cls, data):
+        """Decode the execution metadata in the current history schema."""
+        if not isinstance(data, dict):
+            raise TypeError("Execution metadata must be a JSON object")
+        data = dict(data)
+        transport = data.pop("transport")
+        if not isinstance(transport, dict):
+            raise TypeError("Execution transport must be a JSON object")
+        return cls(
+            target=target_from_dict(transport),
+            directory=WorkingDirectory(**data.pop("directory")),
+            backend=BackendConfig(**data.pop("backend", {})),
+            **data,
+        )
+
     def submitted(self, backend_id: str):
         """Return metadata bound to its immutable backend identity."""
-        submitted = replace(self, backend_id=backend_id)
-        if self.backend_id is not None and self.backend_id != submitted.backend_id:
+        if self.backend_id is None:
+            return replace(self, backend_id=backend_id)
+        if backend_id is None or str(backend_id) != self.backend_id:
             raise ValueError("Cannot replace an assigned backend identity")
-        return submitted
+        return self
 
     @property
     def available(self):

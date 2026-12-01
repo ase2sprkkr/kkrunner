@@ -1,90 +1,87 @@
 """Durable completion and retry ownership without application result readers."""
 
+from kkrunner.files import InputFiles, OutputDeclarations
+from kkrunner import FilePlan
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from kkrunner import RunFileState
-from kkrunner.runs import RunStatus
+from ._helpers import save_snapshot, NativeBinding
+
+from kkrunner.files.availability import capture_result_files
+from kkrunner import ProcessingPending, RunFileState
+from kkrunner.execution import ExecutionStatus
 from kkrunner import ExecutionOutcome, RunState, RunStore
 from kkrunner.runs import FailurePhase
 from kkrunner.client import ExecutionClient
 from kkrunner.backends import SupervisedBackend
-from kkrunner.backends.contracts import JobStatus
+from kkrunner.execution import ExecutionStatus
 from kkrunner import ExecutionSpec
 from kkrunner.runs.manager import RunManager
 
+class _RawRunner(NativeBinding):
+    can_stop_observation = True
 
-class _RawRunner:
     def __init__(self):
+        super().__init__()
         self.state = RunState.NEW
-        self.backend_id = None
         self.result = ExecutionOutcome(return_code=0)
         self.exception = None
         self.failure_phase = None
         self.failure_message = None
-        self.output_error = None
+
 
     @property
     def return_code(self):
         return self.result.return_code
 
-    @property
-    def requires_stream_retrieval(self):
-        return False
-
     def configure_detached(self, detached):
         pass
 
-    def configure_submission(self, request, **observation):
+    def configure_observation(self, **observation):
         pass
 
-    def status(self):
-        return JobStatus(self.state, return_code=self.return_code)
+    def status(self, backend_id):
+        return ExecutionStatus(self.state, return_code=self.return_code)
 
-    async def run_async(self, *, on_submitted=None):
-        self.backend_id = "job-1"
+    def submit(self, request, on_output, **options):
         self.state = RunState.FINISHED
-        if on_submitted is not None:
-            await on_submitted()
-        return self.status()
+        return "job-1", self.status("job-1"), None
 
-    async def wait_async(self):
-        return self.status()
+    async def _observe(self, backend_id, on_output, **options):
+        return self.status(backend_id), None
 
-    def cancel(self):
+    async def cancel(self, backend_id):
         self.state = RunState.CANCELLED
+        return self.status(backend_id)
 
-    def add_output_listener(self, callback):
-        pass
-
-    def add_output_error_listener(self, callback):
-        pass
-
+    def close(self):
+        return None, None
 
 class _Executor(ExecutionClient):
     def __init__(self):
         super().__init__(SupervisedBackend)
 
-    async def acknowledge_submission_async(self, record):
+    def acknowledge_submission(self, record):
         pass
 
-    async def acknowledge_async(self, record):
+    def acknowledge(self, record):
         pass
 
-    def create_run_parts(self, spec, *, submission_key=None):
+    def create_run(self, spec, **kwargs):
+        run = super().create_run(spec, **kwargs)
         self.runner = _RawRunner()
         self.runner.spec = spec
-        return self.runner, self.file_session(spec)
-
+        run._binding = self.runner
+        return run
 
 def test_finished_run_is_persisted_before_callback(tmp_path):
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
     finished = Event()
     run = _Executor().create_run(
-        ExecutionSpec(argv=("unused",), directory=str(tmp_path)), tracked=manager,
+        ExecutionSpec(argv=("unused",), file_plan=FilePlan(directory=str(tmp_path))), tracked=manager,
         process_result=lambda outcome: outcome,
         callback=lambda result: finished.set(),
         metadata={"example": {"task": "DOS".upper()}},
@@ -95,7 +92,6 @@ def test_finished_run_is_persisted_before_callback(tmp_path):
     assert record.state == RunState.FINISHED
     assert record.finished_at is not None
 
-
 def test_result_processor_failure_is_postprocessing_failure(tmp_path):
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
@@ -105,7 +101,7 @@ def test_result_processor_failure_is_postprocessing_failure(tmp_path):
         raise ValueError("result parsing failed")
 
     run = executor.create_run(
-        ExecutionSpec(argv=("unused",), directory=str(tmp_path)), tracked=manager,
+        ExecutionSpec(argv=("unused",), file_plan=FilePlan(directory=str(tmp_path))), tracked=manager,
         process_result=fail,
         metadata={"example": {"task": "DOS".upper()}},
     )
@@ -118,10 +114,8 @@ def test_result_processor_failure_is_postprocessing_failure(tmp_path):
     assert record.file_message == "result parsing failed"
     assert record.finished_at is not None
 
-
-
 @pytest.mark.parametrize("processor", [None, 42])
-def test_retry_without_processor_preserves_failed_result(tmp_path, processor):
+def test_retry_without_processor_preserves_failed_result(tmp_path, processor, monkeypatch):
     from kkrunner.files import FileEntry, FileManifest
 
     manager = RunManager(RunStore(tmp_path / "runs"))
@@ -129,23 +123,33 @@ def test_retry_without_processor_preserves_failed_result(tmp_path, processor):
     output.write_text("result")
     record = manager.store.save(manager.new_record(
         directory=tmp_path, processing_required=True,
-        files=FileManifest(stdout=FileEntry(str(output))),
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output)))),
     ))
-    failed = manager.complete(
-        record, state=RunState.FINISHED, return_code=0,
+    failed = save_snapshot(
+        record,
+        state=RunState.FINISHED,
+        return_code=0,
         file_state=RunFileState.FAILED,
         file_failure_phase=FailurePhase.POSTPROCESSING,
-        file_message="original parser error", artifacts_available=True,
+        file_message="original parser error",
         execution=record.execution.submitted("native"),
+        files=capture_result_files(record.files),
     )
     with pytest.raises(TypeError, match="callable result processor"):
         manager.retry_postprocessing(failed, processor)
     assert manager.store.get(failed.id) == failed
     assert not manager.store.runs(active=True)
+    def unexpected_loop(*args, **kwargs):
+        pytest.fail("Local postprocessing retry must not start an event loop")
+
+    monkeypatch.setattr("kkrunner.runs.manager.run_on_client_loop_sync", unexpected_loop)
     assert manager.retry_postprocessing(failed, lambda outcome: "parsed") == "parsed"
+    completed = manager.store.get(failed.id)
+    assert completed.file_state == RunFileState.POSTPROCESSED
+    assert completed.file_failure_phase is None
+    assert completed.file_message is None
 
-
-@pytest.mark.parametrize("during_retry", ["finished", "failed", "refreshed"])
+@pytest.mark.parametrize("during_retry", ["failed", "refreshed"])
 def test_retry_does_not_overwrite_concurrent_record_update(tmp_path, during_retry):
     from kkrunner.files import FileEntry, FileManifest
 
@@ -154,33 +158,29 @@ def test_retry_does_not_overwrite_concurrent_record_update(tmp_path, during_retr
     output.write_text("saved data")
     record = manager.store.save(manager.new_record(
         directory=tmp_path,
-        files=FileManifest(stdout=FileEntry(local_path=str(output))),
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output)))),
         metadata={"example": {"task": "DOS".upper()}},
         processing_required=True,
     ))
-    record = manager.transition(
+    record = save_snapshot(
         record, state=RunState.RUNNING, execution=record.execution.submitted("existing-backend")
     )
-    failed = manager.complete(
+    failed = save_snapshot(
         record,
         state=RunState.FINISHED,
         return_code=0,
         file_state=RunFileState.FAILED,
         file_failure_phase=FailurePhase.POSTPROCESSING,
-        artifacts_available=True,
+        files=capture_result_files(record.files),
     )
 
     def concurrent_change(outcome):
         current = manager.store.get(failed.id)
         if during_retry == "refreshed":
-            manager.update(current, RunStatus(RunState.FAILED, return_code=7))
+            current.update_native(ExecutionStatus(RunState.FAILED, return_code=7))
         else:
             with pytest.raises(RuntimeError, match="live client"):
-                manager.complete(
-                    current, state=RunState.FINISHED,
-                    file_state=RunFileState.POSTPROCESSED if during_retry == "finished" else RunFileState.FAILED,
-                    return_code=0,
-                )
+                manager.mark_failed(current)
         return outcome
 
     # A competing observer cannot replace the processing owner's state,
@@ -190,7 +190,6 @@ def test_retry_does_not_overwrite_concurrent_record_update(tmp_path, during_retr
     assert latest.state == RunState.FINISHED
     assert latest.message is None
 
-
 def test_retry_exception_does_not_overwrite_concurrent_completion(tmp_path):
     from kkrunner.files import FileEntry, FileManifest
 
@@ -199,28 +198,25 @@ def test_retry_exception_does_not_overwrite_concurrent_completion(tmp_path):
     output.write_text("saved data")
     record = manager.store.save(manager.new_record(
         directory=tmp_path,
-        files=FileManifest(stdout=FileEntry(local_path=str(output))),
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output)))),
         metadata={"example": {"task": "DOS".upper()}},
         processing_required=True,
     ))
-    record = manager.transition(
+    record = save_snapshot(
         record, state=RunState.RUNNING, execution=record.execution.submitted("existing-backend")
     )
-    failed = manager.complete(
+    failed = save_snapshot(
         record,
         state=RunState.FINISHED,
         return_code=0,
         file_state=RunFileState.FAILED,
         file_failure_phase=FailurePhase.POSTPROCESSING,
-        artifacts_available=True,
+        files=capture_result_files(record.files),
     )
 
     def interrupted(outcome):
-        with pytest.raises(RuntimeError, match="live client"):
-            manager.complete(
-                manager.store.get(failed.id), state=RunState.FINISHED, return_code=0,
-                file_state=RunFileState.POSTPROCESSED,
-            )
+        with pytest.raises(RuntimeError, match="Another client owns postprocessing"):
+            manager.retry_postprocessing(failed.id, lambda _: "competing result")
         raise ValueError("parser error")
 
     with pytest.raises(ValueError, match="parser error"):
@@ -230,7 +226,6 @@ def test_retry_exception_does_not_overwrite_concurrent_completion(tmp_path):
     assert current.file_state == RunFileState.FAILED
     assert current.file_failure_phase == FailurePhase.POSTPROCESSING
     assert current.file_message == "parser error"
-
 
 @pytest.mark.parametrize("input_change", ("overwritten", "missing"))
 def test_postprocessing_retry_accepts_unchanged_output_with_stale_input(tmp_path, input_change):
@@ -245,26 +240,26 @@ def test_postprocessing_retry_accepts_unchanged_output_with_stale_input(tmp_path
     record = manager.store.save(manager.new_record(
         directory=tmp_path,
         files=FileManifest(
-            inputs=(FileEntry(local_path=str(source)),), stdout=FileEntry(local_path=str(output)),
-            input_versions=(FileVersion.capture(source),),
+            inputs=InputFiles((FileEntry(local_path=str(source), version=FileVersion.capture(source)),)),
+            outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output))),
         ),
         metadata={"example": {"task": "DOS".upper()}},
         processing_required=True,
     ))
-    prepared = manager.transition(
+    prepared = save_snapshot(
         record, state=RunState.RUNNING, execution=record.execution.submitted("existing-backend")
     )
     if input_change == "missing":
         source.unlink()
     else:
         source.write_bytes(b"changed input")
-    failed = manager.complete(
+    failed = save_snapshot(
         prepared,
         state=RunState.FINISHED,
         return_code=0,
         file_state=RunFileState.FAILED,
         file_failure_phase=FailurePhase.POSTPROCESSING,
-        artifacts_available=True,
+        files=capture_result_files(prepared.files),
     )
     assert failed.files.output_versions
     assert failed.files.input_versions == record.files.input_versions
@@ -284,7 +279,6 @@ def test_postprocessing_retry_accepts_unchanged_output_with_stale_input(tmp_path
     assert current.state is RunState.FINISHED
     assert current.files == failed.files
 
-
 def test_historical_retry_releases_global_locks_before_file_validation(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from kkrunner import MemoryRunStore
@@ -296,13 +290,16 @@ def test_historical_retry_releases_global_locks_before_file_validation(tmp_path,
     other = RunManager(memory, conflict_stores=(disk,))
     output = tmp_path / "result.out"
     output.write_text("saved result")
-    manifest = FileManifest(stdout=FileEntry(str(output)))
+    manifest = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output))))
     record = manager.store.save(manager.new_record(directory=tmp_path, files=manifest, processing_required=True))
-    failed = manager.complete(
-        record, state=RunState.FINISHED, return_code=0,
+    failed = save_snapshot(
+        record,
+        state=RunState.FINISHED,
+        return_code=0,
         file_state=RunFileState.FAILED,
-        file_failure_phase=FailurePhase.POSTPROCESSING, artifacts_available=True,
+        file_failure_phase=FailurePhase.POSTPROCESSING,
         execution=record.execution.submitted("original"),
+        files=capture_result_files(record.files),
     )
 
     validating, release = Event(), Event()
@@ -318,7 +315,7 @@ def test_historical_retry_releases_global_locks_before_file_validation(tmp_path,
 
     def reserve_other():
         unrelated = other.new_record(directory=tmp_path, files=FileManifest(
-            stdout=FileEntry(str(tmp_path / "unrelated.out")),
+            outputs=OutputDeclarations(stdout=FileEntry(str(tmp_path / "unrelated.out"))),
         ))
         assert other.reserve(unrelated).state == RunState.SUBMITTING
         competing = other.new_record(directory=tmp_path, files=manifest)
@@ -335,34 +332,6 @@ def test_historical_retry_releases_global_locks_before_file_validation(tmp_path,
             release.set()
         assert future.result(timeout=5) == "parsed"
     assert disk.get(record.id).state == RunState.FINISHED
-
-
-def test_retry_cannot_commit_success_after_last_moment_artifact_failure(tmp_path, monkeypatch):
-    from kkrunner.files import FileEntry, FileManifest, ArtifactAvailabilityState
-
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    output = tmp_path / "out"
-    output.write_text("answer")
-    record = manager.complete(manager.store.save(manager.new_record(directory=tmp_path, processing_required=True,
-        files=FileManifest(stdout=FileEntry(str(output))))),
-        state=RunState.FINISHED, return_code=0, artifacts_available=True)
-    transition = manager._commit
-
-    def change_before_commit(record, **kwargs):
-        if kwargs.get("file_state") == RunFileState.POSTPROCESSED:
-            manager.update_artifact_availability(
-                record, output, ArtifactAvailabilityState.FAILED, "late artifact failure",
-            )
-        return transition(record, **kwargs)
-
-    monkeypatch.setattr(manager, "_commit", change_before_commit)
-    with pytest.raises(OSError, match="late artifact failure"):
-        manager.retry_postprocessing(record, lambda outcome: "parsed")
-    saved = manager.store.get(record.id)
-    assert saved.state == RunState.FINISHED
-    assert saved.file_state == RunFileState.FAILED
-    assert saved.file_failure_phase == FailurePhase.POSTPROCESSING
-
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_processing_reservation_protects_reads_not_original_producer(tmp_path, shared):
@@ -381,22 +350,23 @@ def test_processing_reservation_protects_reads_not_original_producer(tmp_path, s
     output = original_root / "part-one.dat"
     output.write_text("answer")
     manifest = FileManifest(
-        outputs=(FileEntry(original_root / "part-*.dat", "/work/part-*.dat"),),
+        outputs=OutputDeclarations((
+            FileEntry(output, "/work/part-one.dat", "available"),
+        )),
         mapping=FileMapping(original_root, "/work", shared_filesystem=shared),
+
     )
-    manifest = manifest.with_file_availability(
-        output, "available", remote_path="/work/part-one.dat",
-        source_pattern=str(original_root / "part-*.dat"),
-    )
-    manifest = manifest.with_file_availability(original_root / "part-*.dat", "available")
-    manifest = replace(manifest, remote_patterns_resolved=True)
     record = manager.store.save(manager.new_record(
         directory=original_root, remote_directory="/work", target=target,
         processing_required=True, files=manifest,
     ))
-    failed = manager.complete(
-        record, state=RunState.FINISHED, return_code=0, artifacts_available=True,
-        file_state=RunFileState.FAILED, file_failure_phase=FailurePhase.POSTPROCESSING,
+    failed = save_snapshot(
+        record,
+        state=RunState.FINISHED,
+        return_code=0,
+        file_state=RunFileState.FAILED,
+        file_failure_phase=FailurePhase.POSTPROCESSING,
+        files=capture_result_files(record.files),
     )
     assert failed.files.output_versions[0].path == output
 
@@ -406,7 +376,7 @@ def test_processing_reservation_protects_reads_not_original_producer(tmp_path, s
     remote_writer = peer.new_record(
         directory=other_root, remote_directory="/work", target=target,
         files=FileManifest(
-            outputs=(FileEntry(other_root / output.name, "/work/part-one.dat"),),
+            outputs=OutputDeclarations((FileEntry(other_root / output.name, "/work/part-one.dat"),)),
             mapping=FileMapping(other_root, "/work", shared_filesystem=shared),
         ),
     )
@@ -422,7 +392,7 @@ def test_processing_reservation_protects_reads_not_original_producer(tmp_path, s
         ))
         peer.reserve(reader)
         writer = peer.new_record(directory=original_root, files=FileManifest(
-            outputs=(FileEntry(output),),
+            outputs=OutputDeclarations((FileEntry(output),)),
         ))
         with pytest.raises(DuplicateSubmissionError):
             peer.reserve(writer)
@@ -432,9 +402,142 @@ def test_processing_reservation_protects_reads_not_original_producer(tmp_path, s
         # A local wildcard declaration no longer reserves files that were
         # never collected for this run.
         peer.reserve(peer.new_record(directory=original_root, files=FileManifest(
-            outputs=(FileEntry(original_root / "part-later.dat"),),
+            outputs=OutputDeclarations((FileEntry(original_root / "part-later.dat"),)),
         )))
         return output.read_text()
 
     assert manager.retry_postprocessing(failed, process) == "answer"
     assert manager.store.get(failed.id).file_state == RunFileState.POSTPROCESSED
+
+def test_owned_processing_uses_collected_manifest_and_preserves_project_reassignment(tmp_path, monkeypatch):
+    from kkrunner.files import FileEntry, FileManifest
+
+    store = RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    output = tmp_path / "out"
+    output.write_text("result")
+    record = store.save(manager.new_record(
+        directory=tmp_path, processing_required=True,
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output)))),
+    ))
+    with store.observation_lock(record):
+        ready = save_snapshot(
+            record, state=RunState.FINISHED, return_code=0,
+            file_state=RunFileState.READY, files=capture_result_files(record.files),
+        )
+        # Project assignment can change independently of file ownership.
+        store.reassign_project(ready.id, "new-project", expected_project_id=None)
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "get", lambda *args: pytest.fail("Redundant history lookup"))
+            from kkrunner.runs.processing import begin_processing
+            claimed = begin_processing(ready)
+        assert claimed.file_state == RunFileState.POSTPROCESSING
+        assert claimed.files == ready.files
+        assert claimed.project_id == "new-project"
+        assert store.get(ready.id) == claimed
+
+
+@pytest.mark.parametrize("error_type", [ValueError, ProcessingPending])
+def test_claimed_processor_exception_has_same_completion_on_live_run_and_retry(tmp_path, error_type):
+    from kkrunner.backends import DirectBackend
+
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    error = error_type("processor failed after claim")
+    attempts = []
+
+    def fail(outcome):
+        current = manager.store.get(run.id)
+        assert current.file_state == RunFileState.POSTPROCESSING
+        assert current.files.captured_at is not None
+        attempts.append(current.files)
+        raise error
+
+    run = ExecutionClient(DirectBackend).create_run(
+        ExecutionSpec(("true",), file_plan=FilePlan(directory=tmp_path)),
+        tracked=manager, process_result=fail,
+    )
+    for attempt in (run.run, lambda: manager.retry_postprocessing(run.id, fail)):
+        with pytest.raises(error_type) as caught:
+            attempt()
+        assert caught.value is error
+        saved = manager.store.get(run.id)
+        assert saved.state == RunState.FINISHED
+        assert saved.file_state == RunFileState.FAILED
+        assert saved.file_failure_phase == FailurePhase.POSTPROCESSING
+        assert saved.file_message == str(error)
+        assert saved.finished_at is not None
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert manager.retry_postprocessing(run.id, lambda outcome: None) is None
+    assert manager.store.get(run.id).file_state == RunFileState.POSTPROCESSED
+
+
+@pytest.mark.parametrize("file_state", [RunFileState.READY, RunFileState.POSTPROCESSING])
+def test_owned_processing_retry_needs_no_async_runtime(tmp_path, monkeypatch, file_state):
+    from kkrunner.files import FileEntry, FileManifest
+    from kkrunner.runs import manager as manager_module
+
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    output = tmp_path / "out"
+    output.write_text("result")
+    record = manager.store.save(manager.new_record(
+        directory=tmp_path, processing_required=True,
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output)))),
+    ))
+    ready = save_snapshot(
+        record, state=RunState.FINISHED, return_code=0, file_state=file_state,
+        files=capture_result_files(record.files),
+    )
+
+    def forbid(*args, **kwargs):
+        pytest.fail("A locally reserved processing retry requires no event loop")
+
+    monkeypatch.setattr(manager_module, "run_coro_sync", forbid)
+    monkeypatch.setattr(manager_module, "run_on_client_loop_sync", forbid)
+    assert manager.retry_postprocessing(ready, lambda outcome: output.read_text()) == "result"
+    assert manager.store.get(ready.id).file_state == RunFileState.POSTPROCESSED
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_interrupted_retry_claim_restores_failed_processing(tmp_path, monkeypatch, committed):
+    from kkrunner.files import FileEntry, FileManifest
+
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    output = tmp_path / "out"
+    output.write_text("result")
+    record = manager.store.save(manager.new_record(
+        directory=tmp_path, processing_required=True,
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output)))),
+    ))
+    failed = save_snapshot(
+        record, state=RunState.FINISHED, return_code=0,
+        file_state=RunFileState.FAILED, file_failure_phase=FailurePhase.POSTPROCESSING,
+        file_message="original error", files=capture_result_files(record.files),
+    )
+    dispatch = manager._reserve_sync
+    decode = manager.store._decode
+    rollback_reads = []
+
+    def counted(path):
+        rollback_reads.append(path)
+        return decode(path)
+
+    def interrupt(*args, **kwargs):
+        if committed:
+            claimed = dispatch(*args, **kwargs)
+            assert claimed.file_state == RunFileState.POSTPROCESSING
+        # Count only reads after the interrupted claim, not initial acquisition.
+        monkeypatch.setattr(manager.store, "_decode", counted)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(manager, "_reserve_sync", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        manager.retry_postprocessing(failed, lambda _: pytest.fail("processor started"))
+    assert len(rollback_reads) == 1
+    restored = manager.store.get(failed.id)
+    if not committed:
+        assert restored == failed
+    assert restored.file_state == failed.file_state
+    assert restored.file_failure_phase == failed.file_failure_phase
+    assert restored.file_message == failed.file_message
+    assert restored.finished_at == failed.finished_at
+    assert not restored.is_active

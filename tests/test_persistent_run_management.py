@@ -1,16 +1,18 @@
 """Durable persistent job management after client GUI restart."""
+
 from dataclasses import replace
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
+
+from ._helpers import save_snapshot
 
 from kkrunner import RunFileState
 from kkrunner import RunManager, RunState, RunStore
 from kkrunner.backends import BackendConfig
-from kkrunner.backends.contracts import BackendCapability, UnsupportedCapability
+from kkrunner.backends.contracts import UnsupportedCapability
 from kkrunner.client import ExecutionClient, LocalTarget
-from kkrunner.runs import ActiveRunDeletionError, RunStatus
+from kkrunner.runs import ActiveRunDeletionError
+from kkrunner.execution import ExecutionStatus
 
 
 def stored(manager, directory, *, state=RunState.UNKNOWN, backend="kkrunner"):
@@ -18,116 +20,70 @@ def stored(manager, directory, *, state=RunState.UNKNOWN, backend="kkrunner"):
         directory=directory, backend=BackendConfig(backend),
         target=LocalTarget(), metadata={"test": {"task": "SCF"}},
     ))
-    return manager.transition(
+    return save_snapshot(
         record, state=state, file_state=RunFileState.DONE if state.is_terminal else RunFileState.WAITING,
         execution=record.execution.submitted("opaque-42"),
     )
 
 
-def test_cancel_unknown_preserves_running_reply(tmp_path, monkeypatch):
+@pytest.mark.parametrize("state", [RunState.RUNNING, RunState.CANCELLED])
+def test_cancel_unknown_preserves_native_reply_without_client(tmp_path, monkeypatch, state):
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = stored(manager, tmp_path)
     seen = []
-    client = SimpleNamespace(
-        backend=SimpleNamespace(supports={BackendCapability.CANCEL}),
-        acknowledge_submission_async=AsyncMock(return_value=False),
-        acknowledge_async=AsyncMock(return_value=False),
-        cancel_async=AsyncMock(side_effect=lambda attachment: seen.append(attachment) or RunStatus(
-            RunState.RUNNING, backend_id="opaque-42",
-        )),
-    )
-    monkeypatch.setattr(manager, "client_for", lambda _record: client)
+
+    def invoke(target, operation, identity):
+        seen.append((target, operation.method, identity))
+        return {"state": state.value, "return_code": None}
+
+    monkeypatch.setattr(LocalTarget, "call", invoke)
+    monkeypatch.setattr(manager, "client_for", lambda _: pytest.fail("No client is needed"))
     latest = manager.cancel(record.id)
-    assert seen[0].execution.backend_id == "opaque-42"
-    assert latest.state == RunState.RUNNING
-    assert manager.store.get(record.id).state == RunState.RUNNING
-
-
-def test_cancel_unknown_accepts_confirmed_terminal_reply(tmp_path, monkeypatch):
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    record = stored(manager, tmp_path)
-    monkeypatch.setattr(manager, "client_for", lambda _record: SimpleNamespace(
-        backend=SimpleNamespace(supports={BackendCapability.CANCEL}),
-        acknowledge_submission_async=AsyncMock(return_value=False),
-        acknowledge_async=AsyncMock(return_value=False),
-        cancel_async=AsyncMock(return_value=RunStatus(
-            RunState.CANCELLED, backend_id="opaque-42",
-        )),
-    ))
-    assert manager.cancel(record.id).state == RunState.CANCELLED
-    assert manager.store.get(record.id).state == RunState.CANCELLED
-
-
-def test_cancel_async_uses_callers_loop_and_persists_backend_reply(tmp_path, monkeypatch):
-    import asyncio
-
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    client = ExecutionClient("kkrunner")
-    manager.register_client(client)
-    record = stored(manager, tmp_path)
-    operations = []
-
-    async def exercise():
-        loop = asyncio.get_running_loop()
-
-        async def invoke(name, identity):
-            assert asyncio.get_running_loop() is loop
-            assert identity == record.execution.backend_id
-            operations.append(name)
-            if name == "cancel":
-                return {"state": "cancelled", "return_code": None}
-            assert name == "acknowledge"
-            assert manager.store.get(record.id).state == RunState.CANCELLED
-            return {"acknowledged": True}
-
-        monkeypatch.setattr(client, "_invoke", invoke)
-        return await manager.cancel_async(record)
-
-    assert asyncio.run(exercise()).state == RunState.CANCELLED
-    assert manager.store.get(record.id).state == RunState.CANCELLED
-    assert operations == ["cancel"]
-    assert manager.store.get(record.id).file_state == RunFileState.COLLECTING
+    assert seen == [(record.execution.target, "cancel", "opaque-42")]
+    assert latest.state == state
+    assert manager.store.get(record.id).state == state
 
 
 def test_cancellation_connection_error_preserves_unknown(tmp_path, monkeypatch):
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = stored(manager, tmp_path)
-    async def unavailable(_attachment):
+    def unavailable(target, operation, identity):
         raise ConnectionError("ssh unavailable")
-    monkeypatch.setattr(manager, "client_for", lambda _record: SimpleNamespace(
-        backend=SimpleNamespace(supports={BackendCapability.CANCEL}),
-        acknowledge_submission_async=AsyncMock(return_value=False),
-        acknowledge_async=AsyncMock(return_value=False),
-        cancel_async=unavailable,
-    ))
+    monkeypatch.setattr(LocalTarget, "call", unavailable)
     with pytest.raises(ConnectionError, match="ssh unavailable"):
         manager.cancel(record.id)
     assert manager.store.get(record.id) == record
 
 
 
-@pytest.mark.parametrize("file_state", [RunFileState.WAITING, RunFileState.COLLECTING, RunFileState.POSTPROCESSING])
+@pytest.mark.parametrize("file_state", [RunFileState.WAITING, RunFileState.DISCOVERING, RunFileState.COLLECTING, RunFileState.POSTPROCESSING])
 def test_cancel_after_native_exit_does_not_contact_backend(tmp_path, monkeypatch, file_state):
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = stored(manager, tmp_path, state=RunState.FINISHED)
     record = manager.store.update(record, lambda current: replace(current, file_state=file_state))
-    monkeypatch.setattr(manager, "client_for",
-                        lambda _: pytest.fail("Native execution has already ended"))
+    def unexpected(*args, **kwargs):
+        pytest.fail("Native execution has already ended")
+    monkeypatch.setattr(LocalTarget, "call", unexpected)
     assert manager.cancel(record.id) == record
     assert manager.store.get(record.id) == record
 
 
-@pytest.mark.parametrize("entrypoint", ["manager", "client"])
+@pytest.mark.parametrize("entrypoint", ["manager", "client", "binding"])
 def test_direct_job_cannot_cancel_after_restart(tmp_path, entrypoint):
-    from kkrunner.client.contracts import JobAttachment
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = stored(manager, tmp_path, backend="direct")
     with pytest.raises(UnsupportedCapability, match="cannot cancel"):
         if entrypoint == "manager":
             manager.cancel(record.id)
+        elif entrypoint == "client":
+            ExecutionClient("direct").cancel(record.execution)
         else:
-            ExecutionClient("direct").cancel(JobAttachment(record.execution, record.files))
+            from kkrunner.client.backend_execution import ExecutionBinding
+
+            client = ExecutionClient("direct")
+            binding = ExecutionBinding(client.backend, client.target)
+            binding.cancel(record.execution.backend_id, detached=record.detached)
     assert manager.store.get(record.id) == record
 
 
@@ -162,9 +118,9 @@ def test_stale_monitor_cannot_restore_forgotten_record(tmp_path):
             latest, state=RunState.FINISHED,
         ))
     with pytest.raises(FileNotFoundError):
-        manager.complete(record, state=RunState.FINISHED)
+        manager.complete(record, ExecutionStatus(RunState.FINISHED))
     with pytest.raises(FileNotFoundError):
-        manager.transition(record, state=RunState.FINISHED)
+        record.update_native(ExecutionStatus(RunState.FINISHED))
     assert separate_store.runs() == ()
     assert not (separate_store.directory / ".forgotten").exists()
 
@@ -178,12 +134,11 @@ def test_endpoint_cancel_uses_existing_backend_operation(tmp_path, monkeypatch):
     )
     record = replace(record, execution=record.execution.submitted("opaque-42"))
     calls = []
-    async def invoke(operation, *args, **kwargs):
-        calls.append((operation, args))
+    async def invoke(target, operation, *args, **kwargs):
+        assert target == client.target
+        calls.append((operation.method, args))
         return {"state": "cancelled", "return_code": 130}
-    monkeypatch.setattr(client, "_invoke", invoke)
-    from kkrunner.client.contracts import JobAttachment
-    status = client.cancel(JobAttachment(record.execution, record.files))
+    monkeypatch.setattr(type(client.target), "call_async", invoke)
+    status = client.cancel(record.execution)
     assert calls == [("cancel", ("opaque-42",))]
     assert status.state == RunState.CANCELLED
-    assert status.backend_id == "opaque-42"

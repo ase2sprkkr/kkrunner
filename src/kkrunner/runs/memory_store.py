@@ -6,7 +6,7 @@ from threading import Lock, RLock
 from weakref import WeakValueDictionary
 
 from kkrunner.runs.records import (
-    ActiveRunDeletionError, RunRecord, validate_update, validate_run_id,
+    RunRecord, select_history, validate_forget, validate_record_identity, validate_run_id,
 )
 
 
@@ -27,9 +27,14 @@ class MemoryRunStore:
     def submission_lock(self):
         return self._lock
 
-    def observation_lock(self, record):
+    def observation_lock(self, run):
+        run_id = run if isinstance(run, str) else run.id
+        validate_run_id(run_id)
         with self._lock:
-            return self._observation.setdefault(record.id, Lock())
+            lock = self._observation.get(run_id)
+            if lock is None:
+                lock = self._observation[run_id] = Lock()
+            return lock
 
     def get(self, run_id):
         validate_run_id(run_id)
@@ -40,11 +45,14 @@ class MemoryRunStore:
                 raise FileNotFoundError(run_id) from None
 
     def _write(self, record):
-        record = replace(record, store=self)
+        if record.store is not self:
+            record = replace(record, store=self)
         self._records[record.id] = record
         return record
 
     def save(self, record: RunRecord):
+        from kkrunner.targets import require_persistable_target
+        require_persistable_target(record.execution.target)
         with self._lock:
             if record.id in self._records:
                 raise ValueError(f"Run id {record.id!r} already exists")
@@ -53,31 +61,17 @@ class MemoryRunStore:
     def update(self, record: RunRecord, updater):
         with self._lock:
             latest = self.get(record.id)
-            if latest.created_at != record.created_at:
-                raise ValueError("Run id already belongs to a different persistent identity")
-            updated = updater(latest)
-            validate_update(latest, updated)
-            if updated is latest:
-                return latest
-            return self._write(updated)
+            validate_record_identity(latest, record)
+            updated = latest._apply_update(updater)
+            return latest if updated is latest else self._write(updated)
 
     def runs(self, *, active=None, limit=None, newest=False, on_error=None):
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
+        if limit == 0:
+            return ()
         with self._lock:
-            records = sorted(self._records.values(), key=lambda record: record.created_at, reverse=newest)
-            if active is True:
-                records = [record for record in records if record.is_active]
-            elif active is False:
-                records = [record for record in records if not record.is_active]
-            return tuple(records[:limit])
-
-    def discard(self, record):
-        """Remove an exact scoped reservation once its owner leaves the scope."""
-        with self._lock:
-            if self.get(record.id) != record:
-                raise ValueError("Cannot discard a changed scoped reservation")
-            del self._records[record.id]
+            return select_history(self._records.values(), active=active, limit=limit, newest=newest)
 
     def forget(self, run, *, force=False):
         if type(force) is not bool:
@@ -85,9 +79,6 @@ class MemoryRunStore:
         run_id = run if isinstance(run, str) else run.id
         with self._lock:
             record = self.get(run_id)
-            if not isinstance(run, str) and record.created_at != run.created_at:
-                raise ValueError("Run id already belongs to a different persistent identity")
-            if record.is_active and not force:
-                raise ActiveRunDeletionError(f"Run {run_id!r} is {record.state.value}; its process may still be active")
+            validate_forget(record, run, force=force)
             del self._records[run_id]
             return record

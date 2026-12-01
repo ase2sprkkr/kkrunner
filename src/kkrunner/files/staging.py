@@ -3,10 +3,12 @@
 from contextlib import contextmanager
 
 from kkrunner.support.decorators import depends_on, portable
+from kkrunner.files.fingerprints import stat_identity
 
 
 @portable
-def _local_temporary_path(destination):
+def _temporary_path(destination):
+    """Choose a private sibling on the destination filesystem."""
     from pathlib import Path
     from uuid import uuid4
 
@@ -16,86 +18,59 @@ def _local_temporary_path(destination):
 
 
 @portable
-@depends_on(_local_temporary_path)
-def _staged_local_file(destination, *, verify=None, overwrite=True):
-    """One local staging and publication path for all stable file transfers.
+def _discard_temporary(temporary):
+    """Cleanup failure must not mask a transfer or verification failure."""
+    try:
+        temporary.unlink(missing_ok=True)
+    except OSError:
+        pass
 
-    Internal temporary names are transport-private; the caller reserves the
-    declared destination. Verification runs before the final atomic operation.
-    """
+
+@portable
+@depends_on(stat_identity)
+def _publish_staged_file(temporary, destination, *, overwrite=True, fingerprint=None):
+    """Verify staged identity and atomically install a single completed file."""
     import os
+
+    if fingerprint is not None:
+        before = stat_identity(temporary.stat())
+        if fingerprint != before:
+            raise OSError("Staged file identity changed before publication")
+    if overwrite:
+        os.replace(temporary, destination)
+    else:
+        # Atomically publish without replacing even an external writer's file.
+        os.link(temporary, destination)
+        temporary.unlink(missing_ok=True)
+    if fingerprint is not None:
+        after = stat_identity(destination.stat())
+        # Rename/link changes ctime; the other identity fields must agree.
+        if before[:-1] != after[:-1]:
+            raise OSError("Staged file identity changed during publication")
+        return after
+
+
+@portable
+@depends_on(_temporary_path, _publish_staged_file, _discard_temporary)
+def _staged_local_file(destination, *, overwrite=True, receipt=None):
+    """Stage a file for a local writer and publish on successful completion."""
     from pathlib import Path
 
     destination = Path(destination)
-    temporary = _local_temporary_path(destination)
+    temporary = _temporary_path(destination)
     try:
         yield temporary
-        if verify is not None:
-            verify(temporary)
-        if overwrite:
-            os.replace(temporary, destination)
-        else:
-            # Atomically publish without replacing even an external writer's file.
-            os.link(temporary, destination)
+        if receipt is not None and receipt.fingerprint is None:
+            raise OSError("Staged file identity changed before publication")
+        fingerprint = _publish_staged_file(
+            temporary, destination, overwrite=overwrite,
+            fingerprint=None if receipt is None else receipt.fingerprint,
+        )
+        if receipt is not None:
+            receipt.fingerprint = fingerprint
     except BaseException:
-        # Cleanup failure must not mask a transfer or verification failure.
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _discard_temporary(temporary)
         raise
-    else:
-        temporary.unlink(missing_ok=True)
 
 
 staged_local_file = contextmanager(_staged_local_file)
-
-
-@portable
-def publish_directory(staged, destination):
-    """Publish a complete staged tree, retaining the old tree until publication."""
-    import os
-    import tempfile
-    from uuid import uuid4
-
-    staged, destination = os.fspath(staged), os.fspath(destination)
-    if os.path.islink(staged) or not os.path.isdir(staged):
-        raise ValueError(f"Invalid staged directory: {staged}")
-    if os.path.islink(destination) or (os.path.lexists(destination) and not os.path.isdir(destination)):
-        raise ValueError(f"Directory destination is not a regular directory: {destination}")
-    if not os.path.exists(destination):
-        os.replace(staged, destination)
-        return
-    backup = os.path.join(os.path.dirname(destination), ".kkrunner-backup-" + uuid4().hex)
-    os.replace(destination, backup)
-    try:
-        os.replace(staged, destination)
-    except BaseException:
-        os.replace(backup, destination)
-        raise
-    # The old tree is now disposable. Use TemporaryDirectory's permission-
-    # aware cleanup (also used for staging) rather than plain rmtree, which
-    # fails on read-only subdirectories. Keep the backup outside this context
-    # until publication has succeeded, so rollback failure cannot delete it.
-    with tempfile.TemporaryDirectory(prefix=".kkrunner-cleanup-",
-                                     dir=os.path.dirname(destination) or ".") as cleanup:
-        os.replace(backup, os.path.join(cleanup, "previous"))
-
-
-@portable
-@depends_on(publish_directory)
-def _staged_directory(destination):
-    """Create and publish one private tree on the destination filesystem."""
-    import tempfile
-    from pathlib import Path
-
-    destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".kkrunner-tree-", dir=destination.parent) as stage:
-        tree = Path(stage).resolve() / "tree"
-        tree.mkdir()
-        yield tree
-        publish_directory(tree, destination)
-
-
-staged_directory = contextmanager(_staged_directory)

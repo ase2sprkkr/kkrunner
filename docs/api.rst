@@ -2,9 +2,9 @@ API reference
 =============
 
 The root package provides common execution entry points. Execution
-technology lives in :mod:`kkrunner.backends`; local/SSH transport, client pooling
-and remote file synchronization belong to :mod:`kkrunner.client`. The remote
-service protocol does not expose a client execution facade.
+technology lives in :mod:`kkrunner.backends`; local/SSH transport belongs
+to :mod:`kkrunner.targets` and file synchronization to :mod:`kkrunner.client`.
+The remote service protocol does not expose a client execution facade.
 
 Common entry points
 -------------------
@@ -15,7 +15,6 @@ Common entry points
    :toctree: _generated
 
    run
-   submit
    ExecutionSpec
    ExecutionOutcome
    Run
@@ -23,7 +22,8 @@ Common entry points
    RunStore
    MemoryRunStore
    RunState
-   TaskFile
+   RunFileState
+   FileSpec
    ProcessingPending
 
 Execution and durable records
@@ -36,17 +36,18 @@ Execution and durable records
 
    MpiSpec
    MpiNotFoundWarning
-   RunStatus
+   ExecutionStatus
    FailurePhase
    RunRecord
    CorruptRunRecord
+   ActiveRunDeletionError
+   RunStoreProtocol
    DuplicateSubmissionError
-   HistoricalFileMismatchError
    ExecutionMetadata
    WorkingDirectory
 
-Declared files
---------------
+File declarations and materialized membership
+---------------------------------------------
 
 .. currentmodule:: kkrunner.files
 
@@ -54,15 +55,19 @@ Declared files
    :toctree: _generated
 
    FileEntry
-   CacheEntry
    FileMapping
+   FilePlan
+   InputFiles
+   OutputDeclarations
+   OutputFiles
    FileManifest
    FileSyncPolicy
-   ArtifactAvailabilityState
+   FileAvailabilityState
    FileFingerprint
    FileState
    FileVersion
    FileVersionCaptureError
+   FileOperations
 
 Backends and their execution contracts
 --------------------------------------
@@ -74,6 +79,7 @@ Backends and their execution contracts
 
    DirectBackend
    SupervisedBackend
+   SlurmBackend
    PsijBackend
    BackendConfig
 
@@ -83,19 +89,11 @@ Backends and their execution contracts
    :toctree: _generated
 
    Backend
-   BackendCapability
-   DirectOperations
-   ManagedOperations
-   JobRef
-   JobStatus
-   JobFailurePhase
-   RecoveryDisposition
-   RecoveryResult
    ObservationUnavailable
    UnsupportedCapability
 
-Clients, targets and pooling
----------------------------------------
+Clients and targets
+-------------------
 
 .. currentmodule:: kkrunner.client
 
@@ -103,10 +101,13 @@ Clients, targets and pooling
    :toctree: _generated
 
    ExecutionClient
-   StagingSpec
-   JobAttachment
-   ClientPool
-   default_client_pool
+   FileAccess
+
+.. currentmodule:: kkrunner.targets
+
+.. autosummary::
+   :toctree: _generated
+
    Target
    LocalTarget
    SshTarget
@@ -124,13 +125,12 @@ Projects
    ProjectRepositoryError
    ProjectConflictError
    ProjectDeleteError
-   ProjectRunManager
    default_projects_directory
 
 Implementation interfaces
 -------------------------
 
-These modules expose concrete job implementations and resource-ownership
+These modules expose native execution and resource-ownership
 helpers. They are not re-exported by the public facades.
 
 .. currentmodule:: kkrunner
@@ -138,5 +138,4 @@ helpers. They are not re-exported by the public facades.
 .. autosummary::
    :toctree: _generated
 
-   client.job.Job
-   client.file_session.FileSession
+   client.output.OutputObservers

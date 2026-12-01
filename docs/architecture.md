@@ -1,14 +1,14 @@
 # Execution boundary and public contract
 
-KKRunner owns ExecutionSpec/ExecutionOutcome, TaskFile, ExecutionClient,
+KKRunner owns ExecutionSpec/ExecutionOutcome, FileSpec, ExecutionClient,
 RunState/FailurePhase, ExecutionMetadata/WorkingDirectory, RunRecord/RunStore,
 FileEntry/FileMapping/FileManifest, FileState/FileVersion/FileFingerprint,
 ExecutionResources. The root `kkrunner` package exports
 the small, backend-independent API; specialized types live in `kkrunner.runs`,
 `kkrunner.backends`, `kkrunner.client`, `kkrunner.targets` and `kkrunner.files`.
 `RunManager` tracks runs in an explicit RunStore without requiring a project.
-`ProjectRunManager` and ProjectRepository organize runs in projects.
-Both managers use the same lifecycle. Each public class has one name that
+A ProjectRepository organizes runs in projects; project membership is selected
+per run, not by constructing another manager. Each public class has one name that
 describes its role.
 
 Concrete transport implementations live in
@@ -20,29 +20,40 @@ shared contracts and invocation helpers remain in `kkrunner.targets`.
 
 Applications own input preparation, executable selection, file-template
 resolution, parsers, result types and their own metadata namespace. KKRunner
-depends on platformdirs and psutil, plus optional psij-python.
+depends on platformdirs, psutil on non-Linux platforms, and optional psij-python.
 
-TaskFile is an immutable declaration. Its `type` and `info` are opaque strings;
-KKRunner does not resolve application templates or consult format registries.
+FileSpec is an immutable declaration of a pathname and filesystem policy.
+Applications own file templates, callbacks and descriptive metadata.
 FileEntry is a resolved persistent location plus transfer/publication state.
+Local file identities are absolute, lexically normalized names, never resolved
+symlink targets. FilePlan resolves relative declarations against its working
+directory; standalone FileEntry and FileVersion paths use the caller's current
+directory. Normalize before observing content or metadata, including `..`.
+Aliases are resolved separately when checking containment and conflicts.
+A version attached to a file entry must identify exactly its local name.
+
 FileManifest owns the authoritative declarations, cache baselines and captured
 versions. `input_file` identifies the main input for tracking and transfer;
 `stdin` selects the file connected to the process's standard input.
 Read/write conflicts derive exclusively from the manifest; task names
 have no locking meaning. Clients must declare every read/write/cache footprint.
 
-RunRecord owns persistent run identity, backend identity, manifest, namespaced
+RunRecord owns run identity, backend identity, manifest, namespaced
 JSON metadata, native and file state, and `processing_required`.
 Metadata is recursively immutable and cannot change through RunStore.update.
 RunStore.save creates a new record with a unique ID; all subsequent changes
 use its atomic update API. Updates require an existing record and never
 recreate forgotten history. Date sharding does not permit multiple records
 with the same ID.
-RunRecord schema_version is 1 throughout pre-release development, even when
-its structure changes. Only the current shape is accepted. Development records
-are not migrated. Earlier record formats are unsupported; copying their JSON
-into the current store raises CorruptRunRecord. User configuration
-and Project generation/versioning are separate contracts.
+Only the current RunRecord schema and storage layout are supported. Active
+records belong in `active/`; terminal history is sharded by creation date.
+Development records and old layouts are not migrated. Before upgrading from
+an incompatible schema or layout, finish or recover active calculations with
+their original KKRunner version, then archive the old store or select a new
+empty one. An unmarked store with dated shards is rejected for active queries
+and reservations; the layout marker is initialized only for a store without
+dated shards. User configuration and Project generation/versioning are separate
+contracts.
 
 Native state covers submission, execution and confirmed termination.
 The file lifecycle covers preprocessing, waiting for published output,
@@ -54,7 +65,7 @@ processing receives ProcessingPending until it can obtain the application result
 The callback return object is not persisted; historical applications reconstruct
 it from the recorded application metadata and verified files.
 
-Postprocessing claims a per-run filesystem lock, captures/verifies artifacts,
+Postprocessing claims a per-run filesystem lock, captures/verifies files,
 publishes the attempt, calls the processor and commits success/failure before
 releasing ownership. Other clients may monitor but cannot process concurrently.
 OS lock release after process death makes an interrupted POSTPROCESSING attempt
@@ -63,22 +74,20 @@ a store must share the same reliable file-locking namespace. Callbacks may be
 repeated after a crash and must tolerate that (idempotence or transactional side
 effects); exactly-once side effects are not promised.
 
-A backend `Job` owns only execution submission, observation and cancellation.
-`JobStatus` describes backend facts, with no downloading or postprocessing.
-`JobRef` is an opaque backend-scoped identity rather than a client `run_id`.
-`JobAttachment` supplies the execution context needed for reattachment
-without exposing a durable record to a backend. An untracked or managed
-client `Run` owns execution completion, transfers and optional result processing.
-An SSH `Job` owns FOLLOW observation, while its separate
-`FileSession` owns staging, output persistence, synchronization and
-verification. The client constructs the Job and FileSession directly;
-`RunManager` owns persisted lifecycle transitions and `RunFiles` updates file
-availability in the same store. Native termination and file completion can be
+A native execution binding supplies submission, observation and cancellation operations.
+`ExecutionStatus` describes backend facts, with no downloading or postprocessing.
+`backend_id` is an opaque identity scoped by the configured backend, rather than a client `run_id`.
+Execution metadata and the file manifest supply the context for reattachment
+without exposing a durable record to a backend. A client `Run` owns submission, observation, cancellation, execution completion
+and optional result processing. The client supplies the native binding; `Run`
+owns the binding and its RunRecord. File preparation and collection operate on
+mapped file data and the target. `RunManager` coordinates persisted lifecycle
+transitions and file availability in the same store. Native termination and file completion can be
 published independently. Live completion and recovery use the same file
 progression rules.
 
 Backend facts and durable submission/outcome receipts are not a second run
-record. RunRecord remains the authority for tracked completion. A tracked
+record. RunRecord remains the authority for file completion, with or without a store. A tracked
 client acknowledges the terminal receipt after recording file progress that
 allows it to resume without that receipt. Untracked convenience calls that
 return only the result acknowledge it after file finalization. Explicit Run
@@ -97,8 +106,8 @@ Run accepts an explicit owned_resources=ExecutionResources(...) argument for
 additional application resources. It releases them after output finalization,
 postprocessing and durable completion, or when launch is definitively prevented.
 The same lifecycle handles cancellation during staging and submission; there is
-no outer runner proxy. FileSession retains ownership of its streams and closes
-them before postprocessing. Additional owned resources remain available through
+no outer runner proxy. The active submission owns application stream handles
+and closes them before postprocessing. Additional owned resources remain available through
 postprocessing and survive uncertain execution or pending processing. An unstarted
 Run can be closed explicitly; closing prevents later submission. The resource
 ownership is process-local and is not stored in RunRecord.
@@ -107,16 +116,15 @@ process lifetime beyond client detach.
 Temporary directories must remain available for backend execution and processing;
 clients must not delete them on mere loss of observation.
 
-The installed target-side protocol command is `kkrunner-agent`. It rejects
-incompatible protocol versions. Managed backends require KKRunner and the
-desired executable on the execution host. PSI/J additionally requires its
-scheduler integration. Portable Direct and filesystem operations can be
-delivered to the remote interpreter by SSH.
+Target operations use the same backend methods for local and SSH execution.
+Managed backends require compatible KKRunner and the desired executable on the
+execution host. PSI/J additionally requires its scheduler integration. Portable
+Direct and filesystem operations can be delivered to the remote interpreter by SSH.
 
 Application-specific preparation and historical result loading stay outside the
 runner. Applications retain their own parser and result-format registries and
 reconstruct results from namespaced metadata and verified files. They must retain
-working directories and artifacts for as long as execution or processing needs
+working directories and files for as long as execution or processing needs
 them. See the application guide for its storage policy and temporary-file rules.
 
 ## Reservations and filesystems
@@ -136,15 +144,15 @@ backend, and check the target filesystem as well. Local process and local PSI/J
 therefore share the local filesystem namespace. SSH connections to the same
 host share a target namespace regardless of SSH flags, remote command or backend.
 
-For host aliases or shared mounts, pass filesystem_id to StagingSpec. The ID belongs to the run
+For host aliases or shared mounts, pass filesystem_id to FileMapping. The ID belongs to the run
 file mapping, independently of its connection. Matching IDs declare one shared target filesystem; distinct
 IDs declare distinct ones. A client must use the same identity consistently.
 The API does not infer that different host aliases refer to the same mount.
 
 Required output files must exist after successful execution. A missing optional
-output is skipped; a missing required local output is an ARTIFACTS failure.
+output is skipped; a missing required local output is an FILES failure.
 A transfer failure remains a DOWNLOAD failure. The backend's return code remains
-an execution fact and is not changed to conceal an artifact/processing failure.
+an execution fact and is not changed to conceal a file/processing failure.
 
 ## Completion callbacks and platform support
 
@@ -156,47 +164,46 @@ Managed local execution and the direct-process remote service use POSIX process
 groups and Unix sockets. Linux and macOS are covered by CI; Windows-specific
 locking/durability code alone does not provide a managed supervisor on Windows.
 
-`support.process_identity.ProcessIdentity` owns process identity and uses
-public psutil API for process facts in native supervisor handles. Such a handle stores the PID, creation time,
-time basis and, on Linux, the kernel boot ID. On Linux the creation time is normalized as
-`Process(pid).create_time() - psutil.boot_time()`. Each observation creates a
-fresh `Process` because its creation time is cached. Boot-time reads before and
-after the observation detect a clock adjustment; an inconsistent observation is
-retried at most three times. A 1 microsecond absolute tolerance, with no relative
-tolerance, covers floating-point subtraction without accepting a neighboring
-Linux clock tick. No old tick-based handle is interpreted as the new format.
+A native supervisor handle records the PID and start identity. On Linux,
+`support.process_identity.ProcessIdentity` reads the integer start ticks and
+kernel boot UUID directly from procfs, as Direct does for process groups.
+Ticks are compared exactly; no conversion through wall-clock time is needed.
+Linux handles must contain a canonical boot UUID and the `linux-ticks` time
+basis. Older seconds-based Linux handles are rejected, not reinterpreted.
 
-Elsewhere the identity uses the absolute `create_time()`. Its precision and
-behavior under clock adjustments depend on the platform. PID plus creation time
-is not a cryptographic or globally unique identity. Linux also requires an
-identical boot ID, so an identity from another boot cannot establish a match.
-A Linux identity without boot information is unverifiable. Other platforms
-retain their public psutil timestamp guarantees. psutil's public `is_running()` checks for PID reuse during observation;
-zombies, vanished processes, access errors and persistently unstable reads never
-confirm identity. Without a terminal receipt an unverifiable identity produces
-`UNKNOWN`, preserving the run for later recovery. These are non-atomic
-observations: a process can exit immediately after a successful check, and a
-clock change that reverses entirely between sampled reads can evade detection.
+On other platforms the identity uses psutil's public `create_time()` and
+`is_running()` with an absolute timestamp tolerance of one microsecond.
+Timestamp precision and behavior under clock adjustment depend on the platform.
+
+A liveness query distinguishes the original live process, confirmed absence
+(including a changed identity or a dead/zombie process), and an unavailable
+observation. A missing procfs entry is checked against PID existence, since
+procfs visibility may be restricted. An unavailable observation does not
+prove that the supervisor exited or that output publication failed. Confirmed
+native termination and pending output remain valid; without confirmed native
+facts, the status is UNKNOWN. A published terminal receipt is authoritative.
+These observations do not guarantee that the process remains alive after
+the check, and process identities are not cryptographically unique.
 
 ## Package ownership
 
 | Package | Responsibility |
 | --- | --- |
 | `kkrunner.runs` | Run contracts, execution identity, immutable metadata, durable records, reservations and processing lifecycle. |
-| `kkrunner.backends` | Flat direct/supervised/PSI-J functional implementations, common process/MPI support, and backend contracts. |
-| `kkrunner.client` | ExecutionClient, backend composition, client pools, targets, Job and FileSession. |
+| `kkrunner.backends` | Direct, supervised, Slurm and PSI/J implementations, common process/MPI support, and backend contracts. |
+| `kkrunner.client` | ExecutionClient, backend composition, output observers and file preparation/collection. |
+| `kkrunner.targets` | Local and SSH invocation and transport ownership. |
 | `kkrunner.remote` | Stateless target protocol service and framed stream delivery; no client execution facade. |
 | `kkrunner.projects` | Project repository, project-bound manager and explicit project-manager resolution. |
-| `kkrunner.files` | TaskFile, manifests, transfer policy, pathname declarations, captured versions and artifact availability. |
+| `kkrunner.files` | FileSpec, manifests, transfer policy, pathname declarations, captured versions and file availability. |
 | `kkrunner.support` | Shared durability, locking, asynchronous and growing-stream utilities. |
 
 The root package exposes common execution entry points, including Run,
-ExecutionClient, targets and backends. Configured backend instances hold immutable
-options and capabilities; their classes expose the static target operations.
+ExecutionClient, targets and backends. BackendConfig holds immutable options
+and derives capabilities; implementation classes expose static target operations.
 
-The three classes declare static target operations. An ExecutionClient retains
-the configured backend instance; persisted BackendConfig uses a whitelisted
-backend name and options to reconstruct it. Client Jobs, staging, file synchronization and attachment
+An ExecutionClient retains the same BackendConfig that can be stored in a
+run record. The whitelisted backend name selects its static implementation. Client Jobs, staging, file synchronization and attachment
 belong to `kkrunner.client`.
 
 SSH transmits the selected portable operation or generates an import-only
@@ -210,7 +217,7 @@ receives framed sinks from the remote invocation bootstrap. Only the target
 operation starts the calculation, terminates its process group and interprets
 its outcome. It publishes acceptance with an opaque session identity and
 returns native status, including confirmed cancellation and launch failures.
-`Job` uses the `BackendExecution` interface for submit, observe, status and
+`Run` uses its native execution binding for submit, observe, status and
 cancel, without inspecting PID, exit codes or backend execution modes.
 `client.backend_execution` binds those operations to the selected transport;
 session-bound and managed semantics are selected once at composition.
@@ -219,9 +226,10 @@ command and framed delivery. A calculation's exit code is payload data,
 independent of the SSH command's exit status. No additional local interpreter
 or worker thread runs the direct backend.
 
-Native supervisor and scheduler internals live in `backends/supervised` and
-`backends/psij`, split into worker, streams, receipts, submission and scheduler
-operations. The supervisor remains an independent process with its existing
+Native supervisor and scheduler internals live in `backends/implementations`.
+Slurm and PSI/J are independent implementations. Slurm submits scripts on
+stdin, shares batched status waits on the client and leaves output following
+independent of scheduler queries. PSI/J uses only its public API. The supervisor remains an independent process with its existing
 release barrier. Its output pump publishes synchronously to LIVE followers;
 per-follower asynchronous REPLAY catches up from the spool and returns to LIVE
 without yielding between the EOF check and mode switch.
@@ -229,17 +237,38 @@ without yielding between the EOF check and mode switch.
 Local managed FOLLOW awaits the existing backend coroutine. SSH runs a Python
 follower that invokes that coroutine and sends framed calculation output and
 terminal facts; transport stderr carries diagnostics. `targets.follow`
-owns reading and reaping that SSH follower. `Job.stop_observation()` cancels
-only its observation task. The supervisor/calculation survives; `Job.cancel()`
+owns reading and reaping that SSH follower. `Run.stop_observation()` cancels
+only its observation task. The supervisor/calculation survives; `Run.cancel()`
 invokes the separate backend cancellation operation. PSI/J uses native status
 callbacks and growing-file observation, unregistering callbacks on detach.
 
 Generic file operations and shared support do not own the run lifecycle.
 Shared execution vocabulary lives in kkrunner.execution without client
-imports. ExecutionSpec and StagingSpec are client declarations; backends consume
+imports. FilePlan declares files and synchronization policy. ExecutionSpec contains that FilePlan together with the command and MPI options; backends consume
 only the target ExecutionRequest with MPI options and target paths. File reservations
 use generic path matching and the persisted transport/mapping namespace.
-The manifest and execution identity are separate models.
+The manifest and execution identity are separate models. A pre-launch manifest
+holds named and auxiliary input declarations; preprocessing replaces that collection
+with an immutable InputFiles containing only the selected literal members.
+An empty InputFiles is a materialized empty set, not an unresolved declaration.
+The persisted manifest is decoded at the history boundary; runtime collections
+contain typed immutable entries and are not re-decoded during publication.
+Output discovery likewise replaces the active output declarations with OutputFiles.
+Collection and capture consume this committed membership; they cannot freeze
+an unresolved declaration set implicitly.
+Collected members are literal paths; uncollected expressions remain only as
+footprint entries. Availability and captured versions can change without
+reopening discovery. The capture timestamp belongs to OutputFiles; an
+unresolved output declaration cannot represent a captured result.
+OutputDeclarations and OutputFiles own their named stdout/stderr roles and cache
+entries directly. FileManifest has no separate stream or cache fields. Streams
+remain literal named files, including when both roles identify the same path.
+Cache declarations and observations use one collection:
+exact paths own their pre-launch baselines immediately; remote-only observations
+are bound to expanded cache members at discovery, or retained for cleanup.
+Named primary input and stdin roles select paths in the same input collection.
+The requested path survives even when no member was materialized. Roles remain
+available for outcome interpretation and native request preparation.
 `runs` owns persistence and end-to-end completion; backend implementations report
 execution facts. `projects` adds project membership to that existing lifecycle.
 A scheduler job is the backend part of a run, while a run also includes staging,
@@ -249,41 +278,34 @@ transfer and any required result processing.
 
 `kkrunner.files.FileOperations` provides short-lived synchronous local
 filesystem observations. It offers `stat`, `exists`, `is_file`,
-`fingerprint`, `listdir` (sorted names), `iterdir` (paths), `glob`
-(sorted paths), `capture_version`. It delegates content
+`fingerprint`, `listdir` (sorted names), `capture_version`. It delegates content
 identity to `FileVersion` instead of introducing a second hashing or
 provenance format. A caller constructs one per import or work batch and
 discards it afterwards; it is not part of `RunManager` or persistent history.
 
-Every cacheable filesystem query accepts `refresh`. With `False`,
-existing cached observations may be reused. With `True`, the filesystem
-is queried again and the new observation replaces the cached entry.
-A refreshed missing path also evicts stale positive stat/version entries.
-`invalidate()` clears all entries, including wildcard matches.
-Refreshing a stat observation invalidates cached versions of that
-pathname, even if metadata is unchanged: only a fresh digest can confirm
-unchanged contents, especially for directories. A refreshed directory listing
-likewise invalidates its cached stat and directory content version.
-Conversely, capturing a fresh version discards conflicting cached metadata,
-since version capture must take fresh before/after readings around hashing.
+Each instance caches stat observations and directory listings. Metadata-only
+`capture_version(digest=False)` uses that same stat observation.
+`refresh=True` replaces a cached observation, and a failed refresh evicts
+stale metadata. Content digests are always captured freshly by `FileVersion`,
+which discards inconsistent cached metadata through the observation owner.
+A refreshed directory listing invalidates its cached stat.
+`invalidate()` clears the cache.
 
 `FileVersion.state()` is the sole live currentness check. It must not be
 replaced by an observation cached for batch import.
 Each refreshed observation is independent. Callers must refresh dependent
-directory/glob queries separately or invalidate the whole cache when a
+directory queries separately or invalidate the whole cache when a
 filesystem mutation may affect multiple cached entries.
 
 This is a **local filesystem** abstraction, not a transfer session or a
 replacement for `kkrunner.files.queries` and `LocalTarget`/
-`SshTarget`. Their existing asynchronous metadata queries, SSH
-portability, remote paths, file transfer, cleanup and run lifecycles remain
-unchanged. Decisions about which scientific result owns a file are made by
+`SshTarget`. Their metadata queries, SSH portability, remote paths, file transfer,
+cleanup and run lifecycles remain separate. Decisions about which scientific result owns a file are made by
 the application, not by FileOperations.
 
 ## Portable remote file operations
 
-File metadata and discovery use the portable `query_files()` operation. The
-installed agent also exposes it as `kkrunner-agent query-files`. A
+File metadata and discovery use the portable `query_files()` operation. A
 request contains `paths`, an optional `root`, and an optional `digest` flag.
 Without `root`, paths are literal, including wildcard characters in filenames.
 With `root`, paths are root-confined Python glob patterns (`**` is recursive),
@@ -306,9 +328,8 @@ query all patterns and exact paths together in one request instead of probing
 each match. File queries and execution share the command configured on the SSH
 transport or its `ExecutionClient`, including custom Python environments.
 
-Single-file uploads retain temporary-file staging and atomic replacement. The
-`finalize-upload` operation uses `os.utime(ns=...)` and `os.replace()` to publish
-the temporary file while preserving timestamp precision. Downloads still verify
+Single-file uploads retain temporary-file staging and atomic publication
+through the target's file-transfer implementation. Downloads still verify
 source signatures before and after copying. No GNU `stat`, `sha256sum`, or
 `touch -d` commands are needed. Bulk transfers retain the existing tar pipeline.
 
@@ -331,11 +352,11 @@ before launch, so a failed launch cannot expose output from a previous run.
 `Run.create(spec, target=None, backend=None, tracked=False, detached=None)` selects client-side
 record storage and process lifetime independently. `tracked=True` uses
 `RunManager.get_default()`, while an explicit manager (including a project
-manager) controls where the record is stored. `RunManager.as_default(manager)`
-selects a scoped default without changing other contexts.
+manager) controls where the record is stored. Pass it explicitly as `tracked=manager`
+when selecting a store other than the user-level default.
 
 All backends default to untracked execution. Direct local and direct SSH
-default to attached execution; supervisor and PSI/J jobs are detached.
+default to attached execution; supervisor and scheduler jobs are detached.
 Tracking is independent of backend identity, process lifetime and recovery.
 
 A detached direct process outlives the client's connection, but it need not
@@ -365,42 +386,50 @@ than pretending that a lost client will terminate the job.
 A backend accepts a serializable execution request or an opaque job handle.
 The same handle is used locally and over SSH, including PSI/J; the client does
 not unpack it into a scheduler ID and reconstruct it from transport options.
-A client `Job` may expose `JobRef(backend.name, handle)` without interpreting
-the handle. Native scheduler IDs remain native backend facts.
+A `Run` exposes its committed `backend_id` from RunRecord without interpreting
+the handle. A native binding does not store a copy: submission returns the
+handle with its status, and observe/status/cancel receive the committed handle
+as an argument. Native scheduler IDs remain native backend facts.
 
-`JobAttachment` combines execution metadata with persisted file declarations
-for observation. Submission recovery uses the execution metadata.
+Reattachment takes execution metadata and persisted file declarations directly.
+Status, cancellation and submission recovery need only execution metadata.
 Clients project the target request and
 stream paths; native operations do not receive a `RunRecord` or `FileManifest`.
-Only an `ExecutionClient` creates or reopens the Job and FileSession pair.
-Backends do not manufacture client Jobs.
+`ExecutionClient` creates or reopens the native binding.
+The owning `Run` drives native operations and records their replies; backends
+never manufacture client handles. `Run` also owns client completion and
+exceptions. Its output decoder/listener registry has no lifecycle policy.
+The native observation atomically records the outcome and final producer decision.
+WAITING means the final decision is not yet known; COLLECTING means the decision
+is known (including a possible OUTPUT failure), but the file reservation is still
+active. Only the file owner can finalize that phase and release the reservation.
 
 `BackendCapability.REATTACH` explicitly describes native reattachment. Manager
 checks this capability rather than inferring support from the presence of a
-method. Recovery returns `RecoveryResult` with found/absent/indeterminate/
+method. Recovery returns `RecoveryResult` with found/indeterminate/
 unsupported semantics; having an identity does not imply recovery support.
 Direct execution can reattach to named output files and observe process
 liveness, but cannot recover the original exit code or an uncertain
-submission. Supervisor recovery needs retained receipts; PSI/J recovery
-depends on the configured scheduler. Unsupported or uncertain recovery never
+submission. Supervisor recovery needs retained receipts; native Slurm searches scheduler
+metadata. PSI/J does not implement submission discovery. Unsupported or uncertain recovery never
 authorizes a duplicate submission.
 
 | Role | Implementations |
 | --- | --- |
-| Static target operations | `DirectBackend`, `SupervisedBackend`, `PsijBackend` |
-| Client lifecycle, cached backend status, result and listeners | `client.job.Job` |
+| Static target operations | `DirectBackend`, `SupervisedBackend`, `SlurmBackend`, `PsijBackend` |
+| Native observation and cancellation | `Run` |
+| Output decoding and listener delivery | `client.output.OutputObservers` |
+| Native facts and file progress | `RunRecord` |
 | Local and SSH session composition | `ExecutionClient` |
-| Path previews and resolved manifest projection | `client.file_context.FileContext` |
+| Resolved pathname mapping and manifest projection | `files.manifest.FileMapping` |
 | Backend execution semantics bound to a transport | `client.backend_execution`, `client.contracts.BackendExecution` |
 | Live invocation/control resources and transport diagnostics | `targets.calls` |
 | Managed output delivery and SSH follower cleanup | `targets.follow` |
 | Immutable connection settings, calls and file transport | `targets.LocalTarget`, `targets.SshTarget` |
 | Persistence and end-to-end completion | `RunManager`, `Run`, `RunStore` |
-| Reuse of configured clients | `ClientPool` |
 
 The backend contract and pure identity/status/recovery values live in
-`backends.contracts`. Client Job/composition protocols and attachment contexts
-live in `client.contracts`. `targets.contracts.Operation` describes which
+`backends.contracts`. The output subscription contract lives in `client.contracts`. `targets.contracts.Operation` describes which
 backend method or standalone function to call. SSH assembles remote commands
 in its own RPC module. `targets.rpc` encodes arguments and decodes replies.
 The target-side
@@ -414,16 +443,19 @@ of direct-backend methods belongs to `tests/test_direct_portability.py`, not
 to import time or every SSH call; local operation references do not require
 source delivery.
 `backends.contracts.decode_job_status` decodes native replies for both live
-backend bindings and endpoint-wide queries. `RunStatus.from_job_status` only
-adds client context to already-decoded backend facts.
-Local short calls invoke the selected method directly; asynchronous methods
-run in the caller's event loop. Synchronous entry points use `asyncio.run`
-only at an independent interpreter/CLI boundary.
+backend bindings and endpoint-wide queries. Both layers use the same `ExecutionStatus`; identity stays in execution metadata.
+Submission, native-state publication, cancellation, file preparation and
+collection, and result processing use synchronous caller-owned orchestration.
+One-shot target RPCs use synchronous transport, including file metadata,
+cleanup and archive transfer. Asyncio remains internal to live native
+observation, concurrent stream I/O and shared Slurm polling. Explicit Slurm
+status requests join that shared polling mechanism; the public caller does not
+need to construct an event loop.
 
-There is one client Job across direct, supervisor and scheduler modes. Native
-PSI/J objects serve a single target operation; they do not duplicate Job/Run
-lifecycle state. There is no second local direct implementation, legacy native
-PSI/J client Job, or process-based local FOLLOW fallback.
+There is one client Run across direct, supervisor and scheduler modes. Native
+PSI/J objects serve a single target operation and do not duplicate Run lifecycle
+state. There is no second local direct implementation, separate client job
+object, or process-based local FOLLOW fallback.
 
 
 ## Orthogonal location and backend selection
@@ -435,21 +467,26 @@ immutable LocalTarget or SshTarget under client/targets; these serialize
 their connection settings directly. ExecutionMetadata.backend is a separate BackendConfig. Persistent custom targets without a supported reconstruction
 are rejected before creating a Run.
 
-Every Run has one FileSession. It stages files when needed, owns client streams,
-and finalizes the FileManifest after native execution. Local finalization does
-not copy files. Transfer indexes are derived from the staged manifest; temporary
-staging data is discarded when ownership moves to that manifest.
+File preparation resolves declarations and returns the native request and
+captured input membership; collection works with the mapped result files.
+Neither operation owns a separate run lifecycle. Local finalization does not
+copy files. Effective transfer policies use the committed manifest; the pending
+mapping is discarded when the resolved mapping is committed. FileMapping contains only
+the filesystem namespace (roots, filesystem identity and shared-filesystem
+flag). Input and output synchronization policies are separate fields of the
+calculation's manifest, persisted alongside the mapping for later collection.
 
 RunManager composes a RunFiles service with the same RunStore.
 The service checks captured versions, reads live snapshots, restores missing
-historical files with digest verification, and persists artifact availability.
-FileAccess and FileContext operate directly on a Target, without constructing
+historical files with digest verification, and persists file availability.
+FileAccess and file preparation/collection operate directly on a Target, without constructing
 an execution backend. Target home-directory lookup belongs to the target.
-It neither changes run lifecycle state nor calls back into RunManager. Stateless
+Historical operations use the committed FileMapping, never a new staging
+declaration. Stateless
 manifest capture and file checks are module functions in runs/files.py;
 RunManager retains its public file methods as explicit delegates.
 
 A direct execution receives an opaque session identity from its backend;
-the client Job never reads or serializes a PID. STATUS, REATTACH and RECOVER capabilities are independent
+the client Run never reads or serializes a PID. STATUS, REATTACH and RECOVER capabilities are independent
 of having an identity. Losing a direct observer does not provide an exit code
 or prove successful completion.

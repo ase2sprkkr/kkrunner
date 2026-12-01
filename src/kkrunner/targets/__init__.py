@@ -23,12 +23,26 @@ def __dir__():
 def require_persistable_target(transport):
     """Accept built-in targets and read-only unsupported transport settings."""
     from .implementations.local.target import LocalTarget
-    from .implementations.ssh.target import SshTarget
+
+    if type(transport) is LocalTarget:
+        return transport
     from .implementations.unavailable import UnavailableTarget
 
-    if type(transport) not in (LocalTarget, SshTarget, UnavailableTarget):
+    if type(transport) is UnavailableTarget:
+        return transport
+    from .implementations.ssh.target import SshTarget
+
+    if type(transport) is not SshTarget:
         raise TypeError("Persistent runs require a supported LocalTarget or SshTarget")
     return transport
+
+
+def target_to_dict(target):
+    """Encode only supported target types, including opaque historical settings."""
+    from dataclasses import asdict
+
+    target = require_persistable_target(target)
+    return asdict(target) if target.available else target.to_dict()
 
 
 def target_from_dict(value):
@@ -39,11 +53,6 @@ def target_from_dict(value):
         return LocalTarget(**value)
     if kind == "ssh":
         from .implementations.ssh.target import SshTarget
-        # Historical persisted transport declarations used a boolean.
-        if "zstd" in value:
-            value = dict(value)
-            old = value.pop("zstd")
-            value.setdefault("compression", "zstd" if old else None)
         return SshTarget(**value)
     if isinstance(kind, str) and kind:
         from .implementations.unavailable import UnavailableTarget

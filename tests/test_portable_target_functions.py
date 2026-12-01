@@ -8,13 +8,14 @@ import sys
 
 import pytest
 
-from kkrunner.backends.support.process import prepare_mpi, resolve_mpi_options
+from kkrunner.backends.support.process import prepare_mpi
 from kkrunner.client import ExecutionClient
-from kkrunner.client.contracts import Operation
+from kkrunner.targets.contracts import Operation
 from kkrunner.targets.implementations.ssh.rpc import operation_command
 from kkrunner.targets.rpc import operation_result
 from kkrunner.files.availability import prepare_target_outputs
 from kkrunner.files.queries import query_files
+from kkrunner.support.decorators import portable
 
 
 def _operation_script(function):
@@ -34,7 +35,7 @@ def test_native_backend_does_not_construct_client_session(tmp_path):
     assert not hasattr(DirectBackend, "create_job")
     assert not hasattr(DirectBackend, "create_run_parts")
     endpoint = ExecutionClient(DirectBackend)
-    assert isinstance(endpoint.backend, DirectBackend)
+    assert endpoint.backend.implementation is DirectBackend
 
 
 def test_portable_file_query_matches_native_batch(tmp_path):
@@ -76,22 +77,20 @@ def test_portable_file_query_rejects_escaping_symlink(tmp_path):
         operation_result(result.stdout)
 
 
-def test_portable_mpi_options_matches_local_resolver(monkeypatch):
-    import shutil
-    monkeypatch.setenv("SLURM_NODELIST", "node0")
-    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/srun" if name == "srun" else None)
-    request = {"required": True, "autodetect": True, "launcher": [], "process_count": 3}
-    native = resolve_mpi_options(request)
-    # The explicit launcher path tests the same implementation in isolation
-    # without relying on the CI host having any MPI software.
-    isolated_request = {**request, "launcher": ["custom-mpi", "--bind"]}
-    result = _isolated(
+def test_portable_mpi_preparation_matches_local_execution(tmp_path):
+    # The explicit executable exists on both sides; no installed MPI is needed.
+    request = {
+        "argv": [sys.executable], "mpi_argv": [sys.executable, "input.inp"],
+        "directory": str(tmp_path),
+        "mpi": {"required": True, "launcher": [sys.executable, "--bind"], "process_count": 3},
+    }
+    native = prepare_mpi(request)
+    isolated = _isolated(
         _operation_script(prepare_mpi),
-        input=json.dumps({"args": [{"argv": [], "mpi_argv": [], "mpi": isolated_request}],
-                          "kwargs": {"resolve_only": True}}),
+        input=json.dumps({"args": [request], "kwargs": {}}),
     )
-    assert native == ("srun", "-n", "3")
-    assert operation_result(result)["launcher"] == ["custom-mpi", "--bind", "-np", "3"]
+    assert native["request"]["argv"] == [sys.executable, "--bind", "-np", "3", *request["mpi_argv"]]
+    assert operation_result(isolated) == native
 
 
 def test_portable_output_cleanup_preserves_wildcard_cache(tmp_path):
@@ -101,7 +100,7 @@ def test_portable_output_cleanup_preserves_wildcard_cache(tmp_path):
     request = {
         "output_file": None,
         "protected_patterns": [str(tmp_path / "saved*.pot")],
-        "output_files": [str(tmp_path / "*.pot")],
+        "output_declarations": [[str(tmp_path / "*.pot"), "pattern"]],
     }
     payload = json.dumps({"args": [request], "kwargs": {}})
     assert operation_result(_isolated(_operation_script(prepare_target_outputs), input=payload)) is None
@@ -115,15 +114,36 @@ def test_remote_function_requires_portable_marker():
     with pytest.raises(TypeError, match="@portable"):
         _operation_script(nested)
 
-@pytest.mark.parametrize("mode", ("json", "stream", "framed"))
+@portable
+async def async_binary_operation(*, stream):
+    return None
+
+
+@pytest.mark.parametrize("direction", ("input", "output"))
+def test_binary_bootstrap_requires_synchronous_native_operation(direction):
+    command = operation_command(
+        Operation.standalone(async_binary_operation), python=(sys.executable, "-I", "-S"),
+        stream=direction,
+    )
+    result = subprocess.run(
+        command, input=json.dumps({"args": [], "kwargs": {}}) + "\n",
+        text=True, capture_output=True,
+    )
+    assert result.returncode != 0
+    assert "Native operation must be synchronous" in result.stderr
+    assert "was never awaited" not in result.stderr
+
+
+@pytest.mark.parametrize("mode", ("json", "framed", "input", "output"))
 def test_remote_bootstraps_are_source_only_and_compile(mode):
     """Target bootstrap modules must not be imported by the remote script."""
     from kkrunner.targets.implementations.ssh import bootstrap, rpc
 
     implementation = {
         "json": bootstrap._json_call,
-        "stream": bootstrap._stream_call,
         "framed": bootstrap._framed_call,
+        "input": bootstrap._stream_call,
+        "output": bootstrap._stream_call,
     }[mode]
     assert implementation.__module__ == "kkrunner.targets.implementations.ssh.bootstrap"
     assert implementation.__kkrunner_portable__ is True
@@ -131,12 +151,41 @@ def test_remote_bootstraps_are_source_only_and_compile(mode):
     command = rpc.operation_command(
         Operation.standalone(query_files),
         python=(sys.executable,),
-        streaming=mode == "stream",
-        framed="execute" if mode == "framed" else None,
+        submitting=True if mode == "framed" else None,
+        stream=mode if mode in ("input", "output") else None,
     )
     script = command[-1]
-    assert "def _kkrunner_invoke(" in script
+    from kkrunner.targets.implementations.ssh.source import portable_bundle
+    symbol, _ = portable_bundle(implementation)
+    assert f"def {symbol}(" in script
     assert "from kkrunner." not in script
     if mode == "framed":
-        assert "def _kkrunner_protocol(" in script
+        from kkrunner.remote.stream import stream_protocol
+        symbol, _ = portable_bundle(stream_protocol)
+        assert f"def {symbol}(" in script
     compile(script, f"<remote {mode}>", "exec")
+
+
+@pytest.mark.parametrize("state, code, phase, message, pending, file_error", [
+    ("running", None, None, None, False, None),
+    ("failed", 7, "execution", "exit 7", False, None),
+    ("finished", None, None, "exit status unavailable", True, None),
+    ("finished", 0, None, None, False, "output unavailable"),
+])
+def test_portable_status_encoder_matches_native_enum_reply(state, code, phase, message, pending, file_error):
+    from kkrunner.backends.support.messages import status_reply
+    from kkrunner.execution import FailurePhase, RunState
+
+    kwargs = dict(failure_phase=phase, error=message, output_pending=pending, file_error=file_error)
+    expected = status_reply(
+        RunState(state), code, **dict(kwargs, failure_phase=None if phase is None else FailurePhase(phase)),
+    )
+    command = operation_command(
+        Operation.standalone(status_reply), python=(sys.executable, "-I", "-S"),
+    )
+    result = subprocess.run(
+        command, input=json.dumps({"args": [state, code], "kwargs": kwargs}),
+        text=True, capture_output=True, check=True,
+    )
+    assert operation_result(result.stdout) == expected
+    assert status_reply(state, code, **kwargs) == expected

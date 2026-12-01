@@ -7,7 +7,7 @@ for transfers, output checks, captured file versions and managed-run
 reservations. Declare all files the program uses; these declarations do not
 restrict the process's filesystem access.
 
-File paths are relative to ``ExecutionSpec.directory``. Use a plain filename
+File paths are relative to ``FilePlan.directory``. Use a plain filename
 such as ``"stdout.txt"`` for a file in that directory, or an absolute path
 for a file elsewhere.
 
@@ -21,28 +21,31 @@ for a file elsewhere.
 * ``input_files`` declares additional files read by the program.
 * ``output_files`` declares additional files created by the program.
 * ``cache_files`` declares files the program may both read and rewrite.
+  Regular remote caches are collected when their filesystem fingerprint changes
+  relative to the pre-run observation; this does not require reading their contents.
+  A directory cache uses the same per-file fingerprints for its discovered
+  members; directory entries record existence only.
 
 .. testcode::
 
    import sys
    import tempfile
    from pathlib import Path
-   from kkrunner import ExecutionSpec, TaskFile
+   from kkrunner import FilePlan, FileSpec
    from kkrunner.files import FileManifest
 
    workspace = tempfile.TemporaryDirectory()
    directory = Path(workspace.name)
    (directory / "input.txt").write_text("input")
-   spec = ExecutionSpec(
-       [sys.executable, "-c", "import sys; print(sys.stdin.read())"],
+   plan = FilePlan(
        directory=directory,
        input_file="input.txt",
        stdin="input.txt",
        output_file="stdout.txt",
-       output_files=(TaskFile("optional.log", optional=True),),
+       output_files=(FileSpec("optional.log", optional=True),),
        cache_files=("cache.bin",),
    )
-   manifest = FileManifest.from_spec(spec)
+   manifest = FileManifest.from_plan(plan)
    print(Path(manifest.input.local_path).name)
    print(len(manifest.inputs), len(manifest.outputs), len(manifest.caches))
    print(manifest.outputs[0].optional)
@@ -50,30 +53,46 @@ for a file elsewhere.
 .. testoutput::
 
    input.txt
-   0 1 1
+   1 1 1
    True
 
 .. testcleanup::
 
    workspace.cleanup()
 
-``TaskFile`` is immutable. Its ``type`` and ``info`` strings belong to the
-application; KKRunner does not look up file formats. Applications must
-resolve pathname templates and callbacks before handing a concrete execution
-specification to the runner. An optional declared file may be absent after
-successful execution.
+``FileSpec`` is an immutable typed declaration and its filesystem policy.
+``FileSpec("result[1].dat")`` names a literal file, even when its spelling
+contains glob metacharacters. Use ``FileSpec("result*.dat", kind="pattern")``
+for a wildcard, or ``kind="directory"`` for a literal directory and its
+descendants. Bare string and path declarations in the plural file fields
+remain shorthand: glob metacharacters in the supplied name select a pattern.
+Named primary input and stream roles cannot use a pattern declaration.
+Resolve application templates and callbacks before constructing a FileSpec;
+descriptive application metadata stays with the application. An optional
+declared file may be absent after successful execution.
 
 For an output created by the program but not useful as a result, declare
-``TaskFile("unused.dos", collect=False)``. It remains a write path for
+``FileSpec("unused.dos", collect=False)``. It remains a write path for
 managed-run reservations and is cleared before launch just like other outputs.
 Unlike collected outputs, it is not checked for existence, downloaded, hashed,
-captured in the result versions, listed as an artifact, or available for
+captured in the result versions, listed as a result file, or available for
 ``snapshot_file``. This does not protect old results of *finished* runs:
 reservations only cover active runs. ``collect=False`` is only valid in
 ``output_files``; it does not mean the producer will refrain from writing the
 file. The default is ``collect=True``. Output wildcards also exclude declared
 inputs and caches (including the contents of declared input/cache directories):
-these retain their own role instead of becoming result artifacts.
+these retain their own role instead of becoming result files.
+
+Output wildcards and directories are resolved once, after execution and before
+collection. Required declarations must match at discovery; files excluded by
+other declared roles are not collected. Each selected file then retains its
+own requiredness (required if any matching output declaration is required).
+A required selected file that disappears before collection is a file failure,
+not a reason to expand the wildcard again. Optional selected files and caches
+may be skipped. Retrying a failed collection uses the same concrete paths and
+retains already published files. Successful wildcard discovery replaces
+the declaration with its selected concrete members; only those members
+have file availability and captured content identities.
 
 Reservations
 --------------
@@ -99,7 +118,9 @@ for their temporary reservations. All run managers in the process check this
 store automatically; callers need no special memory-backed manager or
 project assignment. No fictitious calculation is added to application
 history. Other processes cannot see these temporary reservations. Historical
-retrieval never replaces existing destination files.
+retrieval never replaces existing destination files. It restores only concrete
+recorded paths; unresolved wildcard declarations are not expanded during
+historical retrieval. Pattern discovery belongs to staging and final collection.
 
 Two active runs may read the same file. A write conflicts with another run's
 read or write. Cache declarations participate in both roles. Local uploads,
@@ -108,7 +129,7 @@ the backend. Remote paths are also checked in their target filesystem namespace.
 A :class:`~kkrunner.runs.DuplicateSubmissionError` reports an active conflict.
 
 For host aliases or shared mounts, supply the same ``filesystem_id`` to
-:class:`~kkrunner.client.StagingSpec`. It is persisted in FileMapping and
+:class:`~kkrunner.files.FileMapping`. It is persisted in FileMapping and
 does not partition connection identity. KKRunner does not infer shared mounts
 from different hostnames. Distinct IDs declare distinct target filesystems.
 
@@ -121,7 +142,7 @@ target filesystem needs staging and retrieval. The target's
 ``supports_file_transfer`` capability describes the transport; the run's
 mapping determines whether that capability is used.
 
-Set ``StagingSpec(shared_filesystem=True, local_root=..., remote_root=...)``
+Set ``FileMapping(shared_filesystem=True, local_root=..., remote_root=...)``
 when both roots refer to the same mounted files. Both transfer policies are
 forced to ``never``; input and result versions are captured locally, without
 remote digest comparisons. Reservations include producer reads and writes in
@@ -133,26 +154,45 @@ not try to detect it. Ordinary ``never`` does not imply a shared filesystem.
 Transfers and captured contents
 ---------------------------------
 
-:class:`~kkrunner.client.StagingSpec` provides the local/remote roots and transfer
-policies. ``changed`` transfers differing contents; ``always`` transfers every
+:class:`~kkrunner.files.FileMapping` provides the local/remote roots.
+:class:`~kkrunner.files.FilePlan` selects input and output transfer policies. ``changed`` transfers differing contents; ``always`` transfers every
 existing source; ``missing`` fills only missing destinations; ``never`` disables
 that transfer direction. Missing required inputs remain errors. STDOUT and STDERR
 are synchronized as ordinary result files after completion; live observation
-never creates or updates local copies. Under ``never``, matching existing
+never creates or updates local copies. Local input handles are flushed before
+staging, but uploading to a separate filesystem does not force local input
+copies or their parent directories to disk. This does not change the durability
+of recorded execution state or local/shared file capture. Under ``never``, matching existing
 local outputs remain available without copying; missing or different copies
 are skipped.
 
-Successful durable completion captures file versions and SHA-256 digests.
+Tracked runs (including memory-backed tracking) capture SHA-256 content
+identities. An untracked run, including one with a result processor, on a
+local or shared filesystem captures regular-file fingerprints instead of
+reading file contents solely for provenance. A supplied input validator
+still receives full input digests. A metadata-only version can recognize
+unchanged regular-file metadata but cannot establish content equality
+after a metadata change. On separate filesystems, plain untracked runs
+reuse digests already obtained by regular input transfers or content
+comparison, without hashing retained auxiliary inputs solely for provenance.
+The named main input still has content identity so the returned local
+input path is not mistaken for different target contents.
+Directory declarations freeze their concrete members before input staging
+or terminal output collection. Each regular member follows the ordinary
+file policy, and empty directories are retained. Destination-only files
+are not deleted by synchronization. Captured identities belong to regular
+files; directories record existence only. A directory remains a recursive
+reservation even when its members have been resolved.
 Historical applications should verify captured files before interpreting them.
 :class:`~kkrunner.runs.HistoricalFileMismatchError` indicates that historical content
-was replaced. A missing required local output is an ``ARTIFACTS`` failure;
+was replaced. A missing required local output is an ``FILES`` failure;
 a failed remote transfer is a ``DOWNLOAD`` failure. Optional missing outputs
 are recorded as skipped.
 
 Read files during a running calculation
 ----------------------------------------
 
-``RunManager.snapshot_file(run, file)`` reads the currently visible contents
+``kkrunner.runs.files.snapshot_file(record, file)`` reads the currently visible contents
 of a declared output, saved stdout/stderr stream, or cache. It works while the
 calculation is running and after completion. A submitted ``Run`` with a
 supported local or SSH target also offers ``run.snapshot_file(file)``,
@@ -160,6 +200,11 @@ independently of whether it is tracked.
 
 .. code-block:: python
 
+   from kkrunner.runs.files import snapshot_file
+
+   # Given a saved RunRecord (load it from the store if necessary):
+   current_bytes = snapshot_file(record, "progress.dat")
+   # Or use the live Run directly:
    current_bytes = run.snapshot_file("progress.dat")
    copy_path = run.snapshot_file(
        "progress.dat", destination="/tmp/progress-snapshot.dat",

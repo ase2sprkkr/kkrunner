@@ -1,26 +1,29 @@
+from kkrunner import FilePlan
 from threading import Event
 from types import SimpleNamespace
+
+from tests._helpers import live_cancel, NativeBinding
 
 import pytest
 
 from kkrunner.runs import DuplicateSubmissionError
 from kkrunner.client import ExecutionClient
 from kkrunner.backends import SupervisedBackend
-from kkrunner.backends.contracts import JobStatus
+from kkrunner.execution import ExecutionStatus
 from kkrunner import ExecutionSpec
-from kkrunner.files import FileEntry, FileManifest
+from kkrunner.files import FileEntry, FileManifest, OutputDeclarations
 from kkrunner import RunState, RunStore
 from kkrunner.runs.manager import RunManager
 
+class _Runner(NativeBinding):
 
-class _Runner:
     def __init__(self):
+        super().__init__()
         self.state = RunState.NEW
-        self.backend_id = None
         self._done = Event()
         self.result = SimpleNamespace(return_code=None)
         self.exception = None
-        self.output_error = None
+
         self.failure_phase = None
         self.failure_message = None
 
@@ -28,77 +31,62 @@ class _Runner:
     def return_code(self):
         return self.result.return_code
 
-    @property
-    def requires_stream_retrieval(self):
-        return False
-
-    def configure_detached(self, detached):
-        pass
-
-    def configure_submission(self, request, **observation):
-        pass
-
     def configure_observation(self, **observation):
         pass
 
-    def status(self):
-        return JobStatus(self.state, return_code=self.return_code)
+    def status(self, backend_id):
+        return ExecutionStatus(self.state, return_code=self.return_code)
 
-    def add_output_error_listener(self, callback):
-        pass
-
-    def submit(self):
-        self.backend_id = "job"
+    def submit(self, request, on_output, **options):
         self.state = RunState.QUEUED
+        return "job", self.status("job"), None
 
-    async def submit_async(self, *, on_submitted=None):
-        self.submit()
-        if on_submitted is not None:
-            await on_submitted()
-        return self.status()
-
-    async def wait_async(self):
+    async def _observe(self, backend_id, on_output, **options):
         assert self._done.is_set(), "The test must complete the native job before waiting"
-        return self.result
+        return self.status(backend_id), None
 
-    def cancel(self):
+    @live_cancel
+    async def cancel(self, backend_id, *, detached):
         self.state = RunState.CANCELLED
         self._done.set()
+        return self.status(backend_id)
 
-    def add_output_listener(self, callback):
-        pass
+    def close(self):
+        return None, None
 
     def finish(self):
         self.result.return_code = 0
         self.state = RunState.FINISHED
         self._done.set()
 
-
 class _Executor(ExecutionClient):
     def __init__(self):
         super().__init__(SupervisedBackend)
         self.runners = []
 
-    async def acknowledge_submission_async(self, record):
+    def acknowledge_submission(self, execution):
         pass
 
-    async def acknowledge_async(self, record):
+    def acknowledge(self, record):
         pass
 
-    def create_run_parts(self, spec, *, submission_key=None):
+    def create_run(self, spec, **kwargs):
+        run = super().create_run(spec, **kwargs)
         runner = _Runner()
         runner.spec = spec
         self.runners.append(runner)
-        return runner, self.file_session(spec)
-
+        run._binding = runner
+        return run
 
 def _run(manager, executor, directory, *, task="DOS", dataset="case"):
     return executor.create_run(
-        ExecutionSpec(argv=("unused",), directory=str(directory), output_file=str(directory / f"{dataset}.out")), tracked=manager,
+        ExecutionSpec(
+            argv=("unused",),
+            file_plan=FilePlan(directory=str(directory), output_file=str(directory / f"{dataset}.out")),
+        ), tracked=manager,
         process_result=lambda outcome: outcome,
         metadata={"test": {"task": str(task).upper(), "dataset": dataset}},
     )
-
 
 def test_duplicate_task_and_dataset_is_rejected_across_managers(tmp_path):
     directory = tmp_path / "work"
@@ -113,7 +101,6 @@ def test_duplicate_task_and_dataset_is_rejected_across_managers(tmp_path):
     assert exc.value.conflicts[0].id == first.id
     assert second.record.state == RunState.NEW
 
-
 def test_different_dataset_can_share_non_scf_directory(tmp_path):
     manager = RunManager(RunStore(tmp_path / "runs"))
     executor = _Executor()
@@ -124,7 +111,6 @@ def test_different_dataset_can_share_non_scf_directory(tmp_path):
     assert first.record.state == RunState.QUEUED
     assert second.record.state == RunState.QUEUED
 
-
 def test_task_names_do_not_create_conflicts_with_disjoint_manifests(tmp_path):
     manager = RunManager(RunStore(tmp_path / "runs"))
     executor = _Executor()
@@ -133,7 +119,6 @@ def test_task_names_do_not_create_conflicts_with_disjoint_manifests(tmp_path):
     scf.submit()
     dos.submit()
     assert dos.record.state == RunState.QUEUED
-
 
 def test_final_run_releases_submission_namespace(tmp_path):
     manager = RunManager(RunStore(tmp_path / "runs"))
@@ -148,7 +133,6 @@ def test_final_run_releases_submission_namespace(tmp_path):
     second.submit()
     assert second.record.state == RunState.QUEUED
 
-
 def test_submitting_record_contains_submission_key_before_backend_submit(tmp_path):
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
@@ -158,10 +142,12 @@ def test_submitting_record_contains_submission_key_before_backend_submit(tmp_pat
     seen = []
     original_submit = backend.submit
 
-    def submit():
+    def submit(request, *args, **kwargs):
         record = store.get(run.id)
+        assert request["submission_key"] == record.execution.submission_key
+        assert request["submission_key"]
         seen.append(record)
-        original_submit()
+        return original_submit(request, *args, **kwargs)
 
     backend.submit = submit
     run.submit()
@@ -170,7 +156,6 @@ def test_submitting_record_contains_submission_key_before_backend_submit(tmp_pat
     assert seen[0].metadata["test"]["dataset"] == "case"
     assert seen[0].execution.directory.local == str(tmp_path.resolve())
 
-
 @pytest.mark.parametrize("overlap", (True, False), ids=("same-file", "separate-files"))
 def test_declared_exact_outputs_conflict_only_if_they_share_a_target(tmp_path, overlap):
     manager = RunManager(RunStore(tmp_path / "runs"))
@@ -178,15 +163,15 @@ def test_declared_exact_outputs_conflict_only_if_they_share_a_target(tmp_path, o
     second_path = first_path if overlap else str(tmp_path / "two.out")
     first = manager.new_record(
         directory=tmp_path,
-        files=FileManifest(stdout=FileEntry(local_path=first_path)),
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=first_path))),
         metadata={"test": {"task": "DOS", "dataset": "one"}},
         processing_required=True,
     )
     second = manager.new_record(
         directory=tmp_path,
-        files=FileManifest(outputs=(FileEntry(local_path=second_path),))
+        files=FileManifest(outputs=OutputDeclarations((FileEntry(local_path=second_path),)))
         if overlap
-        else FileManifest(stdout=FileEntry(local_path=second_path)),
+        else FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=second_path))),
         metadata={"test": {"task": str("BSF" if overlap else "DOS").upper(), "dataset": "two" if overlap else "one"}},
         processing_required=True,
     )
@@ -196,7 +181,6 @@ def test_declared_exact_outputs_conflict_only_if_they_share_a_target(tmp_path, o
             manager.reserve(second)
     else:
         assert manager.reserve(second).state == RunState.SUBMITTING
-
 
 @pytest.mark.parametrize(
     "first_access, same_directory, conflict",
@@ -216,10 +200,10 @@ def test_declared_read_write_conflicts_respect_access_and_absolute_paths(
     first_directory = tmp_path if same_directory else tmp_path / "one"
     second_directory = tmp_path if same_directory else tmp_path / "two"
     entry = FileEntry(local_path=str(shared))
-    first_files = FileManifest(outputs=(entry,)) if first_access == "output" else FileManifest(inputs=(entry,))
+    first_files = FileManifest(outputs=OutputDeclarations((entry,))) if first_access == "output" else FileManifest(inputs=(entry,))
     second_files = FileManifest(
         inputs=(FileEntry(local_path=str(shared)),),
-        stdout=FileEntry(local_path=str(tmp_path / "other.out")) if same_directory else None,
+        outputs=OutputDeclarations(stdout=FileEntry(local_path=str(tmp_path / "other.out")) if same_directory else None),
     )
     first = manager.new_record(
         directory=first_directory,
@@ -240,7 +224,6 @@ def test_declared_read_write_conflicts_respect_access_and_absolute_paths(
     else:
         assert manager.reserve(second).state == RunState.SUBMITTING
 
-
 @pytest.mark.parametrize(
     "first_pattern, second_pattern, second_is_stdout, conflict",
     [
@@ -255,14 +238,15 @@ def test_wildcard_output_collisions_follow_pattern_overlap(
     manager = RunManager(RunStore(tmp_path / "runs"))
     first = manager.new_record(
         directory=tmp_path,
-        files=FileManifest(outputs=(FileEntry(local_path=str(tmp_path / first_pattern)),)),
+        files=FileManifest(outputs=OutputDeclarations((FileEntry(local_path=str(tmp_path / first_pattern), kind="pattern"),))),
         metadata={"test": {"task": "DOS"}},
         processing_required=True,
     )
-    second_entry = FileEntry(local_path=str(tmp_path / second_pattern))
+    second_entry = FileEntry(local_path=str(tmp_path / second_pattern),
+                             kind="file" if second_is_stdout else "pattern")
     second = manager.new_record(
         directory=tmp_path,
-        files=FileManifest(stdout=second_entry) if second_is_stdout else FileManifest(outputs=(second_entry,)),
+        files=FileManifest(outputs=OutputDeclarations(stdout=second_entry)) if second_is_stdout else FileManifest(outputs=OutputDeclarations((second_entry,))),
         metadata={"test": {"task": "BSF"}},
         processing_required=True,
     )
@@ -273,7 +257,6 @@ def test_wildcard_output_collisions_follow_pattern_overlap(
     else:
         assert manager.reserve(second).state == RunState.SUBMITTING
 
-
 def test_remote_conflicts_use_declared_target_paths_before_staging(tmp_path):
     from kkrunner.client import SshTarget
 
@@ -283,7 +266,7 @@ def test_remote_conflicts_use_declared_target_paths_before_staging(tmp_path):
         directory=tmp_path / "one",
         remote_directory="/jobs/shared",
         target=transport,
-        files=FileManifest(stdout=FileEntry(local_path=str(tmp_path / "one/result.txt"))),
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(tmp_path / "one/result.txt")))),
     )
     second = manager.new_record(
         directory=tmp_path / "two",
@@ -294,3 +277,92 @@ def test_remote_conflicts_use_declared_target_paths_before_staging(tmp_path):
     manager.reserve(first)
     with pytest.raises(DuplicateSubmissionError):
         manager.reserve(second)
+
+
+@pytest.mark.parametrize("overlap", [True, False], ids=["same-output", "disjoint-outputs"])
+def test_concurrent_client_processes_reserve_outputs_atomically(tmp_path, monkeypatch, overlap):
+    import subprocess
+    import sys
+    import time
+
+    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "backend-state"))
+    (tmp_path / "work").mkdir()
+    script = """
+import sys, time
+from pathlib import Path
+from kkrunner import ExecutionSpec, RunStore
+from kkrunner.backends import SupervisedBackend
+from kkrunner.client import ExecutionClient
+from kkrunner.runs import DuplicateSubmissionError
+from kkrunner.runs.manager import RunManager
+
+root, name, output = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+manager = RunManager(RunStore(root / "runs"))
+run = ExecutionClient(SupervisedBackend).create_run(
+    ExecutionSpec(
+        (sys.executable, "-u", "-c",
+         "import sys, time; from pathlib import Path\\n"
+         "deadline = time.monotonic() + 60\\n"
+         "while not Path(sys.argv[1]).exists():\\n"
+         "    if time.monotonic() >= deadline: raise TimeoutError('not released')\\n"
+         "    time.sleep(.05)\\n"
+         "print(sys.argv[2])", str(root / "release"), name),
+        file_plan=FilePlan(directory=root / "work", output_file=root / "work" / output),
+    ),
+    tracked=manager, detached=True,
+)
+(root / ("ready-" + name)).touch()
+deadline = time.monotonic() + 20
+while not (root / "start").exists():
+    if time.monotonic() >= deadline:
+        raise TimeoutError("not started")
+    time.sleep(.05)
+decision = root / ("decision-" + name)
+try:
+    run.submit()
+except DuplicateSubmissionError as exc:
+    decision.write_text("conflict " + exc.conflicts[0].id)
+else:
+    decision.write_text("accepted " + run.id)
+    assert run.wait().return_code == 0
+"""
+    outputs = ("one.out", "one.out" if overlap else "two.out")
+    names = ("one", "two")
+    children = []
+
+    def await_markers(prefix):
+        deadline = time.monotonic() + 25
+        while not all((tmp_path / (prefix + name)).exists() for name in names):
+            assert all(child.poll() in (None, 0) for child in children)
+            assert time.monotonic() < deadline, f"Missing {prefix} markers"
+            time.sleep(.05)
+
+    try:
+        for name, output in zip(names, outputs):
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", script, str(tmp_path), name, output],
+            ))
+        await_markers("ready-")
+        (tmp_path / "start").touch()
+        await_markers("decision-")
+    finally:
+        (tmp_path / "start").touch()
+        (tmp_path / "release").touch()
+        for child in children:
+            try:
+                child.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+    assert [child.returncode for child in children] == [0, 0]
+    decisions = [(tmp_path / ("decision-" + name)).read_text().split() for name in names]
+    accepted = {name: run_id for name, (status, run_id) in zip(names, decisions) if status == "accepted"}
+    conflicts = [run_id for status, run_id in decisions if status == "conflict"]
+    assert len(accepted) == (1 if overlap else 2)
+    assert conflicts == (list(accepted.values()) if overlap else [])
+    store = RunStore(tmp_path / "runs")
+    for name, output in zip(names, outputs):
+        if name in accepted:
+            assert store.get(accepted[name]).state == RunState.FINISHED
+            assert (tmp_path / "work" / output).read_text().strip() == name

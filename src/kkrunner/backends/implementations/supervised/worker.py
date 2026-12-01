@@ -3,20 +3,24 @@
 import asyncio
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from uuid import uuid4
 
-from kkrunner.backends.support.process import pump_stream, stop_local_process
-from kkrunner.backends.implementations.supervised.streams import SupervisorStreams
-from kkrunner.backends.implementations.supervised.mailbox import publish_outcome
+from kkrunner.backends.implementations.supervised.streams import SupervisorStreams, _CHUNK
+from kkrunner.backends.implementations.supervised.mailbox import publish_outcome, publish_submission
+from kkrunner.remote.handles import encode_handle
+from kkrunner.support.process_identity import ProcessIdentity
 from kkrunner.execution import FailurePhase, RunState
-from kkrunner.backends.support.messages import status_reply
+from kkrunner.backends.support.messages import process_exit_reply, status_reply
+from kkrunner.backends.support.process import collect_piped_process, start_piped_process, stop_process_group
 
 _SPEC_ENV = "KKRunner_REMOTE_PROCESS_SPEC"
-_START_FD_ENV = "KKRunner_REMOTE_PROCESS_START_FD"
 _LAUNCH_FAILURE_RETURN_CODE = 127
 
 
@@ -28,205 +32,134 @@ def _exception_message(exc):
     return message
 
 
-def _wait_for_parent_release():
-    value = os.environ.pop(_START_FD_ENV, None)
-    if value is None:
-        return
-    fd = int(value)
-    try:
-        if os.read(fd, 1) != b"1":
-            raise RuntimeError("Remote supervisor launch was not released by parent")
-    finally:
-        os.close(fd)
-
-
-async def _start_process(spec, stdin, streams, exited):
-    """Observe process exit independently of subprocess pipe closure."""
-    loop = asyncio.get_running_loop()
-
-    class ExitProtocol(asyncio.subprocess.SubprocessStreamProtocol):
-        def process_exited(self):
-            super().process_exited()
-            exited.set_result(None)
-
-    transport, protocol = await loop.subprocess_exec(
-        lambda: ExitProtocol(limit=65536, loop=loop),
-        *spec["argv"],
-        cwd=spec["directory"],
-        stdin=stdin,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=(asyncio.subprocess.STDOUT if streams.merged else asyncio.subprocess.PIPE),
-        start_new_session=True,
-    )
-    return asyncio.subprocess.Process(transport, protocol, loop)
-
-
-def _set_active_state(active, state, return_code=None, **facts):
-    """Change the transient execution state without a gap in status queries."""
+def _set_active_state(active, facts):
+    """Publish encoded transient facts without a gap in status queries."""
     temporary = active.with_suffix(".next")
-    temporary.write_text(json.dumps(status_reply(state, return_code, **facts)))
+    temporary.write_text(json.dumps(facts))
     temporary.replace(active)
 
 
-async def _run(spec):
-    streams = SupervisorStreams(
-        spec.get("output_file"),
-        spec.get("error_file"),
-        detached=spec.get("detached", True),
-        socket_dir=spec.get("socket_dir"),
-    )
-    state, phase, return_code, message = RunState.FAILED, FailurePhase.LAUNCH, 127, None
+def _send_submission(response, facts, remote_id):
+    """Send the native submission reply and close its one-shot channel."""
+    with response:
+        json.dump(dict(facts, remote_id=remote_id), response)
+
+
+async def _run(spec, remote_id):
+    streams = SupervisorStreams(spec["channels"])
+    detached = spec["detached"]
+    outcome = None
     file_error = None
-    opened = []
+    output_error = None
     process = None
-    streams_started = False
+    owns_pipes = False
     initial_socket = None
-    active = None
+    active = Path(spec["socket_path"]).with_name("active")
     exited = asyncio.get_running_loop().create_future()
+    response = os.fdopen(spec["handshake_fd"], "w", encoding="utf-8")
     try:
+        if "initial_follower_fd" in spec:
+            initial_socket = socket.socket(fileno=spec["initial_follower_fd"])
+        elif not detached:
+            raise ValueError("Attached supervisor requires an initial observer")
+        await streams.start(spec["socket_path"])
+        _set_active_state(active, status_reply(RunState.RUNNING))
+        if initial_socket is not None:
+            await streams.attach_initial(
+                initial_socket, owner=not detached, output=spec.get("initial_output", True),
+            )
+            initial_socket = None  # The asyncio stream now owns the socket.
         try:
-            if "initial_follower_fd" in spec:
-                initial_socket = socket.socket(fileno=spec["initial_follower_fd"])
-            elif not streams.detached:
-                raise ValueError("Attached supervisor requires an initial observer")
-            await streams.start()
-            streams_started = True
-            active = Path(streams.socket_path).with_name("active")
-            _set_active_state(active, RunState.RUNNING)
-            if initial_socket is not None:
-                await streams.attach_initial(initial_socket, output=spec.get("initial_output", True))
-                initial_socket = None  # The asyncio stream now owns the socket.
-            os.write(int(spec["socket_fd"]), (streams.socket_path + "\n").encode())
-        finally:
-            # Closing the handshake FD also wakes a waiting parent when the
-            # supervisor cannot create its FOLLOW socket.
-            os.close(int(spec["socket_fd"]))
-        if streams.cancelled.is_set() or (not streams.detached and streams.disconnected.is_set()):
-            state, phase, return_code = RunState.CANCELLED, None, -signal.SIGTERM
-            return return_code
+            _send_submission(response, status_reply(RunState.RUNNING), remote_id)
+        except (BrokenPipeError, ConnectionResetError):
+            if not detached:
+                raise
+            # A detached calculation does not depend on the launcher
+            # receiving its acknowledgement.
+        if streams.stop_requested.done():
+            outcome = status_reply(RunState.CANCELLED, -signal.SIGTERM)
+            return outcome["return_code"]
         stdin = subprocess.DEVNULL
         if spec.get("stdin"):
             stdin = open(spec["stdin"], "rb")
-            opened.append(stdin)
-        process = await _start_process(spec, stdin, streams, exited)
-        state, phase, return_code = RunState.RUNNING, None, None
-        output_error = asyncio.get_running_loop().create_future()
-
-        async def pump(source, kind):
-            try:
-                await pump_stream(source, lambda data: streams.publish(kind, data))
-            except Exception as exc:
-                if not output_error.done():
-                    output_error.set_result(exc)
-                # The worker must be able to stop the group even if a failed
-                # output sink has left its subprocess pipe full.
-                streams.release_backpressure()
-                while await source.read(65536):
-                    pass
-
-        pumps = [asyncio.create_task(pump(process.stdout, "out"))]
-        if not streams.merged:
-            pumps.append(asyncio.create_task(pump(process.stderr, "err")))
-        async def finish_output():
-            await exited
-            streams.release_backpressure()
-            code = process.returncode
-            native = (RunState.CANCELLED if state == RunState.CANCELLED else
-                      RunState.FINISHED if code == 0 else RunState.FAILED)
-            _set_active_state(active, native, code,
-                              failure_phase=FailurePhase.EXECUTION if native == RunState.FAILED else None,
-                              output_pending=True)
-            return await asyncio.gather(*pumps, return_exceptions=True)
-
-        completion = asyncio.create_task(finish_output())
-        stop = asyncio.create_task(streams.cancelled.wait())
-        interrupts = [output_error, stop]
-        if not streams.detached:
-            interrupts.append(asyncio.create_task(streams.disconnected.wait()))
         try:
-            done, _ = await asyncio.wait(
-                [completion, *interrupts], return_when=asyncio.FIRST_COMPLETED,
+            process = await start_piped_process(
+                spec["argv"], cwd=spec["directory"], stdin=stdin, exited=exited,
+                merge_stderr="err" not in streams.channels, limit=_CHUNK,
             )
-            if completion not in done:
-                # The same transition covers cancellation, observer loss and
-                # output failure. Release blocked readers before stopping.
-                streams.release_backpressure()
-                if not exited.done() and not output_error.done():
-                    state, phase = RunState.CANCELLED, None
-                await stop_local_process(process, process_group=True, timeout=1.0, waiting=exited)
-            pump_results = await completion
-            return_code = process.returncode
-            pump_error = (
-                output_error.result() if output_error.done() else
-                next((value for value in pump_results if isinstance(value, BaseException)), None)
-            )
-            if pump_error is not None:
-                file_error = f"Failed to write process output: {pump_error}"
-            if state == RunState.RUNNING:
-                state = RunState.FINISHED if return_code == 0 else RunState.FAILED
-                phase = None if return_code == 0 else FailurePhase.EXECUTION
         finally:
-            tasks = [completion, *interrupts, *pumps]
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-    except OSError as exc:
-        message = _exception_message(exc)
-        state, phase = RunState.FAILED, (FailurePhase.LAUNCH if process is None else FailurePhase.EXECUTION)
+            # The child has its own stdin descriptor after spawn. The
+            # supervisor no longer needs its copy, even on launch failure.
+            if stdin != subprocess.DEVNULL:
+                try:
+                    stdin.close()
+                except OSError as exc:
+                    file_error = f"Failed to close process input: {exc}"
+        def report_output_error(exc):
+            nonlocal output_error
+            if output_error is None:
+                output_error = exc
+                streams.request_stop()
+
+        native_facts = None
+
+        def native_exit(code, stopped):
+            nonlocal native_facts
+            native_facts = process_exit_reply(code, cancelled=stopped and output_error is None)
+            _set_active_state(active, dict(native_facts, output_pending=True))
+
+        owns_pipes = True
+        await collect_piped_process(
+            process, exited, streams.stop_requested, streams.publish,
+            on_exit=native_exit, on_output_error=report_output_error, chunk_size=_CHUNK,
+        )
+        outcome = native_facts
     except Exception as exc:
-        message = _exception_message(exc)
-        state, phase = RunState.FAILED, (FailurePhase.LAUNCH if process is None else FailurePhase.EXECUTION)
-        if process is not None and process.returncode is None:
-            streams.release_backpressure()
-            await stop_local_process(process, process_group=True, timeout=1.0, waiting=exited)
-        return_code = process.returncode if process is not None else 127
+        if process is not None and process.returncode is None and not owns_pipes:
+            await stop_process_group(process.pid, exited)
+        outcome = status_reply(
+            RunState.FAILED, process.returncode if process is not None else _LAUNCH_FAILURE_RETURN_CODE,
+            failure_phase=FailurePhase.LAUNCH if process is None else FailurePhase.EXECUTION,
+            error=_exception_message(exc),
+        )
     finally:
         if initial_socket is not None:
             initial_socket.close()
-        for f in opened:
-            try:
-                f.close()
-            except OSError as exc:
-                # Failure to close stdin must not suppress the primary launch
-                # error or prevent the durable terminal outcome from being
-                # published. Handle cleanup is a file failure, not a native exit.
-                if file_error is None:
-                    file_error = f"Failed to close process input: {exc}"
-        if streams_started:
-            try:
-                streams.sync()
-            except OSError as exc:
-                if file_error is None:
-                    file_error = f"Failed to sync process output: {exc}"
-        outcome = status_reply(state, return_code, failure_phase=phase,
-                               error=message, file_error=file_error)
+        if output_error is not None:
+            file_error = f"Failed to write process output: {output_error}"
         try:
-            publish_outcome(
-                spec["receipt_id"],
-                state,
-                return_code,
-                phase,
-                error=message, file_error=file_error,
-            )
+            streams.sync()
+        except OSError as exc:
+            if file_error is None:
+                file_error = f"Failed to sync process output: {exc}"
+        return_code = None if outcome is None else outcome["return_code"]
+        try:
+            # An interrupted worker has no confirmed terminal outcome to publish.
+            if outcome is not None:
+                if file_error is not None:
+                    outcome["file_error"] = file_error
+                publish_outcome(spec["receipt_id"], outcome)
         except OSError as exc:
             # No durable terminal receipt exists. The client must preserve its
             # active run and retry recovery, never commit FINISHED from a socket.
-            outcome = {
-                "state": RunState.UNKNOWN.value,
-                "return_code": None,
-                "failure_phase": None,
-                "error": f"Unable to persist terminal receipt: {exc}",
-            }
+            outcome = status_reply(RunState.UNKNOWN, error=f"Unable to persist terminal receipt: {exc}")
         finally:
-            # start() already attempted cleanup if startup failed. There is
-            # no server to notify in that case; avoid a second failing cleanup.
-            if streams_started:
-                if active is not None:
+            try:
+                # A failed startup has not sent acceptance yet. Return the
+                # same confirmed facts as the receipt, never a fabricated RUNNING.
+                if not response.closed:
+                    if outcome is not None:
+                        _send_submission(response, outcome, remote_id)
+                    else:
+                        response.close()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                try:
                     active.unlink(missing_ok=True)
-                streams.terminal(outcome)
-                await streams.finish()
-    return return_code if return_code is not None else 127
+                finally:
+                    await streams.finish(outcome)
+    return return_code if return_code is not None else _LAUNCH_FAILURE_RETURN_CODE
 
 
 def main():
@@ -234,11 +167,37 @@ def main():
     if raw is None:
         raise RuntimeError(f"Missing {_SPEC_ENV}")
     spec = json.loads(raw)
-    _wait_for_parent_release()
-    return asyncio.run(_run(spec))
-
-
-
+    fd = spec["handshake_fd"]
+    socket_dir = None
+    try:
+        try:
+            identity = ProcessIdentity.read(os.getpid())
+            if identity is None:
+                raise RuntimeError("Unable to verify the started remote process identity")
+            socket_dir = tempfile.mkdtemp(prefix="kkrunner-follow-")
+            spec["socket_path"] = os.path.join(socket_dir, "socket")
+            spec["receipt_id"] = uuid4().hex
+            remote_id = encode_handle({
+                "kind": "kkrunner",
+                "identity": identity.to_dict(),
+                "receipt_id": spec["receipt_id"],
+                "socket_path": spec["socket_path"],
+            })
+            if spec["submission_key"] is not None:
+                publish_submission(spec["submission_key"], remote_id)
+        except BaseException as exc:
+            # No producer could have started.
+            if isinstance(exc, Exception):
+                _send_submission(os.fdopen(fd, "w", encoding="utf-8"),
+                                 status_reply(RunState.FAILED, failure_phase=FailurePhase.SUBMISSION,
+                                              error=str(exc)), None)
+            else:
+                os.close(fd)
+            raise
+        return asyncio.run(_run(spec, remote_id))
+    finally:
+        if socket_dir is not None:
+            shutil.rmtree(socket_dir, ignore_errors=True)
 
 
 if __name__ == '__main__':

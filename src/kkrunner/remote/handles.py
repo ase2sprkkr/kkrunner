@@ -1,15 +1,12 @@
 """Portable backend job handles.
 
-Opaque to clients: the contents are validated and interpreted only on the
-execution host.  Job handles do not define client Run identity.
+Opaque to generic clients: backend-specific code validates and interprets
+their contents. Job handles do not define client Run identity.
 """
 
 import base64
-import binascii
 import json
 import re
-
-from kkrunner.support.process_identity import ProcessIdentity
 
 
 def encode_handle(data):
@@ -17,19 +14,24 @@ def encode_handle(data):
     return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
 
-def decode_handle(value):
+def decode_handle(value, *, expected_kind=None):
+    """Decode and validate a handle, optionally requiring its owning backend."""
     if not isinstance(value, str):
         raise ValueError("Invalid remote execution id")
     padding = "=" * (-len(value) % 4)
     try:
         payload = base64.b64decode(value + padding, altchars=b"-_", validate=True)
         data = json.loads(payload.decode("utf8"))
-    except (binascii.Error, UnicodeError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         raise ValueError("Invalid remote execution id") from exc
     if not isinstance(data, dict):
         raise ValueError("Invalid remote execution id")
     kind = data.get("kind")
+    if expected_kind is not None and kind != expected_kind:
+        raise ValueError(f"Invalid remote execution id for {expected_kind} backend")
     if kind == "kkrunner":
+        from kkrunner.support.process_identity import ProcessIdentity
+
         try:
             ProcessIdentity.from_dict(data.get("identity"))
         except ValueError as exc:
@@ -39,6 +41,17 @@ def decode_handle(value):
             and re.fullmatch(r"[0-9a-f]{32}", data["receipt_id"]) is not None
             and isinstance(data.get("socket_path"), str)
             and bool(data["socket_path"])
+        )
+    elif kind == "slurm":
+        valid = (
+            isinstance(data.get("native_id"), str)
+            and re.fullmatch(r"[1-9][0-9]*", data["native_id"]) is not None
+            and isinstance(data.get("name"), str)
+            and re.fullmatch(r"kkrunner:[0-9a-f]{32}", data["name"]) is not None
+            and (data.get("cluster") is None or (
+                isinstance(data["cluster"], str)
+                and re.fullmatch(r"[A-Za-z0-9_.-]+", data["cluster"]) is not None
+            ))
         )
     elif kind == "psij":
         valid = (

@@ -1,10 +1,16 @@
 """Administrative project reassignment for completed run records."""
 from __future__ import annotations
+from kkrunner.files import OutputDeclarations
+
+from kkrunner import FilePlan
+from ._helpers import save_snapshot
+from kkrunner.execution import ExecutionStatus
 
 from dataclasses import replace
 
 import pytest
 
+from kkrunner.files.availability import capture_result_files
 from kkrunner import RunFileState
 from kkrunner import RunState
 from kkrunner.projects import ProjectRepository, ProjectRepositoryError
@@ -54,8 +60,8 @@ def test_move_running_and_completed_runs_preserves_live_status_updates(tmp_path)
 
     # A live monitor may hold a stale pre-move snapshot. Its lifecycle update
     # must merge the latest record without reverting the new project identity.
-    completed = RunManager(store).transition(
-        running, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0
+    completed = RunManager(store).complete(
+        running, ExecutionStatus(RunState.FINISHED, return_code=0)
     )
     assert completed.project_id == second.id
     assert completed.state == RunState.FINISHED
@@ -124,14 +130,24 @@ def test_project_move_during_preprocessing_does_not_invalidate_submission(tmp_pa
     projects = ProjectRepository(tmp_path / "projects")
     first = projects.create("First")
     second = projects.create("Second")
-    manager = RunManager(projects.run_store)
-    record = manager.new_record(directory=tmp_path, project_id=first.id)
-    preparing = manager.reserve(record, preprocessing=True)
-    projects.reassign_runs((preparing.id,), second.id)
+    import sys
 
-    submitting = manager.begin_submission(preparing)
-    assert submitting.state == RunState.SUBMITTING
-    assert submitting.project_id == second.id
+    from kkrunner import ExecutionSpec
+    from kkrunner.client import ExecutionClient
+
+    manager = RunManager(project_repository=projects)
+
+    def preprocess():
+        assert run.record.file_state == RunFileState.PREPROCESSING
+        projects.reassign_runs((run.id,), second.id)
+
+    run = ExecutionClient().create_run(
+        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
+        tracked=manager, project_id=first.id, preprocess=preprocess,
+    )
+    run.run()
+    assert run.state == RunState.FINISHED
+    assert projects.run_store.get(run.id).project_id == second.id
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -147,11 +163,15 @@ def test_project_move_during_result_processing_preserves_outcome(tmp_path, fails
     output.write_text("answer")
     record = manager.store.save(manager.new_record(
         directory=tmp_path, project_id=first.id, processing_required=True,
-        files=FileManifest(stdout=FileEntry(local_path=str(output))),
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output)))),
     ))
-    pending = manager.complete(
-        record, state=RunState.FINISHED, file_state=RunFileState.POSTPROCESSING, return_code=0,
-        execution=record.execution.submitted("native"), artifacts_available=True,
+    pending = save_snapshot(
+        record,
+        state=RunState.FINISHED,
+        file_state=RunFileState.POSTPROCESSING,
+        return_code=0,
+        execution=record.execution.submitted("native"),
+        files=capture_result_files(record.files),
     )
 
     def process(outcome):
@@ -175,7 +195,6 @@ def test_project_move_during_result_processing_preserves_outcome(tmp_path, fails
 
 
 def test_historical_retry_after_project_move_uses_current_membership(tmp_path, monkeypatch):
-    from kkrunner.projects import ProjectRunManager
     from kkrunner.files import FileEntry, FileManifest
     from kkrunner.runs import FailurePhase
 
@@ -183,18 +202,21 @@ def test_historical_retry_after_project_move_uses_current_membership(tmp_path, m
     root = projects.create("Root")
     first = projects.create("First", parent_id=root.id)
     second = projects.create("Second", parent_id=root.id)
-    manager = ProjectRunManager(project_repository=projects)
-    bound = manager.for_project(first)
+    manager = RunManager(project_repository=projects)
     output = tmp_path / "stdout"
     output.write_text("answer")
-    record = bound.store.save(bound.new_record(
-        directory=tmp_path, processing_required=True,
-        files=FileManifest(stdout=FileEntry(local_path=str(output))),
+    record = manager.store.save(manager.new_record(
+        directory=tmp_path, project_id=first.id, processing_required=True,
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output)))),
     ))
-    failed = bound.complete(
-        record, state=RunState.FINISHED, return_code=0,
-        file_state=RunFileState.FAILED, file_failure_phase=FailurePhase.POSTPROCESSING,
-        execution=record.execution.submitted("native"), artifacts_available=True,
+    failed = save_snapshot(
+        record,
+        state=RunState.FINISHED,
+        return_code=0,
+        file_state=RunFileState.FAILED,
+        file_failure_phase=FailurePhase.POSTPROCESSING,
+        execution=record.execution.submitted("native"),
+        files=capture_result_files(record.files),
     )
     reserve = manager._reserve
 

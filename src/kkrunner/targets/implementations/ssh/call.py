@@ -8,12 +8,11 @@ from .follow import follow_framed_command
 class SshCall(_Call):
     """Frame delivery and the SSH command's control/cleanup, without exit-code inference."""
 
-    def __init__(self, process, on_output, *, observe_only=False):
-        super().__init__()
+    def __init__(self, process, on_output, *, observe_only=False, output=True, submitting=True):
+        super().__init__(observe_only=observe_only, output=output, submitting=submitting)
         self._process = process
-        self._observe_only = observe_only
-        self._start(follow_framed_command(
-            process, on_output, on_started=self._started, close_input=True,
+        self._task = asyncio.create_task(follow_framed_command(
+            process, on_output, on_started=self._started if submitting else None,
         ))
 
     async def _send_control(self, command):
@@ -23,26 +22,12 @@ class SshCall(_Call):
         writer.write(command + b"\n")
         await writer.drain()
 
-    async def cancel(self):
-        if self._observe_only:
-            raise RuntimeError("Observation-only calls do not accept cancellation commands")
-        try:
-            await self._send_control(b"cancel")
-        except (OSError, ConnectionError):
-            await self.close()
-            raise
-
-    async def set_output(self, enabled):
-        await self._send_control(b"follow" if enabled else b"unfollow")
-
     async def close(self):
         writer = self._process.stdin
         if writer is not None and not writer.is_closing():
             writer.close()
-        try:
-            await asyncio.wait_for(asyncio.shield(self._task), timeout=3)
-        except asyncio.TimeoutError:
-            self._task.cancel()
-        except Exception:
-            pass  # The caller observes the invocation error through wait().
-        await asyncio.gather(self._task, return_exceptions=True)
+        if not self._task.done():
+            # Give control EOF a chance to release the invocation. A timeout
+            # does not itself cancel the task or interpret its native outcome.
+            await asyncio.wait((self._task,), timeout=3)
+        await super().close()

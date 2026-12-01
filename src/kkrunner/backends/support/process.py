@@ -1,11 +1,6 @@
 """Shared backend operations and stdlib-level process/MPI support."""
 from __future__ import annotations
 
-import asyncio
-import os
-import signal
-
-from kkrunner.execution import MpiSpec
 from kkrunner.support.decorators import depends_on, portable
 
 
@@ -14,7 +9,7 @@ def validate_executable(executable, *, directory=None):
     """Check a command on its execution host, with subprocess cwd/PATH rules."""
     import errno
     import os
-    import shutil
+    import stat
 
     directory = os.path.abspath(directory or os.curdir)
     executable = os.fspath(executable)
@@ -22,18 +17,27 @@ def validate_executable(executable, *, directory=None):
         candidates = [os.path.join(directory, executable)]
     else:
         search = [os.path.join(directory, entry) for entry in os.get_exec_path()]
-        if shutil.which(executable, path=os.pathsep.join(search)) is not None:
-            return
-        candidates = [os.path.join(entry, executable) for entry in search]
-    for path in candidates:
-        if os.path.exists(path):
-            if os.path.isfile(path) and os.access(path, os.X_OK):
+        if os.name == "nt":
+            # Preserve Windows executable-extension lookup.
+            import shutil
+            if shutil.which(executable, path=os.pathsep.join(search)) is not None:
                 return
-            raise PermissionError(
-                errno.EACCES,
-                f"Executable is not runnable on execution host (working directory: {directory})",
-                executable,
-            )
+        candidates = [os.path.join(entry, executable) for entry in search]
+    found = False
+    for path in dict.fromkeys(candidates):
+        try:
+            mode = os.stat(path).st_mode
+        except (OSError, ValueError):
+            continue
+        found = True
+        if stat.S_ISREG(mode) and os.access(path, os.X_OK):
+            return
+    if found:
+        raise PermissionError(
+            errno.EACCES,
+            f"Executable is not runnable on execution host (working directory: {directory})",
+            executable,
+        )
     raise FileNotFoundError(
         errno.ENOENT,
         f"Executable not found on execution host (working directory: {directory})",
@@ -42,23 +46,31 @@ def validate_executable(executable, *, directory=None):
 
 
 @portable
-@depends_on(validate_executable)
-def prepare_mpi(request, *, resolve_only=False):
+def mpi_launcher_arguments(launcher, process_count):
+    """Materialize an explicit launcher without consulting the host."""
+    import os
+
+    arguments = list(launcher)
+    if process_count is not None:
+        option = "-n" if os.path.basename(os.fspath(arguments[0])) == "srun" else "-np"
+        arguments.extend((option, str(process_count)))
+    return arguments
+
+
+@portable
+@depends_on(validate_executable, mpi_launcher_arguments)
+def prepare_mpi(request):
     """Resolve MPI and check the selected process command on its host."""
     import errno
     import os
     import shutil
 
     prepared = dict(request)
-    result = {"request": prepared, "launcher": None, "warning": None, "use_stdin": True}
-    mpi = request.get("mpi") or {}
-    if request.get("mpi_argv") is None:
-        if not resolve_only:
-            validate_executable(request["argv"][0], directory=request.get("directory"))
-        return result
+    result = {"request": prepared, "warning": None, "use_stdin": True}
+    # Without a parallel command, MPI settings do not participate in launch.
+    mpi = (request.get("mpi") or {}) if request.get("mpi_argv") is not None else {}
     launcher = tuple(mpi.get("launcher") or ())
-    requested = mpi.get("required") or mpi.get("autodetect") or launcher
-    if requested and not launcher:
+    if not launcher and (mpi.get("required") or mpi.get("autodetect")):
         affinity = getattr(os, "sched_getaffinity", None)
         serial = (mpi.get("autodetect") and not mpi.get("required")
                   and affinity is not None and len(affinity(0)) == 1)
@@ -71,22 +83,17 @@ def prepare_mpi(request, *, resolve_only=False):
                         launcher = (candidate,)
                         break
     if not launcher:
-        if not resolve_only:
-            if mpi.get("required"):
-                raise FileNotFoundError(errno.ENOENT, "MPI was requested but no MPI launcher was found")
-            if mpi.get("autodetect") and mpi.get("warning", True):
-                result["warning"] = "MPI autodetection did not find an MPI launcher; the calculation will run without MPI."
-            validate_executable(request["argv"][0], directory=request.get("directory"))
+        if mpi.get("required"):
+            raise FileNotFoundError(errno.ENOENT, "MPI was requested but no MPI launcher was found")
+        if mpi.get("autodetect") and mpi.get("warning", True):
+            result["warning"] = "MPI autodetection did not find an MPI launcher; the calculation will run without MPI."
+        validate_executable(request["argv"][0], directory=request.get("directory"))
         return result
-    if not resolve_only:
-        # MPI can hide an exec failure behind launcher-specific diagnostics.
-        # Validate the selected payload before handing it to the launcher.
-        validate_executable(launcher[0], directory=request.get("directory"))
-        validate_executable(request["mpi_argv"][0], directory=request.get("directory"))
-    if mpi.get("process_count") is not None:
-        option = "-n" if os.path.basename(os.fspath(launcher[0])) == "srun" else "-np"
-        launcher = (*launcher, option, str(mpi["process_count"]))
-    result["launcher"] = list(launcher)
+    # MPI can hide an exec failure behind launcher-specific diagnostics.
+    # Validate the selected payload before handing it to the launcher.
+    validate_executable(launcher[0], directory=request.get("directory"))
+    validate_executable(request["mpi_argv"][0], directory=request.get("directory"))
+    launcher = mpi_launcher_arguments(launcher, mpi.get("process_count"))
     prepared["argv"] = [*launcher, *request["mpi_argv"]]
     if not request.get("mpi_uses_stdin", True):
         prepared["stdin"] = None
@@ -94,89 +101,149 @@ def prepare_mpi(request, *, resolve_only=False):
     return result
 
 
-def resolve_mpi_options(options):
-    """Query the same target resolver without requiring an executable command."""
-    reply = prepare_mpi({"argv": [], "mpi_argv": [], "mpi": options}, resolve_only=True)
-    launcher = reply["launcher"]
-    return None if launcher is None else tuple(launcher)
-
-
-def resolve_mpi_command(spec: MpiSpec):
-    """Adapt the validated native MpiSpec to the portable target resolver."""
-    if not isinstance(spec, MpiSpec):
-        raise TypeError("resolve_mpi_command() requires an MpiSpec")
-    return resolve_mpi_options({
-        "required": spec.required,
-        "autodetect": spec.autodetect,
-        "launcher": spec.launcher,
-        "process_count": spec.process_count,
-    })
-
-
-async def pump_stream(source, sink, *, eof=None):
-    """Forward subprocess bytes, allowing an asynchronous consumer to drain."""
-    import inspect
+@portable
+async def stop_process_group(pid, exited=None, *, timeout=1.0):
+    """Stop an owned process group; retain an optional independent exit observer."""
+    import asyncio
+    import os
+    import signal
 
     try:
-        while data := await source.read(65536):
-            result = sink(data)
-            if inspect.isawaitable(result):
-                await result
-    finally:
-        if eof is not None:
-            eof()
-
-
-async def stop_local_process(
-    process,
-    *,
-    process_group=False,
-    timeout=0.1,
-    waiting=None,
-):
-    """Send SIGTERM, then SIGKILL on timeout, without cancelling process.wait().
-
-    For a process group, signal even if its leader has already exited:
-    descendants may still be alive and need the full SIGTERM grace period.
-    ``waiting`` reuses an existing wait task.
-    """
-    if process is None or (process.returncode is not None and not process_group):
-        return
-
-    if waiting is None:
-        waiting = asyncio.create_task(process.wait())
-
-    try:
-        if process_group:
-            os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(pid, signal.SIGTERM)
+        if exited is None:
+            await asyncio.sleep(timeout)
         else:
-            process.terminate()
-    except ProcessLookupError:
-        await waiting
-        return
-
-    deadline = asyncio.get_running_loop().time() + timeout
-    try:
-        await asyncio.wait_for(asyncio.shield(waiting), timeout)
-    except asyncio.TimeoutError:
-        if process.returncode is not None and not process_group:
-            return
-    else:
-        if not process_group:
-            return
-        # The group can outlive its leader. Preserve the SIGTERM grace
-        # period if any descendant still belongs to the group.
-        try:
-            os.killpg(process.pid, 0)
-        except ProcessLookupError:
-            return
-        await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
-
-    try:
-        if process_group:
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
+            deadline = asyncio.get_running_loop().time() + timeout
+            done, _ = await asyncio.wait((exited,), timeout=timeout)
+            if done:
+                # The leader may exit before its descendants. Preserve the
+                # grace period unless the entire group has disappeared.
+                os.killpg(pid, 0)
+                await asyncio.sleep(max(0, deadline - asyncio.get_running_loop().time()))
+        os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    await waiting
+    if exited is not None:
+        await exited
+
+
+@portable
+async def finish_owned_task(task):
+    """Retrieve an owned cleanup task even after repeated caller interruption."""
+    import asyncio
+
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError:
+            pass
+    return task.result()
+
+
+@portable
+@depends_on(stop_process_group, finish_owned_task)
+async def start_piped_process(argv, *, cwd, stdin, exited, merge_stderr=False, limit=65536):
+    """Start an owned child and signal native exit independently of pipe EOF."""
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+
+    class ExitProtocol(asyncio.subprocess.SubprocessStreamProtocol):
+        def process_exited(self):
+            super().process_exited()
+            if not exited.done():
+                exited.set_result(None)
+
+    launch = asyncio.create_task(loop.subprocess_exec(
+        lambda: ExitProtocol(limit=limit, loop=loop),
+        *argv, cwd=cwd, stdin=stdin, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT if merge_stderr else asyncio.subprocess.PIPE,
+        start_new_session=True,
+    ))
+    try:
+        transport, protocol = await asyncio.shield(launch)
+    except asyncio.CancelledError:
+        # A successfully spawned process still belongs to this operation
+        # until the transport and exit observer can be handed to the caller.
+        try:
+            transport, _ = await finish_owned_task(launch)
+        except Exception as exc:
+            raise asyncio.CancelledError() from exc
+        try:
+            await finish_owned_task(asyncio.create_task(
+                stop_process_group(transport.get_pid(), exited),
+            ))
+        finally:
+            transport.close()
+        raise
+    return asyncio.subprocess.Process(transport, protocol, loop)
+
+
+@portable
+@depends_on(stop_process_group, finish_owned_task)
+async def collect_piped_process(process, exited, stop_requested, emit, *,
+                                on_exit=None, on_output_error=None, chunk_size=65536):
+    """Own the two pipe readers, native exit and at most one group stop.
+
+    The caller owns the control channel and supplies its stop request.
+    Report native exit before draining descendants' remaining output.
+    Without an output-error handler, a failed pipe or sink fails execution;
+    a supervisor can instead record the error and drain surviving pipes.
+    """
+    import asyncio
+
+    async def pump(source, kind):
+        discard = False
+        try:
+            while data := await source.read(chunk_size):
+                if not discard:
+                    try:
+                        await emit(kind, data)
+                    except Exception as exc:
+                        if on_output_error is None:
+                            raise
+                        on_output_error(exc)
+                        discard = True
+        except (Exception, asyncio.CancelledError) as exc:
+            if on_output_error is None:
+                raise
+            on_output_error(exc)
+
+    pumps = []
+    stopping = None
+    stopped_before_exit = False
+    try:
+        for kind, source in (("out", process.stdout), ("err", process.stderr)):
+            if source is not None:
+                pumps.append(asyncio.create_task(pump(source, kind)))
+        pending = {exited, stop_requested, *pumps}
+        while pending - {stop_requested}:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            if exited in done:
+                exited.result()
+                if on_exit is not None:
+                    on_exit(process.returncode, stopped_before_exit)
+            for task in pumps:
+                if task in done:
+                    task.result()
+            if stop_requested in done and pending:
+                stop_requested.result()
+                stopped_before_exit = not exited.done()
+                stopping = asyncio.create_task(stop_process_group(process.pid, exited))
+                pending.add(stopping)
+            if stopping in done:
+                stopping.result()
+        return process.returncode
+    except BaseException:
+        # Keep draining during termination. Native exit is independent of
+        # pipe EOF, even if a failed reader left a full pipe behind.
+        if stopping is None and (not exited.done() or any(not task.done() for task in pumps)):
+            stopping = asyncio.create_task(stop_process_group(process.pid, exited))
+        if stopping is not None:
+            await finish_owned_task(stopping)
+        raise
+    finally:
+        for task in pumps:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*pumps, return_exceptions=True)

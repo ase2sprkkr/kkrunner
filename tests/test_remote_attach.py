@@ -1,3 +1,7 @@
+from kkrunner import FilePlan
+from kkrunner.files import OutputDeclarations
+from tests._helpers import native_run, open_native_run_parts
+import asyncio
 import sys
 import time
 from pathlib import Path
@@ -7,12 +11,11 @@ import pytest
 
 from kkrunner import RunFileState
 from kkrunner.backends import SupervisedBackend, PsijBackend
-from kkrunner.client import ExecutionClient, SshTarget, StagingSpec
+from kkrunner.client import ExecutionClient, SshTarget
+from kkrunner.files import FileMapping
 from kkrunner.files.manifest import FileManifest, FileMapping
 from kkrunner.runs.base import ExecutionSpec, RunState
 from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
-from kkrunner.client.contracts import JobAttachment
-from kkrunner.runs.run import Run
 from kkrunner.runs.records import RunRecord
 
 
@@ -31,12 +34,12 @@ def _executor(*, backend=SupervisedBackend):
 
 
 def _launch(local_root, remote_root):
-    return StagingSpec(local_root=local_root, remote_root=remote_root)
+    return FileMapping(local_root=local_root, remote_root=remote_root)
 
 
 def _record(runner):
     return RunRecord(
-        id=runner.backend_id,
+        id="20261013-attached",
         state=RunState.RUNNING, file_state=RunFileState.WAITING,
         created_at="2026-10-13T08:00:00+00:00",
         updated_at="2026-10-13T08:00:00+00:00",
@@ -47,7 +50,7 @@ def _record(runner):
     )
 
 
-def _processed(raw, client):
+def _processed(status, client, *, record, output_listener=None):
 
     def process(outcome):
         return SimpleNamespace(
@@ -56,7 +59,10 @@ def _processed(raw, client):
             error=b"" if outcome.error_file is None else Path(outcome.error_file).read_bytes(),
         )
 
-    return Run(*raw, client=client, process_result=process)
+    from kkrunner.client.backend_execution import ExecutionBinding
+
+    return native_run(ExecutionBinding(client.backend, client.target), client=client, record=record, process_result=process,
+                      initial_status=status, output_listener=output_listener)
 
 
 def _wait_for_state(runner, expected, timeout=5):
@@ -89,6 +95,7 @@ def test_remote_executor_attach_reconnects_running_run_and_restores_stage_out(tm
             "-c",
             "import pathlib,time\nrelease=pathlib.Path('release')\nprint('ready', flush=True)\nwhile not release.exists():\n    time.sleep(0.01)\npathlib.Path('generated.dat').write_text('generated')\npathlib.Path('cache.dat').write_text('after')\nprint('done')\n",
         ),
+        file_plan=FilePlan(
         input_file=input_file,
         output_file=output_file,
         directory=str(workdir),
@@ -96,7 +103,8 @@ def test_remote_executor_attach_reconnects_running_run_and_restores_stage_out(tm
         input_files=(input_file,),
         output_files=(output_file, generated),
         cache_files=(cache,),
-        staging=_launch(local_root, remote_root),
+        mapping=_launch(local_root, remote_root),
+    ),
     )
     original = first_executor.create_run(
         spec, tracked=False, process_result=lambda outcome: outcome,
@@ -112,11 +120,9 @@ def test_remote_executor_attach_reconnects_running_run_and_restores_stage_out(tm
             run = _record(original)
             assert run.execution.backend_id is not None
             executor = _executor()
-            attached_parts = executor.open_run_parts(
-                JobAttachment(run.execution, run.files),
-                output_listener=lambda text, kind: attached_ready.set() if "ready" in text else None,
-            )
-            attached = _processed(attached_parts, executor)
+            status, = executor.status(run.execution)
+            attached = _processed(status, executor, record=run,
+                                  output_listener=lambda text, kind: attached_ready.set() if "ready" in text else None)
             attached_result = pool.submit(attached.wait)
             assert attached_ready.wait(5)
             assert not output_file.exists()
@@ -135,8 +141,8 @@ def test_remote_executor_attach_reconnects_running_run_and_restores_stage_out(tm
     assert (workdir / "generated.dat").read_text() == "generated"
     assert (workdir / "cache.dat").read_text() == "after"
     executor = _executor()
-    finished_parts = executor.open_run_parts(JobAttachment(run.execution, run.files))
-    finished_attached = _processed(finished_parts, executor)
+    status, = executor.status(run.execution)
+    finished_attached = _processed(status, executor, record=run)
     finished_result = finished_attached.wait()
     assert finished_attached.state == RunState.FINISHED
     assert finished_attached.backend_id == run.execution.backend_id
@@ -157,21 +163,23 @@ def test_remote_executor_first_attach_after_completion_replays_finished_run(tmp_
     first_executor = _executor()
     spec = ExecutionSpec(
         argv=(sys.executable, "-c", "print('finished')"),
+        file_plan=FilePlan(
         input_file=input_file,
         output_file=output_file,
         directory=str(workdir),
         stdin=input_file,
         input_files=(input_file,),
         output_files=(output_file,),
-        staging=_launch(local_root, remote_root),
+        mapping=_launch(local_root, remote_root),
+    ),
     )
     original = first_executor.create_run(spec, tracked=False)
     assert original.run().return_code == 0
     run = _record(original)
     assert run.execution.backend_id is not None
     executor = _executor()
-    attached_parts = executor.open_run_parts(JobAttachment(run.execution, run.files))
-    attached = _processed(attached_parts, executor)
+    status, = executor.status(run.execution)
+    attached = _processed(status, executor, record=run)
     result = attached.wait()
     assert attached.state == RunState.FINISHED
     assert result.return_code == 0
@@ -182,7 +190,7 @@ def test_remote_executor_first_attach_after_completion_replays_finished_run(tmp_
 def test_remote_executor_attach_rejects_reference_for_other_backend(tmp_path):
     executor = _executor()
     run = RunRecord(
-        id="wrong-backend",
+        id="20261013-wrong-backend",
         state=RunState.RUNNING, file_state=RunFileState.WAITING,
         created_at="2026-10-13T08:00:00+00:00",
         updated_at="2026-10-13T08:00:00+00:00",
@@ -190,14 +198,14 @@ def test_remote_executor_attach_rejects_reference_for_other_backend(tmp_path):
             executor.target,
             WorkingDirectory(str(tmp_path), "/remote/calculation"),
             "job",
-            backend=_executor(backend=PsijBackend).backend_config,
+            backend=_executor(backend=PsijBackend).backend,
         ),
         files=FileManifest(),
         metadata={"example": {"task": "SCF"}},
         processing_required=True,
     )
     with pytest.raises(ValueError, match="different transport or backend"):
-        executor.open_run_parts(JobAttachment(run.execution, run.files))
+        executor.status(run.execution)
 
 
 def test_remote_attach_does_not_use_existing_local_file_as_observation_offset(tmp_path, monkeypatch):
@@ -211,63 +219,67 @@ def test_remote_attach_does_not_use_existing_local_file_as_observation_offset(tm
     local_output.write_bytes(b"partial")
     endpoint = _executor()
     run = RunRecord(
-        id="partial",
+        id="20261013-partial",
         state=RunState.RUNNING, file_state=RunFileState.WAITING,
         created_at="2026-10-13T08:00:00+00:00",
         updated_at="2026-10-13T08:00:00+00:00",
         execution=ExecutionMetadata(
             endpoint.target, WorkingDirectory(str(local_root), str(remote_root)), "opaque-handle",
-            backend=endpoint.backend_config
+            backend=endpoint.backend
         ),
         files=FileManifest(
-            stdout=FileEntry(local_path=str(local_output), remote_path=str(remote_root / "run.out")),
+            outputs=OutputDeclarations(stdout=FileEntry(local_path=str(local_output), remote_path=str(remote_root / "run.out"))),
             mapping=FileMapping(str(local_root), str(remote_root)),
         ),
         metadata={"example": {"task": "SCF"}},
         processing_required=True,
     )
 
-    async def status(name, *args, **kwargs):
-        assert name == "status"
-        return {"state": "running"}
+    calls = []
 
-    monkeypatch.setattr(endpoint, "_invoke", status)
-    part_job, part_files = endpoint.open_run_parts(JobAttachment(run.execution, run.files))
-    assert part_files.spec.is_partial
-    assert part_files.spec.argv is None
-    assert part_files.spec.output_file == str(local_output)
-    assert part_files.observation()["stream_offsets"]["out"] == 0
-    part_files.close()
+    def status(target, operation, backend_ids):
+        assert target == endpoint.target
+        assert operation.method == "status"
+        calls.extend(backend_ids)
+        return [{"state": "running"} for _ in backend_ids]
+
+    monkeypatch.setattr(type(endpoint.target), "call", status)
+    attached = open_native_run_parts(endpoint, run.execution, run.files)
+    assert calls == ["opaque-handle"]
+    assert attached.record.observed_status().state == RunState.RUNNING
+    assert attached.spec is None
+    assert not hasattr(attached, "_file_session")
+    assert attached.files == run.files
+    assert attached.execution.directory == run.execution.directory
+    assert attached._configure_observation()["stdout_offset"] == 0
     assert local_output.read_bytes() == b"partial"
 
 
 @pytest.mark.parametrize("role,kind", [("stdout", "out"), ("stderr", "err")])
 def test_remote_only_named_stream_is_replayed_from_start(tmp_path, role, kind):
-    from kkrunner.client.file_session import FileSession
     from kkrunner.files.manifest import FileEntry
 
     endpoint = _executor()
     path = "/remote/calculation/" + role
-    attachment = JobAttachment(
-        ExecutionMetadata(
-            endpoint.target, WorkingDirectory(str(tmp_path), "/remote/calculation"),
-            "opaque-handle", backend=endpoint.backend_config,
-        ),
-        FileManifest(**{role: FileEntry(remote_path=path)}),
+    execution = ExecutionMetadata(
+        endpoint.target, WorkingDirectory(str(tmp_path), "/remote/calculation"),
+        "opaque-handle", backend=endpoint.backend,
     )
-    session = FileSession.from_attachment(endpoint.target, attachment)
-    try:
-        assert session.spec.is_partial
-        assert session.spec.output_file is None
-        assert session.spec.error_file is None
-        expected_paths = (path, None) if role == "stdout" else (None, path)
-        assert attachment.files.stream_paths(remote=True) == expected_paths
-        assert attachment.files.stream_paths() == (None, None)
-        assert session.observation() == {
-            "stream_paths": expected_paths,
-            "stream_offsets": {
-                key: 0 if key == kind else None for key in ("out", "err")
-            },
-        }
-    finally:
-        session.close()
+    files = FileManifest(outputs=OutputDeclarations(**{role: FileEntry(remote_path=path)}))
+    from kkrunner.client.backend_execution import ExecutionBinding
+    from dataclasses import replace
+
+    record = RunRecord.new(directory=execution.directory, target=endpoint.target,
+                           backend=endpoint.backend, files=files, detached=True)
+    record = replace(record, execution=execution, file_state=RunFileState.WAITING)
+    run = native_run(ExecutionBinding(endpoint.backend, endpoint.target),
+                     client=endpoint, record=record, initial_status=None)
+    expected_paths = (path, None) if role == "stdout" else (None, path)
+    assert not hasattr(run, "_file_session")
+    assert files.stream_paths(remote=True) == expected_paths
+    assert files.stream_paths() == (None, None)
+    assert run._configure_observation() == {
+        "stdout_path": expected_paths[0], "stderr_path": expected_paths[1],
+        "stdout_offset": 0 if kind == "out" else None,
+        "stderr_offset": 0 if kind == "err" else None,
+    }

@@ -1,10 +1,25 @@
-"""Backend operation descriptions and command transport contracts."""
+"""Backend operation descriptions for command transports."""
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import Callable
+
+from kkrunner.support.decorators import portable
+
+
+@portable
+def invoke_sync(function, /, *args, **kwargs):
+    """Invoke an ordinary native operation, never create an event loop for it."""
+    import inspect
+
+    result = function(*args, **kwargs)
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        raise TypeError("Native operation must be synchronous")
+    return result
+
 
 @dataclass(frozen=True)
 class Operation:
@@ -27,9 +42,18 @@ class Operation:
             if not callable(self.function):
                 raise TypeError("A standalone operation must be callable")
         else:
-            from kkrunner.backends.support.class_helper import static_methods
-            if self.method not in static_methods(self.backend):
-                raise ValueError(f"{self.backend.__name__}.{self.method} is not a static backend operation")
+            backend = self.backend
+            if not isinstance(backend, type) or backend.__qualname__ != backend.__name__:
+                raise TypeError("Backend must be a top-level class")
+            if (not isinstance(self.method, str) or self.method.startswith("_")
+                    or not isinstance(vars(backend).get(self.method), staticmethod)):
+                raise ValueError(f"{backend.__name__}.{self.method} is not a static backend operation")
+
+    def resolve(self) -> Callable:
+        """Resolve the selected callable without requiring a backend instance."""
+        if self.backend is None:
+            return self.function
+        return getattr(self.backend, self.method)
 
     @classmethod
     def for_backend(cls, backend: type, method: str):
@@ -39,21 +63,3 @@ class Operation:
     @classmethod
     def standalone(cls, function: Callable):
         return cls(function=function)
-
-
-class RunningCommand(Protocol):
-    """A running command with independently readable output streams."""
-
-    stdout: asyncio.StreamReader
-    stderr: asyncio.StreamReader
-    stdin: asyncio.StreamWriter | None
-    pid: int
-    returncode: int | None
-
-    async def wait(self) -> int: ...
-
-    def terminate(self) -> None: ...
-
-    def kill(self) -> None: ...
-
-

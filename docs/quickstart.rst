@@ -22,7 +22,7 @@ output. The supervised backend establishes its initial observation connection
 as part of submission, before starting the calculation. It needs no separate
 FOLLOW request or observer-start timeout. Detached execution continues after
 the observer disconnects; missed live-only bytes cannot be replayed.
-For PSI/J or detached direct execution, declare named output files to capture
+For scheduler or detached direct execution, declare named output files to capture
 their streams. Named files are also necessary for replay after disconnect.
 
 Use a target address to run on another computer, and select the backend
@@ -33,14 +33,14 @@ independently. The default is direct execution, local or over SSH.
    from kkrunner import run
 
    run("program", target="user@cluster", mpi=8)
-   run("program", target="user@cluster", backend="psij",
+   run("program", target="user@cluster", backend="slurm",
        output_file="stdout.txt")
 
 Submit without waiting
 ----------------------
 
-:func:`kkrunner.submit` starts an independent calculation and returns its
-Run without an observer. Use a detached backend, or explicitly set
+:meth:`kkrunner.Run.submit` starts an independent calculation without an
+observer. Create the Run first; use a detached backend, or explicitly set
 ``detached=True`` for Direct execution. Call ``wait()`` when you want to observe
 and finalize the result. Name output files to retain output produced while
 no observer is attached.
@@ -49,11 +49,13 @@ no observer is attached.
 
    import tempfile
    from pathlib import Path
-   from kkrunner import submit
+   from kkrunner import ExecutionSpec, FilePlan, Run
 
    with tempfile.TemporaryDirectory() as directory:
-       job = submit([sys.executable, "-c", "print(42)"],
-                    backend="kkrunner", directory=directory, output_file="stdout.txt")
+       job = Run.create(ExecutionSpec([sys.executable, "-c", "print(42)"],
+                        file_plan=FilePlan(directory=directory, output_file="stdout.txt")),
+                        backend="kkrunner")
+       job.submit()
        print(job.wait().return_code)
        print(Path(directory, "stdout.txt").read_text().strip())
 
@@ -79,13 +81,12 @@ while ``submit()`` followed by ``wait()`` separates those steps.
    import sys
    import tempfile
    from pathlib import Path
-   from kkrunner import ExecutionSpec, Run
+   from kkrunner import ExecutionSpec, FilePlan, Run
 
    workspace = tempfile.TemporaryDirectory()
    spec = ExecutionSpec(
        [sys.executable, "-c", "print(42)"],
-       directory=workspace.name,
-       output_file="stdout.txt",
+       file_plan=FilePlan(directory=workspace.name, output_file="stdout.txt"),
    )
    runner = Run.create(spec)
    outcome = runner.run()
@@ -118,7 +119,7 @@ as a process count, a launcher or an explicit MpiSpec.
 ``outcome`` contains execution facts, including the backend return code and
 stream paths. It contains no application-specific parsed result. Required
 outputs must exist after a successful command; declare optional outputs with
-:class:`~kkrunner.TaskFile` as described in :doc:`files`.
+:class:`~kkrunner.FileSpec` as described in :doc:`files`.
 
 ``Run.create()`` alone does not submit the program. Output paths are opened at
 submission. To transfer additional resources to the Run, pass

@@ -1,8 +1,18 @@
 """Public result-file terminology and client ownership."""
 
+import kkrunner.client.file_session as file_session_module
+from kkrunner import FilePlan
+from ._helpers import attached_file_fixture
+from ._helpers import mapped_file_session, discover_and_collect
+
+import asyncio
+from ._helpers import save_snapshot
+
 from kkrunner import RunFileState
 from kkrunner.client import ExecutionClient, FileAccess, LocalTarget, SshTarget
-from kkrunner.files import FileManifest, FileState
+from kkrunner.files import FileEntry, FileManifest, FileState, OutputFiles, OutputDeclarations
+from kkrunner.files.transport import requires_file_transfer
+from kkrunner.targets.implementations.unavailable import UnavailableTarget
 
 
 def test_result_file_names_use_canonical_public_api():
@@ -17,32 +27,31 @@ def test_result_file_retrieval_is_target_only():
     remote = FileAccess(SshTarget("cluster"))
     assert not local.target.supports_file_transfer
     assert remote.target.supports_file_transfer
-    assert not local.target.transfers_files()
-    assert remote.target.transfers_files()
-    assert not remote.target.transfers_files(shared_filesystem=True)
-    assert callable(local.fetch_result_files)
-    assert callable(remote.fetch_result_files)
+    assert not requires_file_transfer(local.target)
+    assert requires_file_transfer(remote.target)
+    assert not requires_file_transfer(remote.target, shared_filesystem=True)
+    assert not requires_file_transfer(UnavailableTarget({"kind": "unsupported"}))
 
 
 def test_capture_excludes_skipped_local_copies_and_unmatched_glob_files(tmp_path):
     """An old local match is not an output version of the new remote run."""
     from kkrunner.files import FileEntry
-    from kkrunner.files.availability import capture_result_files
+    from kkrunner.files.availability import capture_result_files, discover_local_files
 
     stale = tmp_path / "artifact-old.dat"
     current = tmp_path / "artifact-new.dat"
     wildcard = tmp_path / "artifact-*.dat"
-    stale.write_text("older run")
     current.write_text("new run")
-    manifest = FileManifest(outputs=(
-        FileEntry(local_path=str(wildcard), availability_state="available"),
+    manifest = discover_local_files(FileManifest(outputs=OutputDeclarations((
+        FileEntry(local_path=str(wildcard), kind="pattern", availability_state="pending"),
         FileEntry(local_path=str(stale), availability_state="skipped"),
-        FileEntry(local_path=str(current), source_pattern=str(wildcard), availability_state="available"),
-    ))
+    ))))
+    # A new match after discovery must not enter the frozen result set.
+    stale.write_text("older run")
     captured = capture_result_files(manifest)
     assert tuple(str(version.path) for version in captured.output_versions) == (str(current),)
-    assert captured.outputs[1].availability_state == "skipped"
-    assert captured.outputs[2].availability_state == "available"
+    assert captured.outputs[0].availability_state == "skipped"
+    assert captured.outputs[1].availability_state == "available"
 
 
 def test_capture_still_discovers_pending_local_outputs(tmp_path):
@@ -51,9 +60,9 @@ def test_capture_still_discovers_pending_local_outputs(tmp_path):
 
     output = tmp_path / "locally-generated.out"
     output.write_text("current")
-    captured = capture_result_files(FileManifest(outputs=(
+    captured = capture_result_files(FileManifest(outputs=OutputDeclarations((
         FileEntry(local_path=str(output), availability_state="pending"),
-    )))
+    ))))
     assert tuple(str(version.path) for version in captured.output_versions) == (str(output),)
     assert captured.outputs[0].availability_state == "available"
 
@@ -63,9 +72,9 @@ def test_local_staging_versions_inputs_before_launch_and_caches_afterwards(tmp_p
 
     from kkrunner import ExecutionSpec, RunState
     from kkrunner.backends import DirectBackend
-    from kkrunner.files import TaskFile
+    from kkrunner.files import FileSpec
     from kkrunner.files.versions import file_digest
-    from kkrunner.runs.base import RunStatus
+    from kkrunner.execution import ExecutionStatus
 
     source = tmp_path / "input"
     tau = tmp_path / "tau"
@@ -77,28 +86,34 @@ def test_local_staging_versions_inputs_before_launch_and_caches_afterwards(tmp_p
     with source.open("w+") as stream:
         stream.write("launch input")
         spec = ExecutionSpec(
-            argv=(sys.executable,), directory=tmp_path,
-            stdin=stream, input_files=(TaskFile(tau, kind="directory"),),
-            output_file=output, cache_files=(cache,),
+            argv=(sys.executable,),
+            file_plan=FilePlan(
+            directory=tmp_path,
+            stdin=stream,
+            input_files=(FileSpec(tau, kind="directory"),),
+            output_file=output,
+            cache_files=(cache,),
+        ),
         )
-        part_files = ExecutionClient(DirectBackend).file_session(spec)
-        part_files.prepare_submission()
-        before = part_files.files
+
+        directory, staging = mapped_file_session(ExecutionClient(DirectBackend), spec.file_plan)
+        _, before = file_session_module.prepare_submission(staging.target, staging.files, directory, spec=spec, allow_live_streams=True)
+        part_files = attached_file_fixture(staging.target, before)
         assert source.read_text() == "launch input"
         assert before.input_version(source).digest == file_digest(source)
-    assert before.input_version(tau).is_current()
-    assert not before.output_versions and not before.cache_versions
+    assert before.input_version(tau / "mesh").is_current()
+    assert not before.output_versions
 
     source.write_text("different input")
     (tau / "mesh").write_text("different mesh")
     output.write_text("run output")
     cache.write_text("new cache")
-    result = part_files.finalize(RunStatus(RunState.FINISHED, return_code=0))
+    result = discover_and_collect(part_files, ExecutionStatus(RunState.FINISHED, return_code=0))
     assert result.input_versions == before.input_versions
     assert all(version.state() is FileState.OVERWRITTEN for version in result.input_versions)
     assert result.output_versions[0].is_current()
-    assert result.cache_versions[0].path == cache
-    assert result.cache_versions[0].is_current()
+    assert result.caches[0].availability_state == "available"
+    assert cache.read_text() == "new cache"
 
 
 def test_local_history_retrieval_does_not_change_missing_artifact_metadata(tmp_path):
@@ -108,11 +123,11 @@ def test_local_history_retrieval_does_not_change_missing_artifact_metadata(tmp_p
 
     output = tmp_path / "output"
     output.write_text("result")
-    files = capture_result_files(FileManifest(stdout=FileEntry(str(output))))
+    files = capture_result_files(FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output)))))
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
     record = manager.store.save(manager.new_record(directory=tmp_path, target=LocalTarget(), files=files))
-    record = manager.transition(record, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0,
+    record = save_snapshot(record, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0,
                                 execution=record.execution.submitted("historical"))
     output.unlink()
 
@@ -134,8 +149,11 @@ def test_local_and_shared_result_fetch_do_not_copy(tmp_path, monkeypatch):
     async def unexpected(*args, **kwargs):
         raise AssertionError("No transfer or remote discovery expected")
 
-    monkeypatch.setattr(SshTarget, "expand_files", unexpected)
-    monkeypatch.setattr(SshTarget, "get_file", unexpected)
+    from kkrunner.files import transport as file_transport
+    monkeypatch.setattr(SshTarget, "call_async", unexpected)
+    monkeypatch.setattr(SshTarget, "call_stream", unexpected)
+    monkeypatch.setattr(file_transport, "get_files",
+                        lambda *a, **k: pytest.fail("No transfer expected"))
     for target, mapping in (
         (LocalTarget(), None),
         (SshTarget("cluster"), FileMapping(str(tmp_path), "/work", shared_filesystem=True)),
@@ -144,9 +162,31 @@ def test_local_and_shared_result_fetch_do_not_copy(tmp_path, monkeypatch):
         record = manager.new_record(
             directory=tmp_path, remote_directory=None if mapping is None else "/work",
             target=target,
-            files=FileManifest(stdout=FileEntry(str(source)), mapping=mapping),
+            files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(source))), mapping=mapping),
         )
-        assert access.resolve_result_files(record, (source,)) == ()
-        assert access.fetch_result_files(record, (source,), destinations={source: destination}) == ()
+        root, resolved = access.resolve_result_files(record, {source: None})
+        assert root is None and tuple(resolved) == ()
     assert not destination.exists()
     assert source.read_text() == "result"
+
+
+def test_manifest_state_needs_no_more_file_reads_after_overwrite(tmp_path, monkeypatch):
+    from kkrunner.files import FileVersion
+
+    overwritten = tmp_path / "overwritten"
+    untouched = tmp_path / "untouched"
+    overwritten.write_bytes(b"old")
+    untouched.write_bytes(b"other")
+    versions = tuple(FileVersion.capture(path) for path in (overwritten, untouched))
+    manifest = FileManifest(outputs=OutputFiles(tuple(FileEntry(v.path, version=v) for v in versions),
+                                                captured_at="2026-01-01T00:00:00+00:00"))
+    overwritten.write_bytes(b"new content")
+    original_state = FileVersion.state
+
+    def observe(version):
+        if version.path == untouched:
+            raise AssertionError("No further filesystem observation is needed")
+        return original_state(version)
+
+    monkeypatch.setattr(FileVersion, "state", observe)
+    assert manifest.state is FileState.OVERWRITTEN

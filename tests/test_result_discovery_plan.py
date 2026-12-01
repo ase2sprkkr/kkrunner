@@ -1,0 +1,140 @@
+from ._helpers import collect_fixture, file_fixture
+from kkrunner.files import OutputDeclarations, OutputFiles
+"""The same result declaration policy applies before local or remote capture."""
+from pathlib import Path
+
+import pytest
+
+from kkrunner.files.availability import record_result_patterns, result_discovery_plan
+from kkrunner.files.manifest import FileEntry, FileManifest
+
+
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("kind", ["pattern", "tree"])
+@pytest.mark.parametrize("role, optional, require_outputs", [
+    ("output", False, True),
+    ("output", True, True),
+    ("output", False, False),
+    ("cache", False, True),
+])
+def test_result_plan_classifies_missing_declarations(tmp_path, remote, kind, role, optional, require_outputs):
+    local, target = tmp_path / "local", tmp_path / "remote"
+    first = FileEntry(local / "first*.dat", target / "first*.dat", kind="pattern", availability_state="pending")
+    name = "missing*" if kind == "pattern" else "missing-dir"
+    missing = FileEntry(local / name, target / name, kind=kind,
+                        optional=optional, availability_state="pending")
+    files = FileManifest(outputs=OutputDeclarations((first, missing) if role == "output" else (first,), caches=(missing,) if role == "cache" else ()),)
+    observations = [
+        ("output", first, [(str((target if remote else local) / "first-one.dat"), "file")]),
+        (role, missing, []),
+    ]
+    mapping = (lambda path: local / Path(path).name) if remote else None
+    required = role == "output" and not optional and require_outputs
+
+    if remote and required:
+        reason = "directory did not exist" if kind == "tree" else "pattern did not match any files"
+        with pytest.raises(FileNotFoundError, match=reason):
+            record_result_patterns(files, observations, remote_to_local=mapping,
+                                   require_outputs=require_outputs)
+        # No successful prefix of a failed remote discovery becomes a plan.
+        assert files.outputs[0] == first
+        assert all(entry.kind in ("pattern", "tree") for entry in files.result_files)
+        return
+
+    result = record_result_patterns(files, observations, remote_to_local=mapping,
+                                    require_outputs=require_outputs)
+    assert isinstance(result.outputs, OutputFiles)
+    assert result.freeze_outputs() is result
+    member, = [entry for entry in result.outputs if entry.local_path == str(local / "first-one.dat")]
+    assert member.kind == "file"
+    assert member.availability_state == ("pending" if remote else "available")
+    assert bool(result.failed_files) == required
+    remaining = [entry for entry in result.result_files if entry.local_path == missing.local_path]
+    if required:
+        assert remaining[0].availability_state == "failed"
+    elif kind == "tree":
+        assert remaining[0].availability_state == "skipped"
+        assert remaining[0].kind == "directory"
+    else:
+        assert not remaining
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_result_discovery_requests_keep_roles_and_literal_kinds(tmp_path, remote):
+    local, target = tmp_path / "local", tmp_path / "remote"
+    stream = FileEntry(local / "out", target / "out")
+    pattern = FileEntry(local / "part*", target / "part*", kind="pattern")
+    alias = FileEntry(local / "alias" / "part*", target / "part*", kind="pattern", optional=True)
+    literal = FileEntry(local / "part*", target / "part*", kind="file")
+    tree = FileEntry(local / "tree", target / "tree", kind="tree")
+    excluded = FileEntry(local / "scratch", target / "scratch", kind="tree", collect=False)
+    done = FileEntry(local / "done", target / "done", availability_state="available")
+    remote_only = FileEntry(remote_path=target / "cache")
+    files = FileManifest( outputs=OutputDeclarations((pattern, alias, literal, tree, excluded, done), caches=(remote_only, pattern), stdout=stream),)
+
+    exact, expansions, requests = result_discovery_plan(files, remote=remote, include_streams=False)
+    assert [(role, entry) for role, entry, _ in exact] == ([] if remote else [("output", literal)])
+    assert [(role, entry) for role, entry, _ in expansions] == [
+        ("output", pattern), ("output", alias), ("output", tree), ("cache", pattern),
+    ]
+    expected = [(str(target / "part*"), "pattern"), (str(target / "tree"), "tree")] if remote else [
+        (str(local / "part*"), "file"), (str(local / "part*"), "pattern"),
+        (str(local / "alias" / "part*"), "pattern"), (str(local / "tree"), "tree"),
+    ]
+    assert requests == expected
+    assert all(request in requests for _, _, request in exact + expansions)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_result_discovery_rejects_kind_conflict_with_known_literal(tmp_path, remote):
+    local, target = tmp_path / "local", tmp_path / "remote"
+    tree = FileEntry(local / "tree", target / "tree", kind="tree")
+    literal = FileEntry(local / "tree" / "member", target / "tree" / "member", kind="directory")
+    files = FileManifest(outputs=OutputDeclarations((tree, literal)))
+    root = target if remote else local
+    matches = [(str(root / "tree"), "directory"), (str(root / "tree" / "member"), "file")]
+    mapping = (lambda path: local / Path(path).relative_to(target)) if remote else None
+    with pytest.raises(ValueError, match="Conflicting result member kinds"):
+        record_result_patterns(files, [("output", tree, matches)], remote_to_local=mapping)
+    assert files.outputs.entries == (tree, literal)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_result_discovery_promotes_known_member_without_replacing_identity(tmp_path, remote):
+    local, target = tmp_path / "local", tmp_path / "remote"
+    declaration = FileEntry(local / "part*", target / "part*", kind="pattern")
+    known = FileEntry(local / "part-one", target / "part-one", optional=True,
+                      availability_state="available", write=True)
+    files = FileManifest(outputs=OutputDeclarations((known, declaration)))
+    match = str((target if remote else local) / "part-one")
+    mapping = (lambda path: local / Path(path).name) if remote else None
+    result = record_result_patterns(files, [("output", declaration, [(match, "file")])],
+                                    remote_to_local=mapping)
+    member, = result.outputs
+    assert member.local_path == known.local_path
+    assert member.remote_path == known.remote_path
+    assert member.write
+    assert member.availability_state == "available"
+    assert not member.optional
+
+
+@pytest.mark.parametrize("kind", ["file", "pattern"])
+def test_collection_and_capture_require_materialized_outputs(tmp_path, monkeypatch, kind):
+    from kkrunner.execution import ExecutionStatus, RunState
+    from kkrunner.files.availability import snapshot_result_files
+    from kkrunner.targets import LocalTarget
+
+    entry = FileEntry(tmp_path / "result", kind=kind)
+    files = FileManifest(outputs=OutputDeclarations((entry,)))
+    session = file_fixture(LocalTarget(), files)
+    status = ExecutionStatus(RunState.FINISHED, return_code=0)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Neither collection nor capture may materialize declarations")
+
+    monkeypatch.setattr(FileManifest, "freeze_outputs", unexpected)
+    with pytest.raises(ValueError, match="materialized output membership"):
+        collect_fixture(session, status)
+    with pytest.raises(ValueError, match="materialized output membership"):
+        snapshot_result_files(files, sync=False)
+    assert session.files is files

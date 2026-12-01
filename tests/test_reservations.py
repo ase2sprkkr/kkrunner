@@ -1,3 +1,7 @@
+from kkrunner import FilePlan
+from ._helpers import mapped_file_session, save_snapshot
+
+from kkrunner.execution import ExecutionStatus
 """Reservations protect files and identities before any backend side effects."""
 
 from dataclasses import replace
@@ -5,18 +9,20 @@ from types import SimpleNamespace
 
 import pytest
 
+from kkrunner.files.availability import capture_result_files
 from kkrunner import RunFileState
 from kkrunner.runs import DuplicateSubmissionError
 from kkrunner import ExecutionSpec, RunManager, RunStore
-from kkrunner.files import FileEntry, FileManifest, FileMapping
-from kkrunner.client import ExecutionClient, SshTarget, StagingSpec
+from kkrunner.files import FileEntry, FileManifest, FileMapping, OutputFiles, OutputDeclarations
+from kkrunner.client import ExecutionClient, SshTarget
+from kkrunner.files import FileMapping
 from kkrunner.runs.conflicts import submission_conflicts
 
 
 def test_default_remote_root_resolves_before_reservation_without_staging(tmp_path, monkeypatch):
     calls = []
 
-    async def fake_run(self, command, **kwargs):
+    def fake_run(self, command, **kwargs):
         calls.append(command)
         assert command == ("sh", "-c", 'printf "%s" "$HOME"')
         return SimpleNamespace(stdout=b"/home/tester\n")
@@ -26,12 +32,18 @@ def test_default_remote_root_resolves_before_reservation_without_staging(tmp_pat
     manager = RunManager(RunStore(tmp_path / "runs"))
     spec = ExecutionSpec(
         ["unused"],
+        file_plan=FilePlan(
         directory=tmp_path / "case",
         output_file=tmp_path / "case/stdout",
-        staging=StagingSpec(local_root=tmp_path),
+        mapping=FileMapping(local_root=tmp_path),
+    ),
     )
     first = client.create_run(spec, tracked=manager)
-    directory, files = first._file_session.submission_footprint()
+    assert first.record.execution.directory.remote is None
+    assert first.record.files.stdout.remote_path is None
+    assert calls == []
+    staging_directory, with_session = mapped_file_session(client, spec.file_plan)
+    directory, files = staging_directory, with_session.files
     resolved = replace(first.record, execution=replace(first.record.execution, directory=directory), files=files)
     manager.reserve(resolved)
 
@@ -51,7 +63,7 @@ def test_explicit_shared_filesystem_connects_different_host_aliases(tmp_path):
         remote_directory="/shared/work",
         target=SshTarget("host-a"),
         files=FileManifest(
-            stdout=FileEntry(str(tmp_path / "one/out"), "/shared/work/out"),
+            outputs=OutputDeclarations(stdout=FileEntry(str(tmp_path / "one/out"), "/shared/work/out")),
             mapping=FileMapping(str(tmp_path / "one"), "/shared/work", filesystem_id="shared"),
         ),
     )
@@ -60,7 +72,7 @@ def test_explicit_shared_filesystem_connects_different_host_aliases(tmp_path):
         remote_directory="/shared/work",
         target=SshTarget("host-b"),
         files=FileManifest(
-            stdout=FileEntry(str(tmp_path / "two/out"), "/shared/work/out"),
+            outputs=OutputDeclarations(stdout=FileEntry(str(tmp_path / "two/out"), "/shared/work/out")),
             mapping=FileMapping(str(tmp_path / "two"), "/shared/work", filesystem_id="shared"),
         ),
     )
@@ -82,12 +94,18 @@ def test_harmless_observation_does_not_steal_processing_claim(tmp_path):
     from kkrunner import RunState
 
     record = manager.store.save(manager.new_record(
-        directory=tmp_path, processing_required=True, files=FileManifest(stdout=FileEntry(str(output)))
+        directory=tmp_path, processing_required=True, files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output))))
     ))
-    record = manager.complete(record, state=RunState.FINISHED, file_state=RunFileState.POSTPROCESSING, return_code=0, artifacts_available=True)
+    record = save_snapshot(
+        record,
+        state=RunState.FINISHED,
+        file_state=RunFileState.POSTPROCESSING,
+        return_code=0,
+        files=capture_result_files(record.files),
+    )
 
     def process(outcome):
-        manager.transition(manager.store.get(record.id), message="Independent observation")
+        manager.store.get(record.id).update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
         return 42
 
     assert manager.retry_postprocessing(record.id, process) == 42
@@ -105,8 +123,8 @@ def test_distinct_local_inputs_mapped_to_same_target_conflict_if_uploaded(tmp_pa
             directory=root, remote_directory="/shared", target=SshTarget("cluster"),
             files=FileManifest(
                 inputs=(FileEntry(str(root / "Fe.pot"), "/shared/Fe.pot"),),
-                stdout=FileEntry(str(root / f"{name}.out"), f"/shared/{name}.out"),
-                mapping=FileMapping(str(root), "/shared", input_sync=policy),
+                outputs=OutputDeclarations(stdout=FileEntry(str(root / f"{name}.out"), f"/shared/{name}.out")),
+                mapping=FileMapping(str(root), "/shared"), input_sync=policy,
             ),
         )
     first, second = record("one"), record("two")
@@ -121,9 +139,11 @@ def test_local_alias_and_canonical_wildcard_conflict(tmp_path):
     alias.symlink_to(actual, target_is_directory=True)
     manager = RunManager(RunStore(tmp_path / "runs"))
     def record(path, *, output):
-        return manager.new_record(directory=tmp_path, files=FileManifest.from_spec(
-            ExecutionSpec(argv=(), directory=tmp_path,
-                          **({"output_files": (path,)} if output else {"input_files": (path,)}))))
+        return manager.new_record(directory=tmp_path, files=FileManifest.from_plan(
+            ExecutionSpec(
+                argv=(),
+                file_plan=FilePlan(directory=tmp_path, **({"output_files": (path,)} if output else {"input_files": (path,)})),
+            ).file_plan))
     assert submission_conflicts(record(alias / "*.dat", output=True),
                                 record(actual / "result.dat", output=False))
 
@@ -147,3 +167,101 @@ def test_reservation_rejects_record_created_before_atomic_activation(tmp_path, m
     with pytest.raises(ValueError, match="already exists"):
         manager.reserve(record, preprocessing=preprocessing)
     assert peer.get(record.id).state == RunState.FAILED
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_reactivation_checks_the_manifest_it_will_publish(tmp_path, monkeypatch, memory):
+    from kkrunner import MemoryRunStore, RunState
+    from kkrunner.execution import ExecutionStatus
+    from kkrunner.runs import FailurePhase
+
+    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
+    manager = RunManager(store)
+    old = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(tmp_path / "old")))
+    new = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(tmp_path / "new")))
+    historical = store.save(replace(
+        manager.new_record(directory=tmp_path, files=old),
+        state=RunState.FINISHED, return_code=0, file_state=RunFileState.FAILED,
+        file_failure_phase=FailurePhase.DOWNLOAD,
+    ))
+    active = manager.reserve(manager.new_record(directory=tmp_path, files=new))
+    active = active.update_native(ExecutionStatus(RunState.RUNNING))
+
+    checked = []
+    check = manager._check_conflicts
+
+    def observe(candidate, stores):
+        checked.append(candidate)
+        check(candidate, stores)
+
+    monkeypatch.setattr(manager, "_check_conflicts", observe)
+    with manager._try_file_ownership(historical, required=True) as (current, owned):
+        assert owned
+        with pytest.raises(DuplicateSubmissionError) as error:
+            manager._reactivate_file_reservation(current, RunFileState.COLLECTING, files=new)
+        assert error.value.conflicts == (active,)
+        assert store.get(current.id) == current
+        assert checked[-1].files == new
+        manager.mark_failed(active)
+        published = manager._reactivate_file_reservation(current, RunFileState.COLLECTING, files=new)
+    assert published == checked[-1] == store.get(historical.id)
+    assert published.files == new
+
+
+def test_reservations_lock_the_instance_that_writes_history(tmp_path, monkeypatch):
+    from kkrunner import RunState
+    from contextlib import contextmanager
+
+    primary = RunStore(tmp_path / "runs")
+    owner = RunStore(primary.directory)
+    manager = RunManager(primary)
+    files = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(tmp_path / "out")))
+    historical = owner.save(replace(
+        RunManager(owner).new_record(directory=tmp_path, files=files),
+        state=RunState.FINISHED, return_code=0, file_state=RunFileState.FAILED,
+    ))
+    acquired = []
+
+    def observe(store):
+        lock = store.submission_lock
+
+        @contextmanager
+        def submission_lock():
+            with lock():
+                acquired.append(store)
+                yield
+
+        monkeypatch.setattr(store, "submission_lock", submission_lock)
+
+    observe(primary)
+    observe(owner)
+    with manager._try_file_ownership(historical, required=True) as (current, owned):
+        assert owned
+        published = manager._reactivate_file_reservation(current, RunFileState.COLLECTING)
+    assert acquired == [owner]
+    assert published.store is owner
+
+    acquired.clear()
+    fresh = RunManager(owner).new_record(directory=tmp_path)
+    reserved = manager.reserve(fresh)
+    assert acquired == [primary]
+    assert reserved.store is primary
+
+
+def test_processing_reserves_cache_members_without_content_versions(tmp_path):
+    from kkrunner import RunState
+
+    cache = tmp_path / "cache[1].dat"
+    cache.write_text("mutable")
+    member = FileEntry(cache, availability_state="available")
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    processing = replace(
+        manager.new_record(directory=tmp_path, files=FileManifest(
+            outputs=OutputFiles(captured_at="2026-10-17T12:34:56+00:00", caches=(member,)),
+        ), processing_required=True),
+        state=RunState.FINISHED, file_state=RunFileState.POSTPROCESSING,
+    )
+    writer = manager.new_record(directory=tmp_path, files=FileManifest(
+        outputs=OutputDeclarations(stdout=FileEntry(cache)),
+    ))
+    assert submission_conflicts(writer, processing)

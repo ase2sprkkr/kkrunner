@@ -1,9 +1,8 @@
-"""Shared close semantics across output files and owned resources."""
+"""Shared close semantics for execution-owned streams."""
 
 import pytest
 
-from kkrunner.runs.base import ExecutionResources
-from kkrunner.files.streams import close_output_files
+from kkrunner.files.streams import _close_distinct
 
 
 class _Closable:
@@ -22,49 +21,24 @@ class _Closable:
             raise self.error
 
 
-def test_close_output_files_attempts_all_after_error_and_deduplicates():
-    calls = []
-    error = OSError("first output refused close")
-    first = _Closable("stdout", calls, error)
-    second = _Closable("stderr", calls)
-    with pytest.raises(OSError, match="first output refused close") as caught:
-        close_output_files(first, first, second, None, "/tmp/a-path")
-    assert caught.value is error
-    assert calls == ["stdout", "stderr"]
-    assert first.closed and second.closed
-
-
-def test_execution_resources_close_attempts_all_and_preserves_first_failure():
+def test_owned_streams_close_attempts_all_and_preserves_first_failure():
     calls = []
     error = ValueError("broken close")
     first = _Closable("first", calls, error)
     second = _Closable("second", calls)
-    resources = ExecutionResources(first, first, second)
     with pytest.raises(ValueError, match="broken close") as caught:
-        resources.close()
+        _close_distinct((first, first, second))
     assert caught.value is error
-    assert resources.closed
-    resources.close()
+    assert first.closed and second.closed
     assert calls == ["first", "second"]
 
 
-def test_execution_resources_can_suppress_close_errors_with_preclosed_resources():
+def test_owned_streams_can_suppress_close_errors_with_preclosed_resources():
     calls = []
     already = _Closable("preclosed", calls)
     already.closed = True
     failure = _Closable("failure", calls, RuntimeError("ignored"))
     final = _Closable("final", calls)
-    resources = ExecutionResources(already, failure, final)
-    resources.close(suppress_errors=True)
+    _close_distinct((already, failure, final), suppress_errors=True)
     assert calls == ["failure", "final"]
-    assert resources.closed
-
-
-def test_detach_uses_nondestructive_cleanup_exactly_once():
-    calls = []
-    resource = _Closable("delete files", calls)
-    resources = ExecutionResources(resource, on_detach=lambda: calls.append("close handles"))
-    resources.close(detach=True)
-    resources.close()
-    assert resources.closed
-    assert calls == ["close handles"]
+    assert failure.closed and final.closed

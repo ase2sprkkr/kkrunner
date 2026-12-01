@@ -1,7 +1,14 @@
 """Behavioral contracts introduced by the extraction, without application imports."""
 
+from kkrunner import FilePlan
+from ._helpers import use_test_client
+
+from ._helpers import save_snapshot
+
+from kkrunner.files.availability import capture_result_files
 from kkrunner import RunFileState
-from kkrunner.client import ExecutionClient, StagingSpec
+from kkrunner.client import ExecutionClient
+from kkrunner.files import FileMapping, OutputDeclarations
 import json
 import subprocess
 import sys
@@ -9,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -27,15 +34,16 @@ def pending(manager, directory):
     record = manager.store.save(manager.new_record(
         directory=directory,
         processing_required=True,
-        files=FileManifest(stdout=FileEntry(local_path=str(output))),
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output)))),
         metadata={"example": {"label": "answer", "tags": ["one"]}},
     ))
-    return manager.complete(
+    return save_snapshot(
         record,
-        state=RunState.FINISHED, file_state=RunFileState.POSTPROCESSING,
+        state=RunState.FINISHED,
+        file_state=RunFileState.POSTPROCESSING,
         return_code=0,
         execution=record.execution.submitted("test-backend"),
-        artifacts_available=True,
+        files=capture_result_files(record.files),
     )
 
 
@@ -178,8 +186,7 @@ def test_managed_execution_needs_no_result_processor(tmp_path, monkeypatch):
     run = ExecutionClient(SupervisedBackend).create_run(
         ExecutionSpec(
             [sys.executable, "-c", "print(42)"],
-            directory=tmp_path,
-            output_file=tmp_path / "stdout.txt",
+            file_plan=FilePlan(directory=tmp_path, output_file=tmp_path / "stdout.txt"),
         ), tracked=manager,
     )
     assert isinstance(run.run(), ExecutionOutcome)
@@ -194,8 +201,7 @@ def test_required_processing_can_be_supplied_after_restart(tmp_path, monkeypatch
     run = ExecutionClient(SupervisedBackend).create_run(
         ExecutionSpec(
             [sys.executable, "-c", "print(42)"],
-            directory=tmp_path,
-            output_file=tmp_path / "stdout.txt",
+            file_plan=FilePlan(directory=tmp_path, output_file=tmp_path / "stdout.txt"),
         ), tracked=manager,
         processing_required=True,
     )
@@ -219,8 +225,7 @@ def test_local_observation_detaches_without_stopping_backend(tmp_path, monkeypat
     run = ExecutionClient(SupervisedBackend).create_run(
         ExecutionSpec(
             [sys.executable, "-c", "import time; time.sleep(.4); print(42)"],
-            directory=tmp_path,
-            output_file=tmp_path / "stdout.txt",
+            file_plan=FilePlan(directory=tmp_path, output_file=tmp_path / "stdout.txt"),
         ), tracked=manager,
     )
     run.submit()
@@ -235,28 +240,91 @@ def test_local_observation_detaches_without_stopping_backend(tmp_path, monkeypat
     assert other.store.get(run.id).state == RunState.FINISHED
 
 
-def test_refresh_captures_artifacts_without_result_processor(tmp_path, monkeypatch):
-    from kkrunner.runs import RunStatus
-    from kkrunner.backends import DirectBackend
-    from kkrunner.client.pool import ClientPool
 
-    manager = RunManager(RunStore(tmp_path / "runs"), client_pool=ClientPool())
+@pytest.mark.skipif(sys.platform == "win32", reason="The supervisor requires POSIX")
+def test_tracked_execution_survives_observer_process_death(tmp_path, monkeypatch):
+    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "backend-state"))
+    store = tmp_path / "runs"
+    release = tmp_path / "release"
+    script = """
+import os, sys
+from pathlib import Path
+from kkrunner import ExecutionSpec, RunStore
+from kkrunner.backends import SupervisedBackend
+from kkrunner.client import ExecutionClient
+from kkrunner.runs.manager import RunManager
+
+root = Path(sys.argv[1])
+manager = RunManager(RunStore(root / "runs"))
+run = ExecutionClient(SupervisedBackend).create_run(
+    ExecutionSpec(
+        (sys.executable, "-u", "-c", sys.argv[2]),
+        file_plan=FilePlan(directory=root, output_file=root / "stdout.txt", output_files=(root / "answer.txt",)),
+    ),
+    tracked=manager, detached=True,
+)
+(root / "run-id").write_text(run.id)
+
+def crash(text, kind):
+    if "started" in text:
+        os._exit(17)
+
+run.add_output_listener(crash)
+run.run()
+"""
+    calculation = (
+        "import time; from pathlib import Path\n"
+        "print('started', flush=True)\n"
+        "deadline = time.monotonic() + 40\n"
+        "while not Path('release').exists():\n"
+        "    if time.monotonic() >= deadline: raise TimeoutError('not released')\n"
+        "    time.sleep(.05)\n"
+        "Path('answer.txt').write_text('42')\n"
+        "print('finished', flush=True)\n"
+    )
+    try:
+        child = subprocess.run(
+            [sys.executable, "-c", script, str(tmp_path), calculation], timeout=20,
+        )
+        assert child.returncode == 17
+        run_id = (tmp_path / "run-id").read_text()
+        other = RunManager(RunStore(store))
+        record = other.store.get(run_id)
+        assert not record.state.is_terminal
+        assert record.execution.backend_id is not None
+        attached = other.attach(run_id)
+    finally:
+        release.touch()
+    assert attached.wait().return_code == 0
+    completed = other.store.get(run_id)
+    assert completed.state == RunState.FINISHED
+    assert completed.execution.backend_id == record.execution.backend_id
+    assert completed.files.captured_at is not None
+    assert (tmp_path / "stdout.txt").read_text().splitlines() == ["started", "finished"]
+    assert (tmp_path / "answer.txt").read_text() == "42"
+
+
+def test_refresh_captures_artifacts_without_result_processor(tmp_path, monkeypatch):
+    from kkrunner.execution import ExecutionStatus
+    from kkrunner.backends import DirectBackend
+
+    manager = RunManager(RunStore(tmp_path / "runs"))
     client = ExecutionClient(DirectBackend)
-    manager.register_client(client)
+    use_test_client(manager, client)
     output = tmp_path / "stdout.txt"
     output.write_text("42")
     record = manager.store.save(manager.new_record(
-        directory=tmp_path, backend=client.backend_config,
-        files=FileManifest(stdout=FileEntry(local_path=str(output))),
+        directory=tmp_path, backend=client.backend,
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output)))),
     ))
-    record = manager.transition(record, state=RunState.RUNNING,
+    record = save_snapshot(record, state=RunState.RUNNING,
                                 execution=record.execution.submitted("job-1"))
-    status = RunStatus(RunState.FINISHED, return_code=0)
-    pending = manager.update(record, status)
+    status = ExecutionStatus(RunState.FINISHED, return_code=0)
+    pending = record.update_native(status)
     assert pending.state == RunState.FINISHED
-    assert pending.file_state == RunFileState.COLLECTING
+    assert pending.file_state == RunFileState.DISCOVERING
     assert pending.files.captured_at is None
-    monkeypatch.setattr(client, "status_async", AsyncMock(side_effect=lambda *runs: (status,)))
+    monkeypatch.setattr(client, "status", Mock(side_effect=lambda *runs: (status,)))
     (completed,) = manager.refresh((pending,))
     assert completed.state == RunState.FINISHED
     assert completed.files.captured_at is not None
@@ -280,7 +348,7 @@ def test_current_schema_rejects_invalid_field_types(tmp_path, field, value):
     record = pending(manager, tmp_path)
     path = manager.store._path(record)
     data = json.loads(path.read_text())
-    assert data["schema_version"] == 2
+    assert data["schema_version"] == record.schema_version
     data[field] = value
     path.write_text(json.dumps(data))
     with pytest.raises(CorruptRunRecord) as error:
@@ -308,10 +376,10 @@ def test_failed_download_can_resume_without_job(tmp_path, monkeypatch):
     original_get_file = SshTarget.get_file
     fail_download = True
 
-    async def get_file(self, source, destination):
+    async def get_file(self, source, destination, **kwargs):
         if fail_download and str(source).endswith("answer.txt"):
             raise OSError("interrupted download")
-        return await original_get_file(self, source, destination)
+        return await original_get_file(self, source, destination, **kwargs)
 
     monkeypatch.setattr(SshTarget, "get_file", get_file)
     executor = ExecutionClient(SupervisedBackend, target=transport)
@@ -319,10 +387,12 @@ def test_failed_download_can_resume_without_job(tmp_path, monkeypatch):
     run = executor.create_run(
         ExecutionSpec(
             [sys.executable, "-c", "from pathlib import Path; Path('answer.txt').write_text('42'); print('done')"],
+            file_plan=FilePlan(
             directory=local,
             output_file=local / "stdout",
             output_files=(local / "answer.txt",),
-            staging=StagingSpec(local_root=local, remote_root=remote),
+            mapping=FileMapping(local_root=local, remote_root=remote),
+        ),
         ), tracked=manager,
     )
     with pytest.raises(OSError, match="interrupted download"):
@@ -341,3 +411,77 @@ def test_failed_download_can_resume_without_job(tmp_path, monkeypatch):
     assert completed.file_state == RunFileState.DONE
     assert manager.store.get(run.id).state == RunState.FINISHED
     assert (local / "answer.txt").read_text() == "42"
+
+
+@pytest.mark.parametrize("memory", [False, True])
+def test_download_reactivation_preserves_completed_members_and_native_outcome(tmp_path, memory, monkeypatch):
+    from kkrunner import MemoryRunStore
+    from kkrunner.execution import FailurePhase, ExecutionStatus
+    from kkrunner.files import OutputFiles
+
+    manager = RunManager(MemoryRunStore() if memory else RunStore(tmp_path / "runs"))
+    files = FileManifest(
+        outputs=OutputFiles((FileEntry(local_path=str(tmp_path / "answer"), availability_state="failed",
+                           availability_message="interrupted"),), stdout=FileEntry(local_path=str(tmp_path / "stdout"), availability_state="skipped")),
+    )
+    record = manager.store.save(manager.new_record(directory=tmp_path, files=files))
+    ended = record.update_native(ExecutionStatus(RunState.FINISHED))
+    failed = ended.update_files(file_state=RunFileState.FAILED,
+                                file_failure_phase=FailurePhase.DOWNLOAD,
+                                file_message="interrupted")
+    reserve = manager._reactivate_file_reservation
+
+    def refine(candidate, activate, **kwargs):
+        failed.update_native(ExecutionStatus(RunState.FAILED, return_code=7))
+        return reserve(candidate, activate, **kwargs)
+
+    monkeypatch.setattr(manager, "_reactivate_file_reservation", refine)
+    with manager._try_file_ownership(failed, required=True) as (current, owned):
+        assert owned
+        reopened = manager._reopen_download_owned(current)
+    assert reopened.file_state == RunFileState.COLLECTING
+    assert reopened.finished_at is None
+    assert reopened.file_failure_phase is None
+    assert reopened.file_message is None
+    assert reopened.state == RunState.FAILED
+    assert reopened.return_code == 7
+    assert reopened.files.stdout == files.stdout
+    assert reopened.files.outputs.entries[0].availability_state == "pending"
+    assert reopened.files.outputs.entries[0].availability_message is None
+    assert manager.store.get(failed.id) == reopened
+
+
+@pytest.mark.parametrize("processing", [False, True])
+def test_failed_file_retry_does_not_change_history_on_conflict(tmp_path, monkeypatch, processing):
+    from kkrunner import MemoryRunStore
+    from kkrunner.execution import FailurePhase, ExecutionStatus
+    from kkrunner.runs import DuplicateSubmissionError
+
+    store = MemoryRunStore()
+    manager = RunManager(store)
+    output = tmp_path / "answer"
+    output.write_text("answer")
+    manifest = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(
+        local_path=str(output), availability_state="available" if processing else "failed",
+    )))
+    if processing:
+        manifest = capture_result_files(manifest)
+    record = store.save(manager.new_record(
+        directory=tmp_path, files=manifest, processing_required=processing,
+    ))
+    ended = record.update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
+    failed = ended.update_files(file_state=RunFileState.FAILED,
+                                file_failure_phase=(FailurePhase.POSTPROCESSING if processing
+                                                    else FailurePhase.DOWNLOAD),
+                                file_message="interrupted")
+    writer = manager.new_record(directory=tmp_path, files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output)))))
+    competing = manager.reserve(writer, preprocessing=True)
+    monkeypatch.setattr(manager, "refresh", lambda *_: pytest.fail("Retry must not refresh conflicts"))
+    with pytest.raises(DuplicateSubmissionError) as error:
+        if processing:
+            manager.retry_postprocessing(failed, lambda _: pytest.fail("unexpected processor"))
+        else:
+            manager.collect_files(failed)
+    assert error.value.conflicts == (competing,)
+    assert store.get(failed.id) == failed
+    assert store.get(competing.id) == competing

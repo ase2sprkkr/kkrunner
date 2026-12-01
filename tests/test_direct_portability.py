@@ -13,7 +13,7 @@ import types
 import pytest
 
 from kkrunner.backends.implementations.direct.backend import DirectBackend
-from kkrunner.client.contracts import Operation
+from kkrunner.targets.contracts import Operation
 from kkrunner.targets.implementations.ssh.rpc import operation_command
 from kkrunner.support.decorators import portable
 
@@ -134,3 +134,21 @@ def test_portable_is_declarative_only():
 
     assert portable(example) is example
     assert example.__kkrunner_portable__ is True
+
+
+@pytest.mark.parametrize("name", [b"normal", b"a name with spaces", b"name) with (parentheses)",
+                                  "výpočet".encode("utf-8"), b"invalid\xff) name"])
+def test_proc_stat_parser_preserves_field_positions(tmp_path, name):
+    from kkrunner.support.procfs import read_proc_stat
+    from kkrunner.targets.implementations.ssh.source import portable_bundle
+
+    path = tmp_path / "stat"
+    fields = ["S", "1", "42", "42"] + ["0"] * 15 + ["12345"]
+    path.write_bytes(b"42 (" + name + b") " + (" ".join(fields) + "\n").encode("ascii"))
+    assert read_proc_stat(path) == fields
+    entry, definitions = portable_bundle(read_proc_stat)
+    namespace = {}
+    exec("".join(source for _, source in definitions), namespace)
+    assert namespace[entry](path) == fields
+    with pytest.raises(FileNotFoundError):
+        namespace[entry](tmp_path / "missing")

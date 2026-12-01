@@ -2,50 +2,51 @@
 
 from contextlib import contextmanager
 import os
-import stat
 from pathlib import Path
+from kkrunner.support.decorators import depends_on, portable
 from kkrunner.files.staging import staged_local_file
 
 from kkrunner.files.manifest import FileEntry
-from kkrunner.files.paths import declaration_matches, file_path, has_file_magic, local_path_identities, path_matches, relative_local_path
+from kkrunner.files.paths import (
+    declaration_matches, file_path, has_file_magic, local_path_identities,
+    open_regular_file, path_matches,
+)
 
 
 def matching_file(manifest, path):
     """Find a declared concrete output, stream or cache without mutating the manifest."""
     path = os.path.abspath(os.fspath(path))
-    entries = (manifest.stdout, manifest.stderr, *(x for x in manifest.outputs if x.collect),
-               *(c.file for c in manifest.caches))
-    entries = tuple(e for e in entries if e is not None and e.local_path is not None)
-    for entry in entries:
-        if os.path.abspath(entry.local_path) == path:
-            return entry
+    # A name containing glob syntax can only select a recorded literal file.
+    literal_only = has_file_magic(path)
+    patterns = {}
+    for kind, entries in manifest.outputs.result_groups():
+        for entry in entries:
+            declared = entry.local_path
+            if not entry.is_pattern():
+                if declared == path:
+                    return entry
+            elif not literal_only and kind not in patterns and path_matches(path, declared):
+                patterns[kind] = entry
 
-    for entry in entries:
-        if not manifest.is_pattern(entry):
-            continue
-        if entry in manifest.outputs and manifest.output_excluded(path):
-            continue
-        if path_matches(path, os.path.abspath(entry.local_path)):
-            return entry
-    return None
+    # Exact entries in either role win. Only then consult the protected
+    # namespace, once for all output patterns; cache patterns are exempt.
+    output = patterns.get("output")
+    if output is not None and not manifest.output_excluded(path):
+        return output
+    return patterns.get("cache")
 
 
 def snapshot_request(manifest, directory, file, destination):
-    """Resolve and validate one observational copy against its declaration."""
+    """Resolve one observational copy against its declaration and destination."""
     selected = file.local_path if isinstance(file, FileEntry) else file
     path = file_path(selected, directory, required=True)
     if path is None:
         raise ValueError("Snapshot requires one concrete file, not a wildcard")
     entry = matching_file(manifest, path)
-    if has_file_magic(path) and not (
-        entry is not None and not manifest.is_pattern(entry)
-        and os.path.abspath(entry.local_path) == path
-    ):
+    if has_file_magic(path) and (entry is None or entry.is_pattern()):
         raise ValueError("Snapshot requires one concrete file, not a wildcard")
     if entry is None:
         raise ValueError(f"File is not a declared output or cache: {path}")
-    if manifest.mapping is not None:
-        relative_local_path(path, manifest.mapping.local_root)
     if destination is not None:
         destination = check_destination(manifest, path, destination)
     return path, entry, destination
@@ -61,30 +62,39 @@ def snapshot_destination(destination):
 
 def check_destination(manifest, source, destination):
     """Reject destinations in the run's declared file namespace."""
-    target = os.path.abspath(os.fspath(destination))
-    if os.path.realpath(source) == os.path.realpath(target):
+    targets = local_path_identities(destination)
+    if os.path.realpath(source) in targets:
         raise ValueError("Snapshot destination overlaps a declared file")
-    targets = local_path_identities(target)
-    for entry in manifest.entries:
+    for entry in manifest.namespace_entries():
         if entry.local_path is None:
             continue
-        pattern = manifest.is_pattern(entry)
+        pattern = entry.is_pattern()
         for identity in local_path_identities(entry.local_path):
             if any(declaration_matches(candidate, identity, pattern=pattern,
-                                       directory=entry.kind == "directory", include_hidden=True) for candidate in targets):
+                                       directory=entry.kind in ("directory", "tree"), include_hidden=True) for candidate in targets):
                 raise ValueError("Snapshot destination overlaps a declared file")
     return Path(destination)
 
 
-def local_snapshot(path, *, destination=None):
-    """Read existing file bytes or stream an atomic observational copy."""
-    path = Path(path)
-    if not stat.S_ISREG(path.stat().st_mode):
-        raise ValueError(f"Snapshot source is not a regular file: {path}")
-    if destination is None:
-        return path.read_bytes()
+@portable
+@depends_on(open_regular_file)
+def stream_snapshot(path, source_directory=None, *, stream):
+    """Write an observational snapshot to an arbitrary binary stream."""
     import shutil
-    with snapshot_destination(destination) as output:
-        with open(path, "rb") as source:
+
+    source, _ = open_regular_file(path, source_directory)
+    with source:
+        shutil.copyfileobj(source, stream)
+
+
+def local_snapshot(path, *, destination=None, source_directory=None):
+    """Read existing file bytes or stream an atomic observational copy."""
+    import shutil
+
+    source, _ = open_regular_file(path, source_directory)
+    with source:
+        if destination is None:
+            return source.read()
+        with snapshot_destination(destination) as output:
             shutil.copyfileobj(source, output)
     return Path(destination)

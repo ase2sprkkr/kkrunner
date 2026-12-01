@@ -13,10 +13,6 @@ class FileLock:
         self.path = Path(path)
         self._file = None
 
-    @property
-    def acquired(self):
-        return self._file is not None
-
     @staticmethod
     def _ensure_lock_byte(file):
         file.seek(0, os.SEEK_END)
@@ -42,7 +38,6 @@ class FileLock:
                     msvcrt.locking(file.fileno(), mode, 1)
                 except OSError:
                     if not blocking:
-                        file.close()
                         return False
                     raise
             else:
@@ -54,15 +49,12 @@ class FileLock:
                 try:
                     fcntl.flock(file.fileno(), operation)
                 except BlockingIOError:
-                    file.close()
                     return False
-        except BaseException:
-            if not file.closed:
+            self._file = file
+            return True
+        finally:
+            if self._file is not file:
                 file.close()
-            raise
-
-        self._file = file
-        return True
 
     def release(self):
         """Release the lock. Releasing an unlocked instance is harmless."""

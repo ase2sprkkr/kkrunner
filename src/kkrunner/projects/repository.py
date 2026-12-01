@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import json
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Iterator, Iterable, Mapping
 from uuid import UUID, uuid4
 
 from platformdirs import user_state_dir
 
-from kkrunner.support.durability import durable_mkdir, durable_write_json, fsync_directory
+from kkrunner.support.durability import durable_mkdir, durable_unlink, durable_write_json
 from kkrunner.support.file_locks import FileLock
 
 _PROJECT_SCHEMA_VERSION = 2
@@ -128,33 +128,26 @@ def _project_directory(value: str | Path | None) -> str | None:
 
 def validate_hierarchy(projects: tuple[Project, ...]) -> None:
     """Validate parent references and reject hierarchy cycles."""
-    by_id: dict[str, Project] = {}
+    parents: dict[str, str | None] = {}
     for project in projects:
-        if project.id in by_id:
+        if project.id in parents:
             raise ProjectRepositoryError(f"Duplicate project id {project.id!r}")
-        by_id[project.id] = project
+        parents[project.id] = project.parent_id
 
+    for project_id, parent_id in parents.items():
+        if parent_id is not None and parent_id not in parents:
+            raise ProjectRepositoryError(f"Project {project_id!r} references missing parent {parent_id!r}")
+
+    # Each project has at most one parent. Remove links as they are visited;
+    # reaching a removed link is safe unless it belongs to this same chain.
     for project in projects:
-        if project.parent_id is not None and project.parent_id not in by_id:
-            raise ProjectRepositoryError(f"Project {project.id!r} references missing parent {project.parent_id!r}")
-
-    visiting: set[str] = set()
-    visited: set[str] = set()
-
-    def visit(project_id: str) -> None:
-        if project_id in visited:
-            return
-        if project_id in visiting:
+        current = project.id
+        chain = set()
+        while current in parents:
+            chain.add(current)
+            current = parents.pop(current)
+        if current in chain:
             raise ProjectRepositoryError("Project hierarchy contains a cycle")
-        visiting.add(project_id)
-        parent_id = by_id[project_id].parent_id
-        if parent_id is not None:
-            visit(parent_id)
-        visiting.remove(project_id)
-        visited.add(project_id)
-
-    for project_id in by_id:
-        visit(project_id)
 
 
 class ProjectRepository:
@@ -184,7 +177,9 @@ class ProjectRepository:
         # Create, move and delete all hold this same lock. Reading individual
         # JSON documents atomically is not enough to validate their hierarchy.
         with self._hierarchy_lock():
-            return self._read_projects()
+            projects = self._read_projects()
+            validate_hierarchy(projects)
+            return projects
 
     def project(self, project_id: str) -> Project:
         """Load one project by UUID."""
@@ -198,17 +193,16 @@ class ProjectRepository:
         directory: str | Path | None = None,
     ) -> Project:
         """Create a root or child project at generation one."""
-        parent = None if parent_id is None else _project_id(parent_id)
         project = Project(
             id=uuid4().hex,
             generation=1,
             name=name,
-            parent_id=parent,
+            parent_id=parent_id,
             directory=directory,
         )
         with self._hierarchy_lock():
-            if parent is not None:
-                self.project(parent)
+            if project.parent_id is not None:
+                self._read_path(self._json_path(project.parent_id))
             path = self._json_path(project.id)
             if path.exists():
                 raise ProjectRepositoryError(f"Generated project id already exists: {project.id}")
@@ -231,9 +225,8 @@ class ProjectRepository:
         if not isinstance(project, Project):
             raise TypeError("project must be a Project")
 
-        canonical = _project_id(project.id)
         with self._hierarchy_lock():
-            current = self._read_path(self._json_path(canonical))
+            current = self._read_path(self._json_path(project.id))
             self._check_generation(
                 current,
                 expected_generation=expected_generation,
@@ -241,7 +234,7 @@ class ProjectRepository:
             )
             if project.parent_id != current.parent_id:
                 # A move can only introduce a cycle through the new parent chain.
-                seen = {canonical}
+                seen = {project.id}
                 child = project
                 while child.parent_id is not None:
                     parent_id = child.parent_id
@@ -249,12 +242,17 @@ class ProjectRepository:
                         raise ProjectRepositoryError("Project hierarchy contains a cycle")
                     seen.add(parent_id)
                     try:
-                        child = self.project(parent_id)
+                        child = self._read_path(self._json_path(parent_id))
                     except KeyError as exc:
                         raise ProjectRepositoryError(
                             f"Project {child.id!r} references missing parent {parent_id!r}"
                         ) from exc
-            return self._save_locked(project, current)
+            updated = replace(project, generation=current.generation + 1)
+            if all(getattr(updated, item.name) == getattr(current, item.name)
+                   for item in fields(Project) if item.name != "generation"):
+                return current
+            self._write(updated)
+            return updated
 
     def reassign_runs(
         self,
@@ -327,8 +325,7 @@ class ProjectRepository:
                 try:
                     for record in histories:
                         run_store.forget_under_submission_lock(record)
-                    self._json_path(canonical).unlink()
-                    fsync_directory(self.directory)
+                    durable_unlink(self._json_path(canonical))
                 except ActiveRunDeletionError as exc:
                     raise ProjectDeleteError("Cannot delete a project with active runs") from exc
                 except OSError as exc:
@@ -339,16 +336,7 @@ class ProjectRepository:
             paths = sorted(self.directory.glob("*.json"))
         except OSError as exc:
             raise ProjectRepositoryError(f"Cannot list project directory {self.directory}: {exc}") from exc
-        projects = tuple(self._read_path(path) for path in paths)
-        validate_hierarchy(projects)
-        return projects
-
-    def _save_locked(self, project: Project, current: Project) -> Project:
-        if replace(project, generation=current.generation) == current:
-            return current
-        updated = replace(project, generation=current.generation + 1)
-        self._write(updated)
-        return updated
+        return tuple(self._read_path(path) for path in paths)
 
     @staticmethod
     def _check_generation(
@@ -389,14 +377,8 @@ class ProjectRepository:
             durable_mkdir(self.directory, parents=True, exist_ok=True, mode=0o700)
             durable_write_json(
                 self._json_path(project.id),
-                {
-                    "schema_version": _PROJECT_SCHEMA_VERSION,
-                    "id": project.id,
-                    "generation": project.generation,
-                    "name": project.name,
-                    "parent_id": project.parent_id,
-                    "directory": project.directory,
-                },
+                {"schema_version": _PROJECT_SCHEMA_VERSION,
+                 **{item.name: getattr(project, item.name) for item in fields(Project)}},
                 mode=0o600,
                 indent=2,
             )
@@ -407,7 +389,8 @@ class ProjectRepository:
         return self.directory / f"{project_id}.json"
 
     @contextmanager
-    def _file_lock(self, path: Path) -> Iterator[None]:
+    def _hierarchy_lock(self) -> Iterator[None]:
+        path = self.directory / _HIERARCHY_LOCK
         lock = FileLock(path)
         try:
             lock.acquire()
@@ -417,6 +400,3 @@ class ProjectRepository:
             yield
         finally:
             lock.release()
-
-    def _hierarchy_lock(self):
-        return self._file_lock(self.directory / _HIERARCHY_LOCK)

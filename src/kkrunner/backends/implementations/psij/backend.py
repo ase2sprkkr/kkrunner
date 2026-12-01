@@ -2,67 +2,100 @@
 
 from __future__ import annotations
 
-from uuid import uuid4
+import asyncio
+import logging
 
 from kkrunner.backends.contracts import (
     Backend,
-    BackendCapability,
-    JobFailurePhase,
-    ManagedOperations,
     SubmissionNotStarted,
 )
 from kkrunner.backends.support.messages import (
-    AcknowledgeReply,
+    collect_statuses,
     ExecutionRequest,
-    RecoveryReply,
-    RecoveryRequest,
     StatusReply,
     SubmissionReply,
     normalize_request,
     status_reply,
 )
-from kkrunner.execution import RunState
 from kkrunner.remote.handles import decode_handle, encode_handle
 
-from . import slurm
-from .submission import prepare_job, prepare_outputs
-from .support import (
-    _attach_job,
-    _create_executor,
-    _follow_scheduler,
-    job_status,
-    psij_state,
-    supports_recovery,
-)
+from kkrunner.backends.support.process import mpi_launcher_arguments
+from kkrunner.backends.support.scheduler import prepare_outputs, scheduler_payload, scheduler_status
+from kkrunner.execution import RunState
+from kkrunner.support.growing_file_tail import controlled_named_files
 
 
-class PsijBackend(Backend, ManagedOperations):
+_STATE_MAP = {
+    "NEW": RunState.NEW,
+    "STAGE_IN": RunState.QUEUED,
+    "QUEUED": RunState.QUEUED,
+    "ACTIVE": RunState.RUNNING,
+    "STAGE_OUT": RunState.RUNNING,
+    "COMPLETED": RunState.FINISHED,
+    "FAILED": RunState.FAILED,
+    "CANCELED": RunState.CANCELLED,
+}
+
+def psij_status(status, *, attached=False):
+    """Interpret native PSI/J job facts consistently across all observers.
+
+    A newly attached job reports NEW before PSI/J has received its real
+    scheduler status. That is UNKNOWN, not evidence of a new submission.
+    A completed job with a nonzero exit code is an execution failure.
+    """
+    if status is None:
+        return status_reply(RunState.UNKNOWN)
+    state = _STATE_MAP.get(status.state.name, RunState.UNKNOWN)
+    if attached and state == RunState.NEW:
+        state = RunState.UNKNOWN
+    return scheduler_status(state, status.exit_code, status.message)
+
+
+def _create_executor(options):
+    try:
+        import psij
+    except ImportError as exc:
+        raise ImportError("PSI/J requires the optional 'psij-python' package") from exc
+    executor = psij.JobExecutor.get_instance(options["executor_name"], url=options.get("url"))
+    return psij, executor
+
+
+def _attach_job(remote_id):
+    handle = decode_handle(remote_id, expected_kind="psij")
+    psij, executor = _create_executor(handle)
+    job = psij.Job()
+    executor.attach(job, handle["native_id"])
+    return job
+
+
+def _job_handle(options, native_id):
+    return encode_handle({
+        "kind": "psij",
+        "executor_name": options["executor_name"],
+        "url": options["url"],
+        "native_id": str(native_id),
+    })
+
+
+def _status_for_identity(remote_id):
+    return psij_status(_attach_job(remote_id).status, attached=True)
+
+
+class PsijBackend(Backend):
     """Native target operations, independent of endpoints and transport."""
 
     name = "psij"
-    default_options = (("executor_name", "slurm"), ("url", None))
-    execution_mode = "managed"
     default_detached = True
     @classmethod
-    def validate_options(cls, **options):
-        options = super().validate_options(**options)
-        executor_name = options["executor_name"]
-        url = options["url"]
+    def validate_options(cls, *, executor_name="slurm", url=None, **options):
+        super().validate_options(**options)
         if not isinstance(executor_name, str) or not executor_name.strip():
             raise ValueError("PSI/J executor_name must be a nonempty string")
         if url is not None and (not isinstance(url, str) or not url):
             raise ValueError("PSI/J url must be a nonempty string or None")
-        return options
+        return {"executor_name": executor_name, "url": url}
 
-    _supports = frozenset({BackendCapability.REATTACH, BackendCapability.STATUS, BackendCapability.CANCEL,
-                           BackendCapability.INDEPENDENT_OUTCOME})
-
-    @classmethod
-    def supports_options(cls, options):
-        supports = super().supports_options(options)
-        if supports_recovery(options):
-            return supports | {BackendCapability.RECOVER}
-        return supports
+    independent_outcome = True
 
     @staticmethod
     def submit(request: ExecutionRequest) -> SubmissionReply:
@@ -70,8 +103,28 @@ class PsijBackend(Backend, ManagedOperations):
             options = PsijBackend.validate_options(**dict(request.get("backend_options") or {}))
             request = normalize_request(request)
             psij, executor = _create_executor(options)
-            job = prepare_job(psij, request, executor_name=options["executor_name"],
-                              submission_key=request.get("submission_key") or uuid4().hex)
+            argv, stdin, mpi = scheduler_payload(request)
+            resources = launcher = None
+            if mpi is not None:
+                if mpi["launcher"]:
+                    # This builds a future compute-node command. The submission host's
+                    # PATH/filesystem cannot establish whether that payload exists.
+                    argv = [*mpi_launcher_arguments(mpi["launcher"], mpi["process_count"]), *argv]
+                else:
+                    if mpi["process_count"] is not None:
+                        resources = psij.ResourceSpecV1(process_count=mpi["process_count"])
+                    launcher = "mpirun"
+            job_spec = psij.JobSpec(
+                executable=argv[0],
+                arguments=argv[1:],
+                directory=request["directory"],
+                stdin_path=stdin,
+                stdout_path=request["output_file"],
+                stderr_path=request["error_file"],
+                resources=resources,
+                launcher=launcher,
+            )
+            job = psij.Job(job_spec)
             prepare_outputs(request)
         except Exception as exc:
             raise SubmissionNotStarted(str(exc)) from exc
@@ -81,106 +134,60 @@ class PsijBackend(Backend, ManagedOperations):
         native_id = job.native_id
         if native_id is None:
             raise RuntimeError("PSI/J submission did not return a native job id")
-        remote_id = encode_handle(
-            {
-                "kind": "psij",
-                "executor_name": options["executor_name"],
-                "url": options["url"],
-                "native_id": str(native_id),
-            }
-        )
-        native_status = job.status
-        state = psij_state(native_status)
+        remote_id = _job_handle(options, native_id)
+        facts = psij_status(job.status)
         return {
             "remote_id": remote_id,
-            **status_reply(
-                state, native_status.exit_code,
-                failure_phase=JobFailurePhase.EXECUTION if state == RunState.FAILED else None,
-            ),
-            "directory": request["directory"],
-            "input_file": request.get("input_file"),
-            "output_file": request.get("output_file"),
-            "error_file": request.get("error_file"),
+            **facts,
         }
 
     @staticmethod
-    def status(remote_id: str) -> StatusReply:
-        handle = decode_handle(remote_id)
-        if handle["kind"] != "psij":
-            raise ValueError("Not a PSI/J job reference")
-        facts = job_status(handle, attached=True)
-        return status_reply(
-            facts.state, facts.return_code,
-            failure_phase=facts.failure_phase, error=facts.message,
-        )
+    def status(remote_ids):
+        return collect_statuses(_status_for_identity, remote_ids)
 
     @staticmethod
     def cancel(remote_id: str) -> StatusReply:
-        handle = decode_handle(remote_id)
-        if handle["kind"] != "psij":
-            raise ValueError("Not a PSI/J job reference")
-        job = _attach_job(handle)
+        job = _attach_job(remote_id)
         job.cancel()
-        facts = job_status(handle, native=job.status, attached=True)
-        return status_reply(
-            facts.state, facts.return_code,
-            failure_phase=facts.failure_phase, error=facts.message,
-        )
-
-    @staticmethod
-    def acknowledge(remote_id: str) -> AcknowledgeReply:
-        return {"acknowledged": False}
-
-    @staticmethod
-    def acknowledge_submission(run_id: str) -> AcknowledgeReply:
-        return {"acknowledged": False}
-
-    @staticmethod
-    def recover(
-        run_id: str, request: RecoveryRequest, *, submitted_at: str | None = None,
-    ) -> RecoveryReply:
-        try:
-            options = PsijBackend.validate_options(**dict(request.get("backend_options") or {}))
-            if not supports_recovery(options):
-                raise NotImplementedError("Submission recovery requires a local Slurm executor")
-            facts = slurm.recover(run_id, request["directory"], submitted_at=submitted_at)
-        except NotImplementedError as exc:
-            return {"unsupported": True, "error": str(exc)}
-        if facts is None:
-            return None
-        native_id = facts["native_id"]
-        remote_id = encode_handle(
-            {
-                "kind": "psij",
-                "executor_name": options["executor_name"],
-                "url": options["url"],
-                "native_id": native_id,
-            }
-        )
-        return {
-            "remote_id": remote_id,
-            "directory": facts["directory"],
-            "output_file": facts["stdout"],
-            "error_file": facts["stderr"],
-        }
+        return psij_status(job.status, attached=True)
 
     @staticmethod
     async def follow(
         remote_id, stdout, stderr, *, stdout_offset=0, stderr_offset=0,
         poll_interval=0.1, stdout_path=None, stderr_path=None, output=True, control=None,
     ):
-        handle = decode_handle(remote_id)
-        if handle["kind"] != "psij":
-            raise ValueError("Not a PSI/J job reference")
-        offsets = {"out": stdout_offset, "err": stderr_offset}
-        paths = {"out": stdout_path, "err": stderr_path}
-        streams = {"out": stdout, "err": stderr}
-        return await _follow_scheduler(
-            handle, streams, paths, offsets, poll_interval, output=output, control=control,
-        )
+        """Follow scheduler-owned files while PSI/J waits for completion."""
+        job = _attach_job(remote_id)
 
-    @staticmethod
-    async def stream(job_ref: str, **options):
-        import sys
-        return await PsijBackend.follow(job_ref, sys.stdout.buffer, sys.stderr.buffer, **options)
+        loop = asyncio.get_running_loop()
+        finished = loop.create_future()
 
+        def deliver(status):
+            if not finished.done():
+                finished.set_result(status)
+
+        def status_changed(_job, status):
+            facts = psij_status(status, attached=True)
+            if not RunState(facts["state"]).is_terminal:
+                return
+            try:
+                loop.call_soon_threadsafe(deliver, facts)
+            except RuntimeError:
+                pass  # Observation has already closed its event loop.
+
+        try:
+            job.set_job_status_callback(status_changed)
+            status_changed(job, job.status)
+            return await controlled_named_files(
+                finished, stdout, stderr, stdout_path=stdout_path, stderr_path=stderr_path,
+                stdout_offset=stdout_offset, stderr_offset=stderr_offset,
+                poll_interval=max(poll_interval, 1.0), output=output, control=control,
+            )
+        finally:
+            finished.cancel()
+            # PSI/J versions that wrap None as a callback require a callable.
+            # Release the observer closure without cancelling the scheduler job.
+            try:
+                job.set_job_status_callback(lambda _job, _status: None)
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to release PSI/J observation callback")

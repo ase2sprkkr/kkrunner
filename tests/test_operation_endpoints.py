@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from kkrunner.client.contracts import Operation
+from kkrunner.targets.contracts import Operation
 from kkrunner.targets import LocalTarget, SshTarget
 from kkrunner.support.decorators import portable
 
@@ -15,13 +15,6 @@ from kkrunner.support.decorators import portable
 @portable
 def portable_add(a, b):
     return a + b
-
-
-@portable
-def portable_stream(text):
-    import sys
-    sys.stdout.write(text)
-    sys.stdout.flush()
 
 
 class LoopbackSshTransport(SshTarget):
@@ -39,8 +32,108 @@ class LoopbackSshTransport(SshTarget):
 def test_portable_call(endpoint_type):
     endpoint = endpoint_type()
     async def verify():
-        result = await endpoint.call(Operation.standalone(portable_add), 19, 23)
+        result = await endpoint.call_async(Operation.standalone(portable_add), 19, 23)
         assert result == 42
+    asyncio.run(verify())
+
+
+@portable
+async def portable_start(request, stdout, stderr, *, started, control):
+    import inspect
+
+    pending = started({"remote_id": request["id"], "state": "running"})
+    if inspect.isawaitable(pending):
+        await pending
+    pending = stdout.write(b"output")
+    if inspect.isawaitable(pending):
+        await pending
+    return {"state": "finished", "return_code": 0}
+
+
+@pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
+@pytest.mark.parametrize("observe_only", [False, True])
+def test_standalone_streaming_operation_uses_same_dispatch(endpoint_type, observe_only):
+    async def verify():
+        received = []
+        call = await endpoint_type().open_call(
+            Operation.standalone(portable_start), {"id": "test"},
+            lambda data, kind: received.append((kind, data)), observe_only=observe_only,
+        )
+        try:
+            assert call.observe_only is observe_only
+            assert await call.submission() == {"remote_id": "test", "state": "running"}
+            assert await call.wait() == {"state": "finished", "return_code": 0}
+            assert received == [("out", b"output")]
+        finally:
+            await call.close()
+    asyncio.run(verify())
+
+
+@portable
+async def portable_controlled_start(request, stdout, stderr, *, started, control, output=True):
+    import inspect
+
+    pending = started({"remote_id": request["id"], "state": "running"})
+    if inspect.isawaitable(pending):
+        await pending
+    if output or await control.readline() != b"follow\n":
+        raise RuntimeError("Expected output subscription")
+    if request.get("roundtrip") and await control.readline() != b"unfollow\n":
+        raise RuntimeError("Expected output unsubscription")
+    return {"state": "finished", "return_code": 0}
+
+
+@pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
+@pytest.mark.parametrize("cancel_waiter", [False, True])
+def test_subscription_waiter_does_not_own_invocation(endpoint_type, cancel_waiter):
+    from kkrunner.client.contracts import OutputSubscription
+
+    async def verify():
+        call = await endpoint_type().open_call(
+            Operation.standalone(portable_controlled_start), {"id": "test"},
+            lambda *_: None, output=False,
+        )
+        try:
+            await asyncio.wait_for(call.submission(), 5)
+            subscription = OutputSubscription(False)
+            waiter = asyncio.create_task(call.wait(subscription))
+            await asyncio.sleep(0)
+            if cancel_waiter:
+                waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+                # Cancellation of the waiting coroutine must not cancel the
+                # invocation. Its control channel must still be usable.
+                await call.set_output(True)
+                waiter = call.wait()
+            else:
+                subscription.set(True)
+            assert await asyncio.wait_for(waiter, 5) == {
+                "state": "finished", "return_code": 0,
+            }
+        finally:
+            await call.close()
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
+def test_explicit_output_control_is_visible_to_subscription_waiter(endpoint_type):
+    from kkrunner.client.contracts import OutputSubscription
+
+    async def verify():
+        call = await endpoint_type().open_call(
+            Operation.standalone(portable_controlled_start),
+            {"id": "test", "roundtrip": True}, lambda *_: None, output=False,
+        )
+        try:
+            await asyncio.wait_for(call.submission(), 5)
+            await call.set_output(True)
+            assert await asyncio.wait_for(
+                call.wait(OutputSubscription(False)), 5,
+            ) == {"state": "finished", "return_code": 0}
+        finally:
+            await call.close()
+
     asyncio.run(verify())
 
 
@@ -50,19 +143,21 @@ def test_installed_call(endpoint_type):
     async def verify():
         from kkrunner.backends import SupervisedBackend
         operation = Operation.for_backend(SupervisedBackend, "acknowledge_submission")
-        assert await endpoint.call(operation, "missing-submission") == {"acknowledged": False}
+        assert await endpoint.call_async(operation, "missing-submission") is False
     asyncio.run(verify())
 
 
-def test_portable_stream_on_ssh_transport():
-    endpoint = LoopbackSshTransport()
-    async def verify():
-        running = await endpoint.start_operation(Operation.standalone(portable_stream), "live\\n")
-        out, err = await running.communicate()
-        assert out == b"live\\n"
-        assert err == b""
-        assert running.returncode == 0
-    asyncio.run(verify())
+@pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
+def test_unsupported_recovery_uses_normal_operation_error(endpoint_type, tmp_path):
+    from kkrunner.backends import PsijBackend
+
+    operation = Operation.for_backend(PsijBackend, "recover")
+    request = {
+        "directory": str(tmp_path),
+        "backend_options": {"executor_name": "slurm", "url": "ssh://scheduler"},
+    }
+    with pytest.raises(NotImplementedError, match="local Slurm executor"):
+        asyncio.run(endpoint_type().call_async(operation, "run-id", request))
 
 
 def test_reject_nonportable_operation_before_submission():
@@ -87,28 +182,13 @@ def test_installed_backend_operation_receives_only_explicit_json_arguments(endpo
         # The installed target operation has the same explicit JSON arguments
         # locally and over SSH, without shipping a function's module globals.
         request = {
-            "argv": [], "mpi_argv": [],
-            "mpi": {"required": True, "launcher": ["mpiexec", "--bind"], "process_count": 2},
+            "argv": [sys.executable], "mpi_argv": [sys.executable],
+            "mpi": {"required": True, "launcher": [sys.executable, "--bind"], "process_count": 2},
         }
-        result = await endpoint.call(operation, request, resolve_only=True)
-        assert result["launcher"] == ["mpiexec", "--bind", "-np", "2"]
-        assert result["request"]["argv"] == ["mpiexec", "--bind", "-np", "2"]
+        result = await endpoint.call_async(operation, request)
+        assert result["request"]["argv"] == [sys.executable, "--bind", "-np", "2", sys.executable]
     asyncio.run(verify())
 
-
-def test_ssh_loopback_streaming_operation_preserves_live_output():
-    """Streaming standalone functions use pipes and a process exit code."""
-    async def verify():
-        process = await LoopbackSshTransport().start_operation(
-            Operation.standalone(portable_stream), "streamed",
-        )
-        out, err = await process.communicate()
-        assert out == b"streamed"
-        assert err == b""
-        assert process.returncode == 0
-        assert await process.wait() == 0
-
-    asyncio.run(verify())
 
 @pytest.mark.parametrize("transport_type", [LocalTarget, LoopbackSshTransport])
 def test_class_backend_operation_runs_locally_and_over_ssh(transport_type, tmp_path, monkeypatch):
@@ -121,8 +201,8 @@ def test_class_backend_operation_runs_locally_and_over_ssh(transport_type, tmp_p
     )
 
     async def verify():
-        reply = await transport_type().call(operation, "missing-submission")
-        assert reply == {"acknowledged": False}
+        reply = await transport_type().call_async(operation, "missing-submission")
+        assert reply is False
 
     asyncio.run(verify())
 
@@ -138,3 +218,96 @@ def test_installed_class_helper_source_never_contains_supervisor_implementation(
     assert "from kkrunner.backends.implementations.supervised.backend import SupervisedBackend" in script
     assert "_local_submit" not in script
     assert "class SupervisorStreams" not in script
+
+
+def test_local_operation_receives_and_returns_native_python_objects():
+    value = object()
+
+    def sync(argument):
+        assert argument is value
+        return argument
+
+    operation = Operation.standalone(sync)
+    target = LocalTarget()
+    assert target.call(operation, value) is value
+    assert asyncio.run(target.call_async(operation, value)) is value
+
+
+@portable
+async def portable_async_identity(value):
+    return value
+
+
+@pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
+def test_ordinary_operations_do_not_execute_coroutines(endpoint_type):
+    target = endpoint_type()
+    operation = Operation.standalone(portable_async_identity)
+    with pytest.raises(TypeError, match="Native operation must be synchronous"):
+        target.call(operation, 42)
+    with pytest.raises(TypeError, match="Native operation must be synchronous"):
+        asyncio.run(target.call_async(operation, 42))
+
+
+@portable
+async def portable_controlled_follow(identity, stdout, stderr, *, control, output=True):
+    if output or await control.readline() != b"follow\n":
+        raise RuntimeError("Expected output subscription")
+    return {"state": "finished", "return_code": 0, "identity": identity}
+
+
+@pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
+def test_existing_observation_has_no_submission_future(endpoint_type, monkeypatch):
+    from kkrunner.client.contracts import OutputSubscription
+    from kkrunner.targets.calls import _Call
+
+    observe = _Call.observe
+    seen = []
+
+    async def verify_call(call, subscription, completion=None):
+        assert call.observe_only
+        assert call._accepted is None
+        with pytest.raises(RuntimeError, match="no submission"):
+            await call.submission()
+        seen.append(True)
+        subscription.set(True)
+        return await observe(call, subscription, completion)
+
+    monkeypatch.setattr(_Call, "observe", verify_call)
+
+    async def verify():
+        facts = await asyncio.wait_for(endpoint_type().follow(
+            Operation.standalone(portable_controlled_follow), "saved",
+            lambda *_: None, subscription=OutputSubscription(False),
+        ), 5)
+        assert facts == {"state": "finished", "return_code": 0, "identity": "saved"}
+        assert seen == [True]
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
+@pytest.mark.parametrize("output", [False, True])
+def test_follow_accepts_completion_without_subscription(endpoint_type, tmp_path, output):
+    from kkrunner.support.growing_file_tail import controlled_named_files
+
+    path = tmp_path / "out"
+    path.write_bytes(b"saved output")
+    facts = {"state": "finished", "return_code": 0}
+    seen = []
+
+    async def completion():
+        seen.append("completion")
+        return facts
+
+    async def verify():
+        chunks = []
+        reply = await asyncio.wait_for(endpoint_type().follow(
+            Operation.standalone(controlled_named_files), None,
+            lambda data, kind: chunks.append(data),
+            completion=completion, output=output, stdout_path=str(path),
+        ), 5)
+        assert reply == dict(facts, output_drained=output)
+        assert b"".join(chunks) == (b"saved output" if output else b"")
+        assert seen == ["completion"]
+
+    asyncio.run(verify())

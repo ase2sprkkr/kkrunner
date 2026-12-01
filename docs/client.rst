@@ -2,19 +2,19 @@ Client, connection and backend
 ==============================
 
 ``ExecutionClient`` provides access to a configured backend through a transport.
-It can serve multiple runs and composes their ``Job``, backend binding and
-``FileSession``. There is one client implementation for local and SSH execution:
+It can serve multiple runs and composes a backend binding and ``FileSession``
+for each ``Run``. There is one client implementation for local and SSH execution:
 
 .. code-block:: python
 
    from kkrunner import ExecutionSpec, Run
-   from kkrunner.backends import DirectBackend, PsijBackend
+   from kkrunner.backends import DirectBackend, BackendConfig
    from kkrunner.client import ExecutionClient
    from kkrunner.targets import SshTarget
 
    local = ExecutionClient(DirectBackend)
    remote = ExecutionClient(
-       PsijBackend(executor_name="slurm"),
+       BackendConfig("psij", {"executor_name": "slurm"}),
        target=SshTarget("user@cluster"),
    )
    run = local.create_run(ExecutionSpec(["python3", "-c", "print(42)"]), tracked=False)
@@ -39,8 +39,8 @@ whose dataclass fields serialize to JSON, including an explicit ``kind`` tag.
 objects or JSON dictionaries. Only local/ssh targets and the backend names
 direct/kkrunner/psij are allowed; records never contain arbitrary Python imports.
 Persistent unsupported custom targets are rejected before a Run is created.
-ClientPool caches clients by transport/backend pair; discarding a client or
-clearing the cache does not close connections. The SSH transport reuses a
+Execution clients are reconstructed from saved configurations as needed.
+The SSH transport reuses a
 bounded pool of persistent SSH/Python sessions for short RPC calls, shared
 by all clients with equal SSH configurations. Each idle session expires at
 its own deadline, managed by one process-wide sleeping timeout thread.
@@ -58,13 +58,13 @@ Managed backends wait for terminal status without following stdout/stderr
 unless an output listener is registered. An initial supervised attached
 connection can own the execution lifetime without subscribing to output.
 Use ``add_output_listener(callback)`` and ``remove_output_listener(callback)``
-on a Job or Run to change its listeners. Adding the first or removing the
+on a Run to change its listeners. Adding the first or removing the
 last listener changes the output subscription on the existing connection.
 Removing an absent listener is harmless; a callback already in progress
 may finish. Waiting for native completion continues independently.
 Named streams resume from their previous byte cursor; live-only bytes
 emitted without a subscriber cannot be recovered.
-Each new calculation creates fresh named output artifacts. A previous
+Each new calculation creates fresh named output files. A previous
 reader holding an open file descriptor can continue reading its original
 file after the pathname has been reused. A file observer opens a stream
 on demand and retains that descriptor across subscription pauses until
@@ -84,17 +84,48 @@ staging, transfer selections and cache baselines come from the manifest rather
 than independently maintained lists. Snapshots and manual retrieval are in the
 file-access layer, with the client delegating those requests.
 
-``Job.state`` and ``Job.status()`` expose cached native facts without I/O.
-``Job.refresh_status()`` asks the backend binding for its status, using an
-independent query when supported or the live call's last facts otherwise.
+``Run.state`` exposes committed native facts without I/O.
 ``Run.refresh()`` refreshes and returns the current RunState, whether or not
-the Run is tracked. Use ``run.record`` for the optional durable record and
+the Run is tracked. Use ``run.record`` for its record (stored only if tracked) and
 ``run.file_state`` for independent collection and processing progress.
+Run drives native operations directly through its backend binding. It owns
+client completion, exceptions, cancellation coordination and output listeners.
+A Run is a caller-owned, one-operation handle: serialize ``run()``,
+``submit()``, ``wait()`` and ``close()``. A standalone ``submit()`` may be
+followed by one ``wait()``; do not repeat completion to retrieve a result.
+Use the returned result (or ``run.result`` / ``run.exception`` after the
+operation returns). To retry or observe again, create or attach a fresh
+handle as appropriate. These lifecycle methods are not mutually thread-safe.
+Cancellation, stopping observation and output listener changes may be
+requested concurrently. Before native submission, cancellation only latches
+the cancellation decision; the submission caller releases its resources.
+If the caller abandons an unstarted Run instead, it must call ``close()``.
+File ownership and reservation checks between tracked runs are unchanged.
+Preprocessing, input validation, result processing and submission/completion
+callbacks execute in worker threads, not on the asyncio event loop. They
+are synchronous functions and must not require a particular caller thread.
+Cancellation of the async operation waits for any executing callback before
+releasing its file reservation or application resources. A completed result
+processing attempt publishes its actual outcome even if the async caller
+was cancelled while the processor was running. All Run lifecycle operations
+use one lazy process-local client asyncio loop, also used by Slurm polling.
+The synchronous API waits directly for that loop; the asynchronous API
+awaits its result from any caller loop. No per-Run event loop is created.
+Output listeners still run on the observation path and must return promptly.
+Do not call synchronous Run lifecycle methods from an output listener on
+the internal loop. Use an application thread for such work.
+Native execution facts and producer publication evidence are held only in
+the RunRecord.
+``Run.backend_id``, ``Run.detached`` and ``Run.files`` expose the committed
+record, not a second live snapshot. FileSession uses a working manifest while
+staging or collecting and publishes it at the existing operation boundaries.
 A terminal native status can arrive while files are still waiting for
 publication. Refreshing an untracked Run updates native facts. The caller
 drives the untracked Run's completion with ``run()`` or ``wait()``.
 
-Job identities are opaque backend references; Job never reads or serializes
+Native identities are opaque references stored only in RunRecord.
+Submission returns the identity and status; native observation, status queries
+and cancellation consume that identity explicitly. Run never reads or serializes
 a PID. STATUS, REATTACH and RECOVER are explicit capabilities. Recording a
 direct process identity allows output-only reattachment from saved files,
 not resubmission or recovery of the original exit code. Linux identities also
@@ -104,17 +135,18 @@ When process termination is verified, Direct can report FINISHED with
 ``return_code=None``. File reservations follow the file lifecycle. Code that
 requires a successful native execution must check for return code zero.
 
-FileContext owns the shared projection of paths and manifests. A symbolic
-directory preview performs no target I/O; reservation resolves the same mapping
-without staging or opening output files. FileSession adds transfer results and
-cache baselines after staging. Run applies the resolved directory and manifest
+FileMapping owns the projection of paths and manifests. The configured mapping freezes the local root and resolves the target root before
+reservation, without transferring files or opening output files.
+FileSession uses the committed mapping and transfer policies directly and adds
+transfer results and cache baselines after staging. The recorded FileMapping
+does not contain input or output synchronization policies: those belong to
+the calculation's manifest. Run applies the resolved directory and manifest
 to its record before RunManager reserves it; ExecutionClient never rewrites a
-RunRecord. Native status replies use one decoder before projection into client
-RunStatus values.
+RunRecord. Native status replies use one decoder and return shared ExecutionStatus values in request order. Backend identity remains in ExecutionMetadata.
 
 Tracking is opt-in for every backend: ``tracked=True`` uses the default
 RunManager, and ``tracked=manager`` selects a specific manager. The default
-``tracked=False`` creates no client run record. Backend identities and
+``tracked=False`` keeps the run record exclusively in the Run, without a store. Backend identities and
 reattachment capabilities are independent of this choice. An optional
 ``preprocess`` callback on ``create_run()`` runs before staging and submission
 whether or not tracking is enabled. Tracked runs reserve the declared
@@ -125,22 +157,23 @@ conflict protection without disk history.
 Execution intent and staging
 ----------------------------
 
-``ExecutionSpec.mpi`` is a :class:`~kkrunner.execution.MpiSpec`. File mapping
-and synchronization are a separate :class:`~kkrunner.client.StagingSpec` in
-``ExecutionSpec.staging``. For example:
+``ExecutionSpec.mpi`` is a :class:`~kkrunner.execution.MpiSpec`. FilePlan defines the file declarations, mapping and independent transfer
+policies. ExecutionSpec owns a FilePlan and adds the command and MPI options.
+For example:
 
 .. code-block:: python
 
-   from kkrunner import ExecutionSpec
-   from kkrunner.client import StagingSpec
+   from kkrunner import ExecutionSpec, FileMapping, FilePlan
    from kkrunner.execution import MpiSpec
 
    spec = ExecutionSpec(
        ["serial-program"],
        mpi_argv=["mpi-program"],
        mpi=MpiSpec.from_value(4),
-       directory="/home/user/work/run",
-       staging=StagingSpec(local_root="/home/user/work", remote_root="/scratch/runs"),
+       file_plan=FilePlan(
+           directory="/home/user/work/run",
+           mapping=FileMapping(local_root="/home/user/work", remote_root="/scratch/runs"),
+       ),
    )
 
 The client projects this declaration to an ``ExecutionRequest`` with target
@@ -150,7 +183,7 @@ Shared state/MPI values live in ``kkrunner.execution`` without importing the
 client, targets, file manifests or run monitoring. There is no second native
 specification object alongside the JSON request.
 
-``StagingSpec.filesystem_id`` identifies the target storage namespace for file
+``FileMapping.filesystem_id`` identifies the target storage namespace for file
 reservations and is persisted with ``FileMapping``. It does not belong to SSH
 connection settings: one connection can reach multiple filesystems and several
 connections can reach the same storage. Local copying onto the same file,

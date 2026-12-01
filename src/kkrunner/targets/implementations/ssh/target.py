@@ -1,34 +1,22 @@
-"""SSH invocation, streaming and remote file transport."""
+"""SSH invocation and binary stream transport."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import sys
-import tempfile
+import io
 import os
-import posixpath
 import shlex
 import subprocess
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
 from typing import Literal, Tuple
 
 from kkrunner.targets.contracts import Operation
-from kkrunner.files.queries import (
-    _sources,
-    checked_files,
-    query_files,
-)
-from kkrunner.files.snapshots import snapshot_destination
-
-from kkrunner.files.staging import staged_local_file
-from kkrunner.files.transfer import archive_compressions, relative_file_pairs, send_archive, receive_archive
-from ...base import Target, _completed_process
+from ...base import Target
 from ...rpc import operation_payload, operation_result
 from .rpc import operation_command
-from .source import function_definition
 
 
 @contextmanager
@@ -44,57 +32,89 @@ def _transport_errors(operation):
         raise OSError(message) from exc
 
 
+class _StreamPipeReader(io.FileIO):
+    """Distinguish a real end of the SSH stream from early parser failure."""
+
+    eof = False
+
+    def readinto(self, buffer):
+        count = super().readinto(buffer)
+        if count == 0 and len(buffer):
+            self.eof = True
+        return count
+
+    def readall(self):
+        data = super().readall()
+        self.eof = True  # A blocking pipe's readall finishes only at EOF.
+        return data
+
+
 @dataclass(frozen=True)
 class SshTarget(Target):
     """Target using the system ``ssh`` client."""
 
     supports_file_transfer = True
 
-    async def open_call(self, operation, request, on_output, *, local_io=None, use_stdin=True,
+    async def _open_framed_call(self, operation, argument, on_output, *, submitting, observe_only, output, options):
+        from .call import SshCall
+        command = operation_command(operation, python=self.python_command, submitting=submitting)
+        process = await self._start_command((*command, operation_payload((argument,), options)))
+        return SshCall(process, on_output, observe_only=observe_only, output=output, submitting=submitting)
+
+    async def open_call(self, operation, request, on_output, *, local_io=None,
                         observe_only=False, output=True):
-        from .call import SshCall
-        command = operation_command(operation, python=self.python_command, framed="submit" if observe_only else "execute")
-        process = await self.start(
-            (*command, operation_payload((request,), {} if output else {"output": False})),
-            stdin=asyncio.subprocess.PIPE,
+        return await self._open_framed_call(
+            operation, request, on_output, submitting=True, observe_only=observe_only,
+            output=output, options={} if output else {"output": False},
         )
-        return SshCall(process, on_output, observe_only=observe_only)
 
-    async def follow(self, operation, identity, on_output, *, subscription=None, **options):
-        from .follow import follow_framed_command
-        enabled = True if subscription is None else subscription.enabled
-        if subscription is not None:
-            options["output"] = enabled
-        command = operation_command(operation, python=self.python_command,
-                                    framed="follow" if subscription is None else "observe")
-        process = await self.start(
-            (*command, operation_payload((identity,), options)),
-            stdin=asyncio.subprocess.PIPE,
+    async def follow(self, operation, identity, on_output, *, subscription=None, completion=None, **options):
+        enabled = options.get("output", True) if subscription is None else subscription.enabled
+        options["output"] = enabled
+        call = await self._open_framed_call(
+            operation, identity, on_output, submitting=False, observe_only=True, output=enabled, options=options,
         )
-        if subscription is None:
-            return await follow_framed_command(process, on_output, close_input=True)
-        from .call import SshCall
-        call = SshCall(process, on_output, observe_only=True)
-        try:
-            return await call.wait_with_output(subscription, enabled)
-        finally:
-            await call.close()
+        return await call.observe(subscription, completion)
 
-    async def call(self, operation: Operation, *args, **kwargs):
+    def call(self, operation: Operation, *args, rpc_timeout=None, **kwargs):
         if self.pool_size and type(self) is SshTarget:
             from .sessions import call_pooled
-            return await call_pooled(self, operation, *args, **kwargs)
+            return call_pooled(self, operation, *args, rpc_timeout=rpc_timeout, **kwargs)
+        payload = operation_payload(args, kwargs).encode("utf-8")
+        command = operation_command(operation, python=self.python_command)
+        with _transport_errors("operation"):
+            try:
+                options = {} if rpc_timeout is None else {"timeout": rpc_timeout}
+                result = self.run(command, input=payload, **options)
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError("SSH operation timed out") from exc
+        return operation_result(result.stdout)
+
+    async def call_async(self, operation: Operation, *args, **kwargs):
+        if self.pool_size and type(self) is SshTarget:
+            from .sessions import call_pooled_async
+            return await call_pooled_async(self, operation, *args, **kwargs)
         # Custom transport subclasses and pool_size=0 retain one-shot SSH.
         payload = operation_payload(args, kwargs).encode("utf-8")
         command = operation_command(operation, python=self.python_command)
         with _transport_errors("operation"):
-            result = await self.run(command, input=payload)
-        return operation_result(result.stdout)
-
-    async def start_operation(self, operation: Operation, *args, **kwargs):
-        payload = operation_payload(args, kwargs)
-        command = operation_command(operation, python=self.python_command, streaming=True)
-        return await self.start((*command, payload), stdin=asyncio.subprocess.PIPE)
+            process = await self._start_command(command)
+            try:
+                stdout, stderr = await process.communicate(payload)
+            except BaseException:
+                # A cancelled RPC must not abandon its SSH subprocess.
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                await process.wait()
+                raise
+            if process.returncode:
+                raise subprocess.CalledProcessError(
+                    process.returncode, self._command(command), stdout, stderr,
+                )
+        return operation_result(stdout)
 
     host: str
     ssh: str = "ssh"
@@ -121,9 +141,6 @@ class SshTarget(Target):
             raise ValueError("SSH python_command must not be empty")
         if self.compression not in (None, "auto", "gz", "bz2", "xz", "zstd"):
             raise ValueError("Invalid SSH compression")
-        # Runtime caches, deliberately excluded from dataclass persistence/identity.
-        object.__setattr__(self, "_compression_mode", None)
-        object.__setattr__(self, "_home_directory_cache", None)
         if type(self.pool_size) is not int or self.pool_size < 0 or self.pool_size > 64:
             raise ValueError("SSH pool_size must be between 0 and 64")
         if (type(self.pool_idle_seconds) not in (float, int)
@@ -134,33 +151,14 @@ class SshTarget(Target):
         """Close sessions for this SSH configuration, including other clients' sessions."""
         from .sessions import close_pool
         close_pool(self)
-        object.__setattr__(self, "_compression_mode", None)
-        object.__setattr__(self, "_home_directory_cache", None)
+        super().close()
 
-    async def home_directory(self):
-        if self._home_directory_cache is None:
+    def home_directory(self):
+        cache = self.runtime_cache
+        if Target.home_directory not in cache:
             with _transport_errors("home directory lookup"):
-                object.__setattr__(self, "_home_directory_cache", await super().home_directory())
-        return self._home_directory_cache
-
-    async def _archive_compression(self):
-        """Negotiate with the configured target Python, once per transport."""
-        if self.compression is None:
-            return ""
-        if self._compression_mode is None:
-            common = set(archive_compressions()).intersection(
-                await self.call_function(archive_compressions),
-            )
-            requested = ("zstd", "gz") if self.compression == "auto" else (self.compression,)
-            for name in requested:
-                if name in common:
-                    object.__setattr__(self, "_compression_mode", "zst" if name == "zstd" else name)
-                    break
-            else:
-                raise ValueError(
-                    f"Archive compression {self.compression!r} is not supported on both hosts"
-                )
-        return self._compression_mode
+                cache[Target.home_directory] = super().home_directory()
+        return cache[Target.home_directory]
 
     def _command(self, argv, cwd=None):
         command = shlex.join([os.fspath(arg) for arg in argv])
@@ -168,233 +166,103 @@ class SshTarget(Target):
             command = "cd {} && exec {}".format(shlex.quote(os.fspath(cwd)), command)
         return [self.ssh, *self.options, self.host, command]
 
-    async def start(self, argv, *, cwd=None, stdin=None):
+    async def _start_command(self, argv):
         return await asyncio.create_subprocess_exec(
-            *self._command(argv, cwd),
-            stdin=stdin,
+            *self._command(argv),
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
 
-    async def run(self, argv, *, cwd=None, input=None, check=True):
-        command = self._command(argv, cwd)
-        process = await self.start(
-            argv,
-            cwd=cwd,
-            stdin=asyncio.subprocess.PIPE if input is not None else None,
-        )
-        return await _completed_process(process, command, input=input, check=check)
+    def run(self, argv, *, cwd=None, input=None, check=True, timeout=None):
+        return subprocess.run(tuple(self._command(argv, cwd)), input=input,
+                              capture_output=True, check=check, timeout=timeout)
 
-    async def put_file(self, source, destination):
-        """Use the same archive receiver and staging as a multi-file upload."""
-        source = Path(source).resolve()
-        if not source.is_file():
-            raise FileNotFoundError(source)
-        destination = PurePosixPath(destination)
-        await self.put_files(
-            [(source.name, destination.name)],
-            source_directory=source.parent, destination_directory=destination.parent,
-        )
+    def _stream_command(self, operation, *, input_stream):
+        return self._command(operation_command(operation, python=self.python_command,
+                                               stream="input" if input_stream else "output"))
 
-    async def call_function(self, function, *args, **kwargs):
-        """Invoke a portable shared function through the common operation path."""
-        return await self.call(Operation.standalone(function), *args, **kwargs)
+    def call_stream(self, operation, *args, stream_from=None, stream_to=None, **kwargs):
+        """Call a remote operation with one binary stream argument.
 
-    async def get_file(self, source, destination, *, verify=None, overwrite=True):
-        source = os.fspath(source)
-        signature = await self.file_signature(source)
-        if signature is None:
-            raise FileNotFoundError(source)
-
-        destination = Path(destination)
-        command = self._command(("cat", "--", source))
-        with staged_local_file(destination, verify=verify, overwrite=overwrite) as temporary:
-            with temporary.open("wb") as destination_file:
-                process = await asyncio.create_subprocess_exec(
-                    *command,
-                    stdout=destination_file,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                with _transport_errors(f"download {source}"):
-                    await _completed_process(process, command)
-            if await self.file_signature(source) != signature:
-                raise RuntimeError(f"Remote file changed while downloading: {source}")
-            stat = temporary.stat()
-            os.utime(temporary, ns=(stat.st_atime_ns, signature[1]))
-
-    async def put_directory(self, source, destination):
-        source = Path(source)
-        if source.is_symlink() or not source.is_dir():
-            raise ValueError(f"Directory source is invalid: {source}")
-        await self._transfer_directory(source, destination, upload=True)
-
-    async def get_directory(self, source, destination):
-        await self._transfer_directory(source, destination, upload=False)
-
-    async def _transfer_directory(self, source, destination, *, upload):
-        compression = await self._archive_compression()
-        producer = self._archive_command(send_archive, source, compression, remote=not upload, tree=True)
-        consumer = self._archive_command(receive_archive, destination, compression, remote=upload, tree=True)
-        with _transport_errors("directory transfer"):
-            await self._transfer_tar(producer, consumer)
-
-    async def snapshot_file(self, source, *, destination=None):
-        if destination is None:
-            return await self.read_file(source)
-        command = self._command(("cat", "--", os.fspath(source)))
-        with snapshot_destination(destination) as out:
-            process = await asyncio.create_subprocess_exec(
-                *command, stdout=out, stderr=asyncio.subprocess.PIPE
+        Input calls return the remote JSON value. Output calls return the
+        local consumer's value after successful completion of the remote writer.
+        """
+        if (stream_from is None) == (stream_to is None):
+            raise ValueError("Choose exactly one stream direction")
+        if "stream" in kwargs:
+            raise TypeError("The stream argument is supplied by the transport")
+        upload = stream_from is not None
+        payload = operation_payload(args, kwargs).encode("utf-8") + b"\n"
+        command = self._stream_command(operation, input_stream=upload)
+        if upload:
+            def local(*, stream):
+                stream.write(payload)
+                return stream_from(stream=stream)
+        else:
+            local = stream_to
+        with _transport_errors("stream operation"):
+            return self._exchange_stream(
+                command, local, upload=upload, payload=None if upload else payload,
             )
-            with _transport_errors(f"snapshot {source}"):
-                await _completed_process(process, command)
-        return Path(destination)
 
-    async def query_files(self, sources, *, root=None, digest=False):
-        # Identical portable implementation for raw SSH and agent-backed SSH.
-        results = await self.call_function(
-            query_files,
-            [os.fsdecode(path) for path in _sources(sources)],
-            root=None if root is None else os.fsdecode(root),
-            digest=digest,
-        )
-        return checked_files(results)
+    def _exchange_stream(self, command, local, *, upload, payload=None):
+        """Run the binary callback here while SSH control pipes are drained."""
+        read_fd, write_fd = os.pipe()
+        raw_reader = _StreamPipeReader(read_fd, "rb")
+        with io.BufferedReader(raw_reader) as reader, os.fdopen(write_fd, "wb") as writer:
+            stream, child = (writer, reader) if upload else (reader, writer)
+            with subprocess.Popen(
+                command,
+                stdin=child if upload else (
+                    subprocess.DEVNULL if payload is None else subprocess.PIPE
+                ),
+                stdout=subprocess.PIPE if upload else child,
+                stderr=subprocess.PIPE,
+            ) as process, ThreadPoolExecutor(max_workers=1) as executor:
+                def communicate():
+                    try:
+                        return process.communicate(payload)
+                    except BaseException:
+                        # Release the binary pipe if control I/O itself fails.
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                        raise
 
-    async def expand_files(self, sources, root):
-        return tuple(
-            sorted(
-                item["path"]
-                for item in await self.query_files(sources, root=root)
-                if item["status"] == "ok" and item["type"] == "file"
-            )
-        )
-
-    @staticmethod
-    async def _pipe(source, destination):
-        try:
-            while True:
-                chunk = await source.read(1024 * 1024)
-                if not chunk:
-                    break
-                destination.write(chunk)
-                await destination.drain()
-        finally:
-            destination.close()
-
-    async def _transfer_tar(self, producer_command, consumer_command, *, producer_input=None):
-        """Stream an archive and reap both subprocesses, even on pipe failure."""
-        consumer = await asyncio.create_subprocess_exec(
-            *consumer_command,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        producer = None
-        tasks = ()
-
-        def kill(process):
-            if process.returncode is None:
                 try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-
-        try:
-            producer = await asyncio.create_subprocess_exec(
-                *producer_command,
-                stdin=asyncio.subprocess.DEVNULL if producer_input is None else producer_input,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-
-            async def pipe():
-                try:
-                    await self._pipe(producer.stdout, consumer.stdin)
-                    return False
-                except (BrokenPipeError, ConnectionResetError):
-                    # An extractor that fails early can leave the producer
-                    # blocked on stdout. Kill it and drain the pipe: wait()
-                    # alone need not complete while unread bytes remain.
-                    kill(producer)
-                    while await producer.stdout.read(1024 * 1024):
-                        pass
-                    return True
-
-            tasks = tuple(asyncio.create_task(operation) for operation in (
-                pipe(), producer.stderr.read(), consumer.stderr.read(),
-            ))
-            broken_pipe, producer_error, consumer_error = await asyncio.gather(*tasks)
-            await asyncio.gather(producer.wait(), consumer.wait())
-        except BaseException:
-            # Stop the active readers before communicate() takes over their
-            # pipes. On EOF the receiver can discard its staged files itself.
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            if producer is not None:
-                kill(producer)
-                await producer.communicate()
-            consumer.stdin.close()
-            try:
-                await asyncio.wait_for(consumer.communicate(), timeout=5)
-            except asyncio.TimeoutError:
-                kill(consumer)
-                await consumer.communicate()
-            raise
-
-        failures = (
-            (producer, producer_command, producer_error),
-            (consumer, consumer_command, consumer_error),
-        )
-        # Prefer the receiver's actual failure to the consequence of killing
-        # its producer. Otherwise preserve the producer's original failure.
-        if broken_pipe:
-            failures = failures[::-1]
-        for process, command, stderr in failures:
-            if process.returncode:
-                raise subprocess.CalledProcessError(process.returncode, command, stderr=stderr)
-
-    def _archive_command(self, function, directory, compression, *, remote, tree=False):
-        script = function_definition(function) + (
-            f"\nimport sys\n{function.__name__}(sys.argv[1], sys.argv[2], sys.argv[3] == '1')\n"
-        )
-        python = self.python_command if remote else (sys.executable,)
-        argv = (*python, "-c", script, os.fspath(directory), compression, str(int(tree)))
-        return self._command(argv) if remote else argv
-
-    async def _transfer_files(self, files, source_directory, destination_directory, *, upload):
-        local = Path(source_directory if upload else destination_directory).expanduser().resolve()
-        remote = posixpath.normpath(os.fspath(destination_directory if upload else source_directory))
-        source_root, destination_root = (local, remote) if upload else (remote, local)
-        source_path, destination_path = (Path, PurePosixPath) if upload else (PurePosixPath, Path)
-        pairs = relative_file_pairs(
-            files, source_root, destination_root,
-            source_path=source_path, destination_path=destination_path,
-        )
-        if not pairs:
-            return ()
-        compression = await self._archive_compression()
-        producer = self._archive_command(send_archive, source_root, compression, remote=not upload)
-        consumer = self._archive_command(receive_archive, destination_root, compression, remote=upload)
-        # A file descriptor supplies even very large manifests without ARG_MAX
-        # or buffering the actual archive. Identical relative paths occur once.
-        with tempfile.TemporaryFile() as manifest:
-            manifest.write(json.dumps([source if source == target else (source, target)
-                                       for source, target in pairs]).encode("utf-8"))
-            manifest.seek(0)
-            with _transport_errors("file transfer"):
-                await self._transfer_tar(producer, consumer, producer_input=manifest)
-        return tuple((os.fspath(source_path(source_root).joinpath(*PurePosixPath(source).parts)),
-                      os.fspath(destination_path(destination_root).joinpath(*PurePosixPath(target).parts)))
-                     for source, target in pairs)
-
-    async def put_files(self, files, source_directory, destination_directory):
-        return await self._transfer_files(files, source_directory, destination_directory, upload=True)
-
-    async def get_files(self, files, source_directory, destination_directory):
-        return await self._transfer_files(files, source_directory, destination_directory, upload=False)
-
-    async def read_file(self, path):
-        with _transport_errors(f"read {path}"):
-            return (await self.run(("cat", "--", os.fspath(path)))).stdout
-
+                    child.close()
+                    remote = executor.submit(communicate)
+                    try:
+                        result = local(stream=stream)
+                        stream.close()
+                    except Exception as exc:
+                        # EOF or a refused upload can precede the exit status.
+                        # Otherwise preserve the local error and stop SSH.
+                        if raw_reader.eof or (upload and isinstance(exc, (BrokenPipeError, ConnectionResetError))):
+                            with suppress(OSError):
+                                stream.close()
+                            _, stderr = remote.result()
+                            if process.returncode:
+                                raise subprocess.CalledProcessError(
+                                    process.returncode, command, stderr=stderr,
+                                ) from exc
+                        if isinstance(exc, OSError):
+                            raise
+                        raise OSError(f"Local stream operation failed: {exc}") from exc
+                    stdout, stderr = remote.result()
+                    if process.returncode:
+                        raise subprocess.CalledProcessError(process.returncode, command, stderr=stderr)
+                    if not upload:
+                        return result
+                    try:
+                        return json.loads(stdout)
+                    except (ValueError, TypeError) as exc:
+                        raise OSError("Invalid stream operation reply") from exc
+                finally:
+                    if process.poll() is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                    # Stop SSH before flushing or closing a failed upload.
+                    # The executor joins its sole worker before we return.
+                    with suppress(OSError):
+                        stream.close()

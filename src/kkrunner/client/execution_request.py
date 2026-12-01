@@ -8,88 +8,91 @@ guessed from the file handle's local .name.
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import asdict
-from typing import Callable
 
-from kkrunner.files.manifest import FileManifest
+from kkrunner.files.paths import file_path
 
 
-def command_request(spec, transform=list):
-    """Project client command intent to target-only JSON execution fields."""
-    spec.require_complete()
-    return {
-        "argv": transform(spec.argv),
-        "mpi_argv": None if spec.mpi_argv is None else transform(spec.mpi_argv),
-        "mpi_uses_stdin": spec.mpi_uses_stdin,
-        "mpi": asdict(spec.mpi),
-    }
-
-
-def execution_request(spec, *, directory=None, map_path: Callable | None = None,
-                      manifest=None, allow_live_streams=False):
-    """Materialize a JSON-safe target request without mutating *spec*.
-
-    For remote execution, *map_path* must resolve each local pathname to the
-    staged target path. Without a mapping the request is local-only.
-    The existing manifest, when supplied, owns all file declaration semantics.
-    Only a local in-process invocation may use unnamed live streams.
-    """
-    spec.require_complete()
-    target_dir = os.fspath(spec.directory if directory is None else directory)
-    if not target_dir:
-        raise ValueError("Execution directory must not be empty")
-    files = FileManifest.from_spec(spec) if manifest is None else manifest
-    local_directory = os.path.abspath(spec.directory)
-    local = map_path is None and (directory is None or target_dir in (spec.directory, local_directory))
-    if not local and map_path is None and files.entries:
-        raise ValueError("A target path mapping is required for remote file declarations")
-    if local:
-        target_dir = local_directory
-
+def require_named_files(plan, files, *, allow_live_streams=False,
+                        message="A named file or path is required"):
+    """Validate the named-file boundary, optionally permitting live local streams."""
     for value, entry, live in (
-        (spec.input_file, files.input, False),
-        (spec.stdin, files.stdin, allow_live_streams),
-        (spec.output_file, files.stdout, allow_live_streams),
-        (spec.error_file, files.stderr, allow_live_streams),
+        (plan.input_file, files.input, False),
+        (plan.stdin, files.stdin, allow_live_streams),
+        (plan.output_file, files.stdout, allow_live_streams),
+        (plan.error_file, files.stderr, allow_live_streams),
     ):
-        if value is not None and (entry is None or entry.local_path is None):
-            if not (live and local):
-                raise ValueError("A named file or path is required")
+        if value is not None and not live and (entry is None or entry.local_path is None):
+            raise ValueError(message)
+
+
+def target_request(spec, directory, files, *, selected_entries=None, allow_live_streams=False):
+    """Project manifest roles using the prepared working directory and file paths."""
+    if directory.remote is None:
+        require_named_files(spec.file_plan, files, allow_live_streams=allow_live_streams)
 
     def path(entry):
-        if entry is None:
-            return None
-        name = os.fsdecode(entry.local_path)
-        if map_path is not None:
-            name = map_path(name)
-        if not isinstance(name, (str, os.PathLike)):
-            raise TypeError("File mapping must return a target pathname")
-        return os.fspath(name)
+        return os.fsdecode(entry.local_path) if directory.remote is None else entry.remote_path
 
-    return target_request(spec, target_dir, files, path=path)
+    primary, stdin = files.input, files.stdin
+    protected, staged, patterns = {}, {}, {}
+    # Use the concrete materialization directly for both cleanup and argument
+    # mapping. Cache declarations still protect target-side files not staged.
+    if selected_entries is not None:
+        for entry in selected_entries:
+            target = path(entry)
+            protected[target] = None
+            if directory.remote is not None:
+                staged[entry.local_path] = target
+    for entries, protect_patterns in ((files.inputs, selected_entries is None), (files.caches, True)):
+        for entry in entries:
+            # Named roles are already explicit protection candidates in the request.
+            if entry is primary or entry is stdin:
+                continue
+            if not entry.is_pattern():
+                protected[path(entry)] = None
+            elif protect_patterns:
+                patterns[path(entry)] = None
 
+    def arguments(argv):
+        if not staged:
+            return list(argv)
+        return [staged.get(file_path(arg, directory.local), arg) for arg in argv]
 
-def target_request(spec, directory, files, *, path, staged_paths=None, transform=list):
-    """Project manifest roles to the wire request using the selected target paths."""
-    caches = tuple(cache.file for cache in files.caches)
-    protected = list(staged_paths) if staged_paths is not None else []
-    protected.extend(path(entry) for entry in (*files.inputs, *caches) if not files.is_pattern(entry))
-    # Staged input patterns already contribute exact members. Cache patterns
-    # also protect pre-existing target-side files that were not uploaded.
-    patterns = (*files.inputs, *caches) if staged_paths is None else caches
     request = {
-        **command_request(spec, transform),
-        "directory": directory,
-        "input_file": None if files.input is None else path(files.input),
-        "stdin": None if files.stdin is None else path(files.stdin),
+        "argv": arguments(spec.argv),
+        "mpi_argv": None if spec.mpi_argv is None else arguments(spec.mpi_argv),
+        "mpi_uses_stdin": spec.mpi_uses_stdin,
+        "mpi": spec.mpi.to_dict(),
+        "directory": directory.target,
+        "input_file": None if primary is None else path(primary),
+        "stdin": None if stdin is None else path(stdin),
         "output_file": None if files.stdout is None else path(files.stdout),
         "error_file": None if files.stderr is None else path(files.stderr),
-        "protected_files": list(dict.fromkeys(protected)),
-        "protected_patterns": list(dict.fromkeys(path(entry) for entry in patterns if files.is_pattern(entry))),
-        "output_files": [path(entry) for entry in files.outputs],
-        "output_directories": [path(entry) for entry in files.outputs if entry.kind == "directory"],
+        "protected_files": list(protected),
+        "protected_patterns": list(patterns),
+        "output_declarations": [[path(entry), entry.kind] for entry in files.outputs],
     }
-    import json
-    # Validate before contacting a target, not after a possibly accepted submit.
-    return json.loads(json.dumps(request, allow_nan=False))
+    # Validate before contacting a target, without decoding the request again.
+    json.dumps(request, allow_nan=False)
+    return request
+
+
+def local_call_io(plan, directory, detached=False):
+    """Borrow native local streams directly from the immutable declaration."""
+    files = {
+        kind: value for kind, value in (("out", plan.output_file), ("err", plan.error_file))
+        if value is not None and not isinstance(value, (str, bytes, os.PathLike))
+    }
+    if detached:
+        for value in files.values():
+            file_path(value, directory.local, required=True)
+            try:
+                os.fstat(value.fileno())
+            except (AttributeError, OSError, ValueError, TypeError) as exc:
+                raise ValueError("Detached output requires a named file with a file descriptor") from exc
+    stdin = plan.stdin
+    if isinstance(stdin, (str, bytes, os.PathLike)):
+        stdin = None
+    return files, stdin

@@ -8,11 +8,12 @@ import sys
 
 import pytest
 
-from kkrunner.backends import DirectBackend, SupervisedBackend
+from kkrunner.backends import SupervisedBackend
+from kkrunner.backends.config import BackendConfig
 from kkrunner.backends.contracts import SubmissionNotStarted
 from kkrunner.backends.support.process import prepare_mpi, validate_executable
-from kkrunner.client.contracts import Operation
-from kkrunner.client.backend_execution import DirectExecution
+from kkrunner.targets.contracts import Operation
+from kkrunner.client.backend_execution import ExecutionBinding
 from kkrunner.targets import LocalTarget
 from kkrunner.targets.implementations.ssh.rpc import operation_command
 from kkrunner.targets.rpc import operation_result
@@ -72,15 +73,9 @@ def test_existing_nonexecutable_file_is_reported_as_permission_error(tmp_path):
     assert error.value.filename == str(target)
 
 
-def test_command_resolution_alone_does_not_validate_future_payload(tmp_path):
-    request = mpi_request(tmp_path, tmp_path / "compute-node-only")
-    prepared = prepare_mpi(request, resolve_only=True)
-    assert prepared["request"]["argv"] == [sys.executable, str(tmp_path / "compute-node-only")]
-
-
 def test_missing_mpi_program_survives_source_delivery_without_installed_kkrunner(tmp_path):
     missing = tmp_path / "remote-embscfMPI"
-    command = operation_command(Operation.for_backend(DirectBackend, "prepare_mpi"),
+    command = operation_command(Operation.standalone(prepare_mpi),
                                 python=(sys.executable,))
     result = subprocess.run(
         [sys.executable, "-I", *command[1:]],
@@ -93,26 +88,42 @@ def test_missing_mpi_program_survives_source_delivery_without_installed_kkrunner
 
 
 def test_local_transport_preserves_missing_program_message(tmp_path):
-    operation = Operation.for_backend(DirectBackend, "prepare_mpi")
+    operation = Operation.standalone(prepare_mpi)
     with pytest.raises(FileNotFoundError, match="Executable not found"):
-        asyncio.run(LocalTarget().call(operation, mpi_request(tmp_path, "missing-program")))
+        asyncio.run(LocalTarget().call_async(operation, mpi_request(tmp_path, "missing-program")))
 
 
-@pytest.mark.parametrize("use_mpi", [False, True])
-def test_client_reports_missing_program_before_opening_execution_stream(monkeypatch, tmp_path, use_mpi):
-    async def unexpected_stream(*_args, **_kwargs):
-        pytest.fail("A missing MPI program must not reach the execution stream")
+def test_client_reports_missing_mpi_program_before_launch(monkeypatch, tmp_path):
+    async def unexpected_launch(*args, **kwargs):
+        pytest.fail("A missing MPI program must not be launched")
 
-    monkeypatch.setattr(LocalTarget, "open_call", unexpected_stream)
-    execution = DirectExecution(DirectBackend(), LocalTarget())
+    from kkrunner.backends.implementations.direct import backend as direct_backend
+    monkeypatch.setattr(direct_backend, "start_piped_process", unexpected_launch)
+    def unexpected_rpc(*args, **kwargs):
+        pytest.fail("Direct MPI preparation must not issue another RPC")
+
+    monkeypatch.setattr(LocalTarget, "call_async", unexpected_rpc)
+    execution = ExecutionBinding(BackendConfig("direct"), LocalTarget())
     missing = tmp_path / "embscfMPI"
     request = mpi_request(tmp_path, missing)
-    if not use_mpi:
-        request.update(argv=[str(missing)], mpi_argv=None)
-    with pytest.raises(SubmissionNotStarted, match="Executable not found") as error:
-        asyncio.run(execution.submit(request, lambda *_args: None))
-    assert str(missing) in str(error.value)
-    assert execution.ref is None
+    stale = tmp_path / "old.out"
+    stale.write_text("previous result")
+    request["output_declarations"] = [[str(stale), "file"]]
+    from kkrunner.support.client_loop import run_on_client_loop_sync
+
+    def exercise():
+        try:
+            with pytest.raises(SubmissionNotStarted, match="Executable not found") as error:
+                execution.submit(
+                    request, lambda *_args: None, detached=False,
+                    follow_options=dict(stdout_offset=0, stderr_offset=0, stdout_path=None, stderr_path=None),
+                )
+            assert str(missing) in str(error.value)
+            assert stale.read_text() == "previous result"
+        finally:
+            run_on_client_loop_sync(execution.close)
+
+    exercise()
 
 
 @pytest.mark.parametrize("use_mpi", [False, True])
@@ -126,3 +137,25 @@ def test_supervised_missing_program_never_starts_supervisor(monkeypatch, tmp_pat
         request.update(argv=[str(tmp_path / "embscf")], mpi_argv=None)
     with pytest.raises(SubmissionNotStarted, match="Executable not found"):
         SupervisedBackend.submit(request)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX PATH and executable permissions")
+def test_path_search_distinguishes_unrunnable_from_missing_and_tries_later_entries(tmp_path, monkeypatch):
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    blocked = first / "program"
+    blocked.write_text("not executable")
+    blocked.chmod(0o644)
+    executable = second / "program"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join(("first", "second", "first")))
+
+    validate_executable("program", directory=tmp_path)
+    executable.unlink()
+    with pytest.raises(PermissionError, match="not runnable"):
+        validate_executable("program", directory=tmp_path)
+    blocked.unlink()
+    with pytest.raises(FileNotFoundError, match="Executable not found"):
+        validate_executable("program", directory=tmp_path)

@@ -1,27 +1,16 @@
 """Backend-independent snapshots, retrieval and cleanup on a filesystem target."""
 
-import asyncio
-import glob
 import os
 import posixpath
-from dataclasses import replace
-from functools import partial
+from pathlib import Path
 from subprocess import SubprocessError
 
-from kkrunner.client.file_context import FileContext
-from kkrunner.files.paths import relative_local_path, rooted_literal_pattern
-from kkrunner.client.contracts import Operation
+from kkrunner.files.paths import directory_entry_path, relative_local_path
+from kkrunner.targets.contracts import Operation
 from kkrunner.files.manifest import FileEntry
 from kkrunner.files.queries import remote_file_cleanup
 from kkrunner.files.snapshots import local_snapshot, snapshot_request
-from kkrunner.client.staging import StagingSpec
-from kkrunner.support.async_utils import run_coro_sync as _run_sync
-
-
-def _destination_path(path):
-    """Canonicalize the parent without following the final directory entry."""
-    path = os.fspath(path)
-    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+from kkrunner.files import transport
 
 
 class FileAccess:
@@ -34,217 +23,94 @@ class FileAccess:
         if run.execution.target != self.target:
             raise ValueError("Run belongs to a different transport")
 
-    def collect_ended_files(self, run, status, *, on_resolved=None):
-        return _run_sync(self.collect_ended_files_async(run, status, on_resolved=on_resolved))
-
-    async def collect_ended_files_async(self, run, status, *, on_resolved=None):
-        """Return (manifest, error) after finalizing an ended run's files.
-
-        The caller owns the file reservation and any history update. A transfer
-        failure returns the partially finalized manifest and the original error;
-        successful collection returns the finalized manifest and None.
-        """
-        from kkrunner.client.file_session import FileSession
-
-        self._validate_target(run)
-        if not status.state.is_terminal:
-            raise ValueError("File collection requires terminal execution status")
-        if run.files.captured_at is not None:
-            return run.files, None
-
-        session = None
-        try:
-            session = FileSession.from_attachment(
-                self.target, run,
-            )
-            return await session.finalize_async(status, on_resolved=on_resolved), None
-        except (OSError, SubprocessError, RuntimeError, ValueError) as exc:
-            # A session that failed to initialize has no partial state yet.
-            files = run.files.fail_pending_artifacts(str(exc)) if session is None else session.files
-            return files, exc
-        finally:
-            if session is not None:
-                session.close()
-
-
-    async def _snapshot_file(self, run, file, *, destination=None):
-        """Observe target-side content without affecting normal result downloads."""
-        file, entry, destination = snapshot_request(
-            run.files, run.execution.directory.local, file, destination,
-        )
-        context = FileContext(self.target, StagingSpec.from_mapping(run.files.mapping))
-        if run.files.mapping is None:
-            relative_local_path(file, context.local_root)
-        root = await context._resolved_remote_root()
-        remote = entry.remote_path if os.path.abspath(entry.local_path) == file else None
-        if remote is None:
-            remote = context._map_path(file, root)
-        normalized = posixpath.normpath(remote)
-        if not posixpath.isabs(normalized) or posixpath.commonpath((root, normalized)) != root:
-            raise ValueError(f"Remote snapshot path is outside mapped root: {remote}")
-        # Also reject remote symlinks that escape the mapped filesystem root.
-        # query_files checks real path containment without requiring a stable file.
-        observed = await self.target.query_files([rooted_literal_pattern(normalized, root)], root=root)
-        if not observed or observed[0]["status"] == "missing":
-            raise FileNotFoundError(normalized)
-        if observed[0]["type"] != "file":
-            raise ValueError(f"Snapshot source is not a regular file: {normalized}")
-        return await self.target.snapshot_file(normalized, destination=destination)
-
     def snapshot_file(self, run, file, *, destination=None):
+        execution, files = run.execution, run.files
+        if execution is None or (execution.backend_id is None and files.captured_at is None):
+            raise RuntimeError("Run has not been submitted and has no captured artifacts")
         self._validate_target(run)
-        if self.target.is_local or run.files.shared_filesystem:
-            path, _, destination = snapshot_request(
-                run.files, run.execution.directory.local, file, destination,
-            )
-            return local_snapshot(path, destination=destination)
-        if not self.target.available:
+        local = self.target.is_local or files.shared_filesystem
+        if not local and not self.target.available:
             raise ValueError("Unsupported transport; only local history is available")
-        return _run_sync(self._snapshot_file(run, file, destination=destination))
-
-    async def _resolve_result_groups(self, run, files):
-        """Read-only discovery: yield exact pairs or an I/O failure for each requested declaration."""
-        context = FileContext(self.target, StagingSpec.from_mapping(run.files.mapping))
-        if not context.transfers_files:
-            return  # No independent target copy exists.
-        remote_root = await context._resolved_remote_root()
-        declared = {
-            entry.local_path: entry for entry in run.files.entries
-            if entry.local_path is not None
-        }
-        captured_paths = {os.path.abspath(os.fspath(version.path)) for version in run.files.all_versions}
-        for value in files:
-            pairs = {}
-            try:
-                local = os.path.abspath(os.fspath(value))
-                relative_local_path(local, context.local_root)
-                entry = declared.get(local)
-                remote = entry.remote_path if entry is not None else None
-                if remote is None:
-                    remote = context._map_path(local, remote_root)
-                concrete = local in captured_paths or (entry is not None and not run.files.is_pattern(entry))
-                wildcard = not concrete and glob.has_magic(remote)
-                source = rooted_literal_pattern(remote, remote_root) if concrete else remote
-                for matched in await self.target.expand_files(source, remote_root):
-                    destination = os.fspath(context._unmap_path(matched, remote_root)) if wildcard else local
-                    if (entry is not None and entry in run.files.outputs and wildcard
-                            and run.files.output_excluded(matched, remote=True)):
-                        continue
-                    # Retain exact historical file identities. A wildcard is
-                    # expanded in the persisted mapped namespace, not today's alias.
-                    # Resolve the parent, but never follow or replace a final
-                    # symlink at the destination (including a dangling one).
-                    target = _destination_path(destination)
-                    pair = FileEntry(local_path=target, remote_path=matched)
-                    previous = pairs.setdefault(target, pair)
-                    if previous.remote_path != matched:
-                        raise ValueError(f"Different historical sources map to {target}")
-            except (OSError, SubprocessError) as exc:
-                yield value, exc
-            else:
-                yield value, tuple(pairs.values())
-
-    def resolve_result_groups(self, run, files):
-        """Resolve a history selection in one context, retaining per-path errors."""
-        self._validate_target(run)
-
-        async def resolve():
-            return {path: result async for path, result in self._resolve_result_groups(run, files)}
-
-        return _run_sync(resolve())
-
-    async def _resolve_result_files(self, run, files):
-        pairs = {}
-        async for _, result in self._resolve_result_groups(run, files):
-            if isinstance(result, (OSError, SubprocessError)):
-                raise result
-            for entry in result:
-                previous = pairs.setdefault(entry.local_path, entry)
-                if previous.remote_path != entry.remote_path:
-                    raise ValueError(f"Different historical sources map to {entry.local_path}")
-        return tuple(pairs.values())
+        path, entry, destination = snapshot_request(files, execution.directory.local, file, destination)
+        if local:
+            if files.mapping is not None:
+                root = Path(files.mapping.validated().local_root)
+                path = root / relative_local_path(path, root)
+            return local_snapshot(path, destination=destination)
+        if files.mapping is None:
+            raise ValueError("Remote file access requires a committed file mapping")
+        mapping = files.mapping.validated()
+        remote = entry.remote_path if entry.local_path == path else None
+        root = mapping.remote_root
+        remote = mapping.map_local(path, recorded=remote)
+        normalized = posixpath.normpath(remote)
+        if not posixpath.isabs(normalized):
+            raise ValueError(f"Remote snapshot path must be absolute: {remote}")
+        return transport.snapshot_file(
+            self.target, normalized, destination=destination, source_directory=root,
+        )
 
     def resolve_result_files(self, run, files):
+        """Iterate selected path resolutions without observing the target."""
         self._validate_target(run)
-        return _run_sync(self._resolve_result_files(run, files))
+        if not transport.requires_file_transfer(self.target, shared_filesystem=run.files.shared_filesystem):
+            return None, iter(())  # No independent target copy exists.
+        if run.files.mapping is None:
+            raise ValueError("Remote file access requires a committed file mapping")
+        mapping = run.files.mapping.validated()
+        remote_root = mapping.remote_root
+        def resolved():
+            for value, recorded in files.items():
+                try:
+                    local = os.path.abspath(os.fspath(value))
+                    remote = mapping.map_local(local, recorded=recorded)
+                    remote = posixpath.normpath(posixpath.join(remote_root, remote))
+                    if (remote == remote_root
+                            or posixpath.commonpath((remote_root, remote)) != remote_root):
+                        raise ValueError(f"File {remote} is outside source root {remote_root}")
+                    # Resolve the parent without following the final destination
+                    # symlink. The transfer owns remote existence and containment.
+                    yield value, FileEntry(local_path=directory_entry_path(local), remote_path=remote)
+                except (OSError, SubprocessError) as exc:
+                    yield value, exc
 
-    async def download_result_file(self, entry, *, verify=None):
-        """Publish one exact pair without replacing an existing destination."""
-        target = entry.local_path
-        if os.path.lexists(target):
-            return False
-        try:
-            await self.target.get_file(
-                entry.remote_path, target,
-                verify=None if verify is None else partial(verify, target),
-                overwrite=False,
-            )
-        except FileExistsError:
-            return False
-        return True
+        return remote_root, resolved()
 
-    async def _download_result_files(self, entries, *, verify=None):
-        """Download exact pairs without re-discovering or re-mapping paths."""
-        downloaded = []
-        for entry in entries:
-            if await self.download_result_file(entry, verify=verify):
-                downloaded.append(entry.local_path)
-        return tuple(downloaded)
-
-    def download_result_files(self, entries, *, verify=None):
-        return _run_sync(self._download_result_files(entries, verify=verify))
-
-    def fetch_result_files(self, run, files, *, destinations=None, verify=None):
-        """Convenience for caller-coordinated retrieval outside a RunManager."""
-        entries = self.resolve_result_files(run, files)
-        if destinations is not None:
-            targets = {_destination_path(path): _destination_path(target)
-                       for path, target in destinations.items()}
-            originals = {}
-            staged = []
-            for entry in entries:
-                target = targets.get(entry.local_path, entry.local_path)
-                if target in originals:
-                    raise ValueError(f"Different historical sources map to {target}")
-                originals[target] = entry.local_path
-                staged.append(replace(entry, local_path=target))
-            entries = tuple(staged)
-            if verify is not None:
-                original_verify = verify
-                verify = lambda target, temporary: original_verify(originals[target], temporary)
-            return tuple(originals[path] for path in self.download_result_files(entries, verify=verify))
-        return self.download_result_files(entries, verify=verify)
-
-    async def _remote_cleanup(self, run, paths, *, expected=None):
+    def _remote_cleanup(self, run, paths, *, expected=None):
         """Operate on declared remote files, including TAUDIR outside the run directory."""
         self._validate_target(run)
-        if not self.target.transfers_files(shared_filesystem=run.files.shared_filesystem):
+        if not transport.requires_file_transfer(self.target, shared_filesystem=run.files.shared_filesystem):
             raise ValueError("Remote-file cleanup requires a separate target filesystem")
-        declared = {}
-        for entry in run.files.concrete_entries:
-            if entry.remote_path is None:
-                continue
-            previous = declared.setdefault(entry.remote_path, entry.kind)
-            if previous != entry.kind:
-                raise ValueError(f"Contradictory declared kinds for {entry.remote_path}")
         paths = tuple(paths)
-        if not set(paths).issubset(declared) or len(paths) != len(set(paths)):
+        if not paths:
+            return ()
+        selected = set(paths)
+        declared = {}
+        for entry in run.files.namespace_entries():
+            if entry.remote_path is None or entry.remote_path not in selected or entry.is_pattern():
+                continue
+            kind = "directory" if entry.kind == "tree" else entry.kind
+            previous = declared.setdefault(entry.remote_path, kind)
+            if previous != kind:
+                raise ValueError(f"Contradictory declared kinds for {entry.remote_path}")
+        if selected != declared.keys() or len(paths) != len(selected):
             raise ValueError("Only distinct, declared remote manifest paths may be inspected or deleted")
         # Authorization uses the persisted names. Only the target resolves
         # those names to filesystem paths; confirmation keys remain unchanged.
-        replies = await asyncio.wait_for(
-            self.target.call(
-                Operation.standalone(remote_file_cleanup),
-                paths, expected=expected, kinds={path: declared[path] for path in paths},
-            ),
-            timeout=45 if expected is not None else 15,
-        )
-        return tuple(replies)
+        return tuple(self.target.call(
+            Operation.standalone(remote_file_cleanup),
+            paths, expected=expected, kinds=declared,
+            rpc_timeout=45 if expected is not None else 15,
+        ))
 
     def inspect_remote_files(self, run, paths):
         """Retrieve exact remote file identities for a deletion confirmation."""
-        return _run_sync(self._remote_cleanup(run, paths))
+        return self._remote_cleanup(run, paths)
 
     def delete_remote_files(self, run, expected):
-        """Delete explicitly approved files, reporting per-file failures."""
-        return _run_sync(self._remote_cleanup(run, tuple(expected), expected=expected))
+        """Delete approved files, reporting per-file failures.
+
+        A transport timeout does not establish whether the remote deletion
+        occurred. Inspect the paths again before making another request.
+        """
+        return self._remote_cleanup(run, tuple(expected), expected=expected)

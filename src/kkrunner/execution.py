@@ -53,6 +53,9 @@ class RunFileState(str, Enum):
     NEW = "new"
     PREPROCESSING = "preprocessing"
     WAITING = "waiting"
+    # The producer has published its final output decision. Resolve the file set.
+    DISCOVERING = "discovering"
+    # The selected file set has been committed; no more expansion is permitted.
     COLLECTING = "collecting"
     READY = "ready"
     POSTPROCESSING = "postprocessing"
@@ -64,6 +67,10 @@ class RunFileState(str, Enum):
     def is_terminal(self):
         return self in (self.POSTPROCESSED, self.DONE, self.FAILED)
 
+    @property
+    def is_finalizing(self):
+        return self in (self.DISCOVERING, self.COLLECTING)
+
 
 class FailurePhase(str, Enum):
     """Diagnostic phase of native execution or client file failure."""
@@ -72,8 +79,9 @@ class FailurePhase(str, Enum):
     SUBMISSION = "submission"
     LAUNCH = "launch"
     EXECUTION = "execution"
-    ARTIFACTS = "artifacts"
+    FILES = "files"
     OUTPUT = "output"
+    DISCOVERY = "discovery"
     DOWNLOAD = "download"
     POSTPROCESSING = "postprocessing"
 
@@ -81,6 +89,48 @@ class FailurePhase(str, Enum):
 NO_EXECUTION_FAILURES = frozenset((
     FailurePhase.PREPROCESSING, FailurePhase.SUBMISSION, FailurePhase.LAUNCH,
 ))
+
+
+@dataclass(frozen=True)
+class ExecutionStatus:
+    """Execution facts and live output publication, independent of job identity."""
+
+    state: RunState
+    return_code: Optional[int] = None
+    failure_phase: Optional[FailurePhase] = None
+    message: Optional[str] = None
+    # Native producer has exited, but its output is not yet safe to collect.
+    output_pending: bool = False
+    file_error: Optional[str] = None
+
+    def __post_init__(self):
+        state = RunState(self.state)
+        object.__setattr__(self, "state", state)
+        if type(self.output_pending) is not bool or (self.output_pending and not state.is_terminal):
+            raise ValueError("Pending output requires a confirmed native exit")
+        if self.message is not None and not isinstance(self.message, str):
+            raise TypeError("ExecutionStatus.message must be a string or None")
+        if self.file_error is not None and not isinstance(self.file_error, str):
+            raise TypeError("file_error must be a string or None")
+        if self.failure_phase is not None and not isinstance(self.failure_phase, FailurePhase):
+            object.__setattr__(self, "failure_phase", FailurePhase(self.failure_phase))
+        if self.return_code is not None and type(self.return_code) is not int:
+            raise TypeError("ExecutionStatus.return_code must be an integer or None")
+
+    @property
+    def publication_observed(self):
+        """Whether this reply supplies a final publication decision or error."""
+        return not self.output_pending and (self.state.is_terminal or self.file_error is not None)
+
+    @classmethod
+    def from_record(cls, record, *, output_pending=False, file_error=None):
+        """Project recorded native facts with optional live publication information."""
+        return cls(
+            record.state,
+            return_code=record.return_code, message=record.message,
+            failure_phase=record.failure_phase,
+            output_pending=output_pending, file_error=file_error,
+        )
 
 
 @dataclass(frozen=True)
@@ -115,6 +165,16 @@ class MpiSpec:
         if not self.requested and self.process_count is not None:
             raise ValueError("process_count requires MPI")
 
+    def to_dict(self):
+        """Return the JSON-native MPI request, with a fresh launcher list."""
+        return {
+            "required": self.required,
+            "autodetect": self.autodetect,
+            "launcher": list(self.launcher),
+            "process_count": self.process_count,
+            "warning": self.warning,
+        }
+
     @classmethod
     def from_value(cls, mpi, *, process_count=None, warning=True):
         if isinstance(mpi, cls):
@@ -125,20 +185,15 @@ class MpiSpec:
             if process_count is not None:
                 raise ValueError("process_count requires MPI")
             return cls(warning=warning)
-        if isinstance(mpi, bool):
+        if isinstance(mpi, int):
+            if mpi is not True:
+                if process_count is not None:
+                    raise ValueError("MPI process count was specified twice")
+                process_count = mpi
             return cls(
                 required=True,
                 autodetect=True,
                 process_count=process_count,
-                warning=warning,
-            )
-        if isinstance(mpi, int):
-            if process_count is not None:
-                raise ValueError("MPI process count was specified twice")
-            return cls(
-                required=True,
-                autodetect=True,
-                process_count=mpi,
                 warning=warning,
             )
         if mpi == "auto":
@@ -147,18 +202,13 @@ class MpiSpec:
                 process_count=process_count,
                 warning=warning,
             )
-        launcher = (mpi,) if isinstance(mpi, str) else tuple(os.fspath(part) for part in mpi)
         return cls(
             required=True,
-            launcher=launcher,
+            launcher=mpi,
             process_count=process_count,
             warning=warning,
         )
 
     @property
     def requested(self) -> bool:
-        return self.required or self.autodetect or bool(self.launcher)
-
-    @property
-    def allows_serial_fallback(self) -> bool:
-        return self.autodetect and not self.required
+        return self.required or self.autodetect

@@ -76,12 +76,17 @@ def test_create_project_reads_only_its_parent(tmp_path, monkeypatch):
     def unexpected():
         pytest.fail("Creating a new project cannot introduce a hierarchy cycle")
     monkeypatch.setattr(repository, "_read_projects", unexpected)
+    from uuid import UUID
+
     root = repository.create("Another root")
-    child = repository.create("Child", parent_id=parent.id)
+    child = repository.create("Child", parent_id=str(UUID(parent.id)).upper())
     assert repository.project(root.id) == root
     assert repository.project(child.id).parent_id == parent.id
     with pytest.raises(KeyError):
         repository.create("Orphan", parent_id="123456781234123412341234567890ab")
+    with pytest.raises(ValueError, match="Invalid project UUID"):
+        repository.create("Invalid", parent_id="../outside")
+    assert {path.stem for path in repository.directory.glob("*.json")} == {parent.id, root.id, child.id}
 
 
 def test_repository_uses_one_generation_checked_json_per_project(tmp_path):
@@ -91,8 +96,20 @@ def test_repository_uses_one_generation_checked_json_per_project(tmp_path):
     json_files = sorted(repository.directory.glob("*.json"))
     assert [path.stem for path in json_files] == sorted([parent.id, child.id])
     assert repository.project(child.id).parent_id == parent.id
-    edited = parent.modify(name="Renamed")
+    assert json.loads(repository._json_path(child.id).read_text(encoding="utf-8")) == {
+        "schema_version": 2,
+        "id": child.id,
+        "generation": 1,
+        "name": "Child",
+        "parent_id": parent.id,
+        "directory": None,
+    }
+    # Constructing a Project already canonicalizes external UUID spellings.
+    from uuid import UUID
+    edited = Project(id=str(UUID(parent.id)).upper(), generation=parent.generation, name="Renamed")
     saved = repository.save(edited, expected_generation=parent.generation)
+    assert saved.id == parent.id
+    assert repository.project(parent.id) == saved
     assert saved.generation == 2
     assert saved.name == "Renamed"
 
@@ -101,9 +118,14 @@ def test_repository_uses_one_generation_checked_json_per_project(tmp_path):
 def test_unchanged_save_preserves_generation(tmp_path):
     directory = tmp_path / "projects"
     repository = ProjectRepository(directory)
-    original = repository.create("Original")
+    parent = repository.create("Parent")
+    original = repository.create("Original", parent_id=parent.id, directory=tmp_path / "work")
+    path = repository._json_path(original.id)
+    previous = path.stat()
 
     assert repository.save(original, expected_generation=original.generation) == original
+    assert path.stat().st_ino == previous.st_ino
+    assert path.stat().st_mtime_ns == previous.st_mtime_ns
 
     writer = ProjectRepository(directory)
     renamed = writer.save(original.modify(name="Renamed"), expected_generation=original.generation)
@@ -114,7 +136,7 @@ def test_unchanged_save_preserves_generation(tmp_path):
     # caller's generation is older.
     assert repository.save(original.modify(name="Renamed"),
                            expected_generation=original.generation, overwrite=True) == renamed
-    assert repository.projects() == (renamed,)
+    assert set(repository.projects()) == {parent, renamed}
 
 
 def test_stale_save_conflicts_and_explicit_overwrite_replaces_snapshot(tmp_path):
@@ -307,3 +329,98 @@ def test_move_checks_only_new_parent_chain(tmp_path, monkeypatch):
     # Detaching a child does not require checking any other project.
     detached = repository.save(moved.modify(parent_id=None), expected_generation=moved.generation)
     assert detached.parent_id is None
+
+
+def test_project_mutation_reports_hierarchy_lock_failure_without_writing(tmp_path, monkeypatch):
+    from kkrunner.support.file_locks import FileLock
+
+    repository = ProjectRepository(tmp_path / "projects")
+    project = repository.create("Original")
+
+    def denied(self, *, blocking=True):
+        raise PermissionError("lock denied")
+
+    monkeypatch.setattr(FileLock, "acquire", denied)
+    with pytest.raises(ProjectRepositoryError, match="Cannot lock project repository") as exc:
+        repository.save(project.modify(name="Changed"), expected_generation=project.generation)
+    assert isinstance(exc.value.__cause__, PermissionError)
+    assert repository.project(project.id) == project
+
+
+def test_delete_leaf_does_not_depend_on_unrelated_hierarchy_validity(tmp_path):
+    repository = ProjectRepository(tmp_path / "projects")
+    root = repository.create("Root")
+    parent = repository.create("Parent", parent_id=root.id)
+    leaf = repository.create("Leaf", parent_id=parent.id)
+    # A broken, unrelated parent link must not prevent a safe leaf deletion.
+    _write_project(repository.directory, ROOT_A, parent_id=ROOT_B)
+    with pytest.raises(ProjectRepositoryError, match="missing parent"):
+        repository.projects()
+    with pytest.raises(ProjectDeleteError, match="child"):
+        repository.delete(parent.id, expected_generation=parent.generation)
+    repository.delete(leaf.id, expected_generation=leaf.generation)
+    with pytest.raises(KeyError):
+        repository.project(leaf.id)
+    assert repository.project(parent.id) == parent
+    assert repository.project(ROOT_A).parent_id == ROOT_B
+
+
+def test_hierarchy_validation_is_not_limited_by_python_recursion_depth():
+    from kkrunner.projects.repository import validate_hierarchy
+
+    # Leaf first forces a walk through the entire parent chain.
+    projects = tuple(
+        Project(id=f"{i:032x}", generation=1, name=str(i),
+                parent_id=f"{i + 1:032x}" if i < 2500 else None)
+        for i in range(1, 2501)
+    )
+    validate_hierarchy(projects)
+    validate_hierarchy((*projects, Project(id=ROOT_A, generation=1, name="Branch",
+                                          parent_id=projects[0].id)))
+    with pytest.raises(ProjectRepositoryError, match="cycle"):
+        validate_hierarchy((*projects[:-1], projects[-1].modify(parent_id=projects[0].id)))
+    with pytest.raises(ProjectRepositoryError, match="missing parent"):
+        validate_hierarchy(projects[:-1])
+    with pytest.raises(ProjectRepositoryError, match="Duplicate project id"):
+        validate_hierarchy((*projects, projects[0]))
+
+
+@pytest.mark.parametrize("field", ["name", "parent_id", "directory"])
+def test_each_project_content_change_advances_generation_once(tmp_path, monkeypatch, field):
+    repository = ProjectRepository(tmp_path / "projects")
+    parent = repository.create("Parent")
+    original = repository.create("Original")
+    changes = {"name": "Renamed", "parent_id": parent.id, "directory": tmp_path / "work"}
+    edited = original.modify(**{field: changes[field]})
+    saved = repository.save(edited, expected_generation=original.generation)
+    assert saved.generation == original.generation + 1
+    assert getattr(saved, field) == getattr(edited, field)
+    assert repository.project(original.id) == saved
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Identical project content must not be written again")
+
+    monkeypatch.setattr(repository, "_write", unexpected)
+    assert repository.save(edited, expected_generation=original.generation, overwrite=True) == saved
+    assert repository.save(saved, expected_generation=saved.generation) == saved
+
+
+def test_project_serialization_uses_declared_schema_for_subclasses(tmp_path):
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class ExtendedProject(Project):
+        client_note: str = "not persistent"
+
+    repository = ProjectRepository(tmp_path / "projects")
+    original = repository.create("Original")
+    edited = ExtendedProject(original.id, original.generation, "Renamed")
+    saved = repository.save(edited, expected_generation=original.generation)
+    expected = Project(original.id, original.generation + 1, "Renamed")
+    assert saved.generation == expected.generation
+    assert repository.project(original.id) == expected
+    assert repository.projects() == (expected,)
+    assert json.loads(repository._json_path(original.id).read_text(encoding="utf-8")) == {
+        "schema_version": 2, "id": expected.id, "generation": expected.generation,
+        "name": expected.name, "parent_id": None, "directory": None,
+    }

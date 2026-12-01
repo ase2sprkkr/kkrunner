@@ -1,15 +1,26 @@
 """Shared staging uses a single filesystem and retains the remote execution paths."""
 
+import kkrunner.client.file_session as file_session_module
+from kkrunner import FilePlan
+from kkrunner.files import OutputDeclarations
+from ._helpers import attached_file_fixture
+from ._helpers import mapped_file_session, discover_and_collect
+
+import asyncio
 from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 
+from ._helpers import save_snapshot
+
 from kkrunner import RunFileState
-from kkrunner import ExecutionSpec, RunState, TaskFile
-from kkrunner.client import ExecutionClient, LocalTarget, StagingSpec
+from kkrunner import ExecutionSpec, RunState, FileSpec
+from kkrunner.client import ExecutionClient, LocalTarget
+from kkrunner.files import FileMapping
 from kkrunner.files.manifest import FileManifest
-from kkrunner.runs.base import RunStatus, SubmissionNotStarted
+from kkrunner.runs.base import SubmissionNotStarted
+from kkrunner.execution import ExecutionStatus
 
 
 class SharedMount(LocalTarget):
@@ -18,21 +29,18 @@ class SharedMount(LocalTarget):
     is_local = False
     supports_file_transfer = True
 
-    async def run(self, argv, **kwargs):
+    def run(self, argv, **kwargs):
         assert argv[:3] == ("mkdir", "-p", "--")
         Path(argv[3]).mkdir(parents=True, exist_ok=True)
 
-    async def query_files(self, *args, **kwargs):
-        pytest.fail("Shared files must not be queried remotely")
-
-    async def call(self, *args, **kwargs):
+    def call(self, *args, **kwargs):
         pytest.fail("Shared files must not be hashed remotely")
 
-    async def put_file(self, *args, **kwargs):
-        pytest.fail("Unexpected upload")
+    async def call_async(self, *args, **kwargs):
+        pytest.fail("Shared files must not be hashed remotely")
 
-    async def get_file(self, *args, **kwargs):
-        pytest.fail("Unexpected download")
+    def call_stream(self, *args, **kwargs):
+        pytest.fail("Shared files must not be transferred")
 
 
 def test_shared_filesystem_staging_and_finalization(tmp_path):
@@ -43,27 +51,32 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
     (local / "in").write_text("input")
     (local / "tree").mkdir()
     (local / "tree" / "data").write_text("data")
-    staging = StagingSpec(
-        local_root=local, remote_root=remote, shared_filesystem=True,
-        input_sync="always", output_sync="always",
-    )
-    assert staging.input_sync == staging.output_sync == "never"
+    mapping = FileMapping(local_root=local, remote_root=remote, shared_filesystem=True)
     spec = ExecutionSpec(
-        ("true", str(local / "in")), directory=str(local), input_file=local / "in",
-        output_file=local / "stdout", error_file=local / "stderr",
-        input_files=(TaskFile(local / "tree", kind="directory"),),
-        output_files=(local / "*.dat", TaskFile(local / "outdir", kind="directory")),
-        cache_files=(local / "cache",), staging=staging,
+        ("true", str(local / "in")),
+        file_plan=FilePlan(
+        directory=str(local),
+        input_file=local / "in",
+        output_file=local / "stdout",
+        error_file=local / "stderr",
+        input_files=(FileSpec(local / "tree", kind="directory"),),
+        output_files=(local / "*.dat", FileSpec(local / "outdir", kind="directory")),
+        cache_files=(local / "cache",),
+        mapping=mapping,
+        input_sync="always",
+        output_sync="always",
+    ),
     )
-    session = ExecutionClient(target=SharedMount()).file_session(spec)
-    session.prepare_submission()
-    request = session.prepare_job()
+    assert spec.file_plan.input_sync == spec.file_plan.output_sync == "never"
+    staging_directory, session = mapped_file_session(ExecutionClient(target=SharedMount()), spec.file_plan)
+    request, staged_files = file_session_module.prepare_submission(session.target, session.files, staging_directory, spec=spec)
+    session = attached_file_fixture(session.target, staged_files)
     assert request["directory"] == str(remote)
     assert request["input_file"] == str(remote / "in")
     assert request["output_file"] == str(remote / "stdout")
     assert request["argv"][-1] == str(remote / "in")
     assert session.files.input_version(local / "in").is_current()
-    assert session.files.input_version(local / "tree").is_current()
+    assert session.files.input_version(local / "tree" / "data").is_current()
     assert not (local / "stdout").exists()
 
     (remote / "stdout").write_text("out")
@@ -72,38 +85,103 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
     (remote / "cache").write_text("cache")
     (remote / "outdir").mkdir()
     (remote / "outdir" / "result").write_text("directory")
-    files = session.finalize(RunStatus(RunState.FINISHED, return_code=0))
+    files = discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
     assert files.shared_filesystem
-    assert not files.failed_artifacts
+    assert not files.failed_files
     assert {version.path.name for version in files.output_versions} == {
-        "stdout", "stderr", "result.dat", "outdir",
+        "stdout", "stderr", "result.dat", "result",
     }
-    assert {version.path.name for version in files.cache_versions} == {"cache"}
-    assert all(version.is_current() for version in files.all_versions)
-    assert StagingSpec.from_mapping(FileManifest(**asdict(files)).mapping) == staging
+    assert any(cache.availability_state == "available" for cache in files.caches)
+    assert all(version.is_current() for version in (*files.input_versions, *files.output_versions))
+    assert FileManifest.from_dict(asdict(files)).mapping == files.mapping
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_local_input_selection_reuses_discovered_member_kinds(tmp_path, monkeypatch, shared):
+    import os
+    from kkrunner.client import file_session
+
+    local = tmp_path / "local"
+    tree = local / "tree"
+    tree.mkdir(parents=True)
+    (tree / "data.dat").write_text("data")
+    (tree / "empty").mkdir()
+    pattern_member = local / "part.dat"
+    pattern_member.write_text("part")
+    literal = local / "literal"
+    literal.write_text("literal")
+    remote = tmp_path / "remote"
+    remote.symlink_to(local, target_is_directory=True)
+    mapping = FileMapping(local_root=local, remote_root=remote, shared_filesystem=True)
+    spec = ExecutionSpec(
+        ("true",),
+        file_plan=FilePlan(
+            directory=local,
+            input_files=(FileSpec("tree", kind="directory"), "part*.dat",
+                         "tree/data.dat", "literal"),
+            mapping=mapping,
+        ),
+    )
+    client = ExecutionClient(target=SharedMount() if shared else LocalTarget())
+    staging_directory, session = mapped_file_session(client, spec.file_plan)
+    manifest = session.files
+    original_discovery = file_session.discover_members
+    discovered = False
+    checked = []
+
+    def discover(*args, **kwargs):
+        nonlocal discovered
+        result = original_discovery(*args, **kwargs)
+        discovered = True
+        return result
+
+    def observe(original):
+        def check(path):
+            if discovered and Path(path).is_relative_to(local):
+                checked.append(Path(path))
+            return original(path)
+        return check
+
+    monkeypatch.setattr(file_session, "discover_members", discover)
+    monkeypatch.setattr(os.path, "isfile", observe(os.path.isfile))
+    monkeypatch.setattr(os.path, "isdir", observe(os.path.isdir))
+    plan, inputs = file_session_module._resolve_inputs(session.target, manifest)
+    assert checked == [literal]
+    assert set(plan) == inputs
+    assert {Path(entry.local_path): entry.kind for entry in plan.values()} == {
+        tree: "directory", tree / "data.dat": "file", tree / "empty": "directory",
+        pattern_member: "file", literal: "file",
+    }
 
 
 def test_shared_missing_required_input_is_not_a_transfer(tmp_path):
     spec = ExecutionSpec(
-        ("true",), directory=str(tmp_path), input_file=tmp_path / "missing",
-        staging=StagingSpec(local_root=tmp_path, remote_root=tmp_path, shared_filesystem=True),
+        ("true",),
+        file_plan=FilePlan(
+        directory=str(tmp_path),
+        input_file=tmp_path / "missing",
+        mapping=FileMapping(local_root=tmp_path, remote_root=tmp_path, shared_filesystem=True),
+    ),
     )
-    session = ExecutionClient(target=SharedMount()).file_session(spec)
+    staging_directory, session = mapped_file_session(ExecutionClient(target=SharedMount()), spec.file_plan)
     with pytest.raises(SubmissionNotStarted, match="Shared input file does not exist"):
-        session.prepare_submission()
-    session.close()
+        file_session_module.prepare_submission(session.target, session.files, staging_directory, spec=spec)
 
 
 def test_shared_missing_required_output_is_not_skipped(tmp_path):
     spec = ExecutionSpec(
-        ("true",), directory=str(tmp_path), output_file=tmp_path / "missing",
-        staging=StagingSpec(local_root=tmp_path, remote_root=tmp_path, shared_filesystem=True),
+        ("true",),
+        file_plan=FilePlan(
+        directory=str(tmp_path),
+        output_file=tmp_path / "missing",
+        mapping=FileMapping(local_root=tmp_path, remote_root=tmp_path, shared_filesystem=True),
+    ),
     )
-    session = ExecutionClient(target=SharedMount()).file_session(spec)
-    session.prepare_submission()
-    session.prepare_job()
+    staging_directory, session = mapped_file_session(ExecutionClient(target=SharedMount()), spec.file_plan)
+    _, staged_files = file_session_module.prepare_submission(session.target, session.files, staging_directory, spec=spec)
+    session = attached_file_fixture(session.target, staged_files)
     with pytest.raises(FileNotFoundError, match="Published output file is missing"):
-        session.finalize(RunStatus(RunState.FINISHED, return_code=0))
+        discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
 
 
 def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monkeypatch):
@@ -117,20 +195,20 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
     manager.register_client(client)
     output = tmp_path / "result.out"
     files = FileManifest(
-        stdout=FileEntry(str(output), "/work/result.out"),
+        outputs=OutputDeclarations(stdout=FileEntry(str(output), "/work/result.out")),
         mapping=FileMapping(str(tmp_path), "/work", shared_filesystem=True),
     )
     record = manager.store.save(manager.new_record(
         directory=tmp_path, remote_directory="/work", target=client.target,
-        backend=client.backend_config, files=files,
+        backend=client.backend, files=files,
     ))
-    record = manager.transition(
+    record = save_snapshot(
         record, state=RunState.RUNNING,
         execution=record.execution.submitted("shared-job"),
     )
-    from unittest.mock import AsyncMock
-    monkeypatch.setattr(client, "status_async", AsyncMock(return_value=(
-        RunStatus(RunState.FINISHED, return_code=0, backend_id="shared-job"),
+    from unittest.mock import Mock
+    monkeypatch.setattr(client, "status", Mock(return_value=(
+        ExecutionStatus(RunState.FINISHED, return_code=0),
     )))
     from kkrunner.client.file_access import FileAccess
     monkeypatch.setattr(FileAccess, "collect_ended_files",
@@ -152,16 +230,16 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
 
     missing = manager.store.save(manager.new_record(
         directory=tmp_path, remote_directory="/work", target=client.target,
-        backend=client.backend_config, files=files,
+        backend=client.backend, files=files,
     ))
-    missing = manager.transition(
+    missing = save_snapshot(
         missing, state=RunState.RUNNING,
         execution=missing.execution.submitted("shared-job"),
     )
     failed = manager.refresh((missing,))[0]
     assert failed.state == RunState.FINISHED
     assert failed.file_state == RunFileState.FAILED
-    assert failed.file_failure_phase == FailurePhase.ARTIFACTS
+    assert failed.file_failure_phase == FailurePhase.FILES
 
 
 def test_update_with_captured_shared_results_needs_no_download(tmp_path):
@@ -173,7 +251,7 @@ def test_update_with_captured_shared_results_needs_no_download(tmp_path):
     output = tmp_path / "result.out"
     output.write_text("shared result")
     files = capture_result_files(FileManifest(
-        stdout=FileEntry(str(output), "/work/result.out"),
+        outputs=OutputDeclarations(stdout=FileEntry(str(output), "/work/result.out")),
         mapping=FileMapping(str(tmp_path), "/work", shared_filesystem=True),
     ))
     manager = RunManager(RunStore(tmp_path / "runs"))
@@ -181,16 +259,16 @@ def test_update_with_captured_shared_results_needs_no_download(tmp_path):
         directory=tmp_path, remote_directory="/work", target=SshTarget("cluster"),
         files=files,
     ))
-    record = manager.transition(record, state=RunState.RUNNING,
+    record = save_snapshot(record, state=RunState.RUNNING,
                                 execution=record.execution.submitted("native-job"))
-    saved = manager.update(record, RunStatus(RunState.FINISHED, return_code=0))
+    saved = manager._apply_file_observation(record.update_native(ExecutionStatus(RunState.FINISHED, return_code=0)))
     assert saved.state == RunState.FINISHED
     assert saved.files == files
 
 
 
 def test_shared_input_versions_use_already_selected_pattern_members(tmp_path, monkeypatch):
-    from kkrunner.support import durability
+    from kkrunner.files import availability
 
     local = tmp_path / "local"
     local.mkdir()
@@ -199,22 +277,49 @@ def test_shared_input_versions_use_already_selected_pattern_members(tmp_path, mo
     original = local / "input[1].dat"
     original.write_text("input")
     later = local / "input2.dat"
-    sync = durability.sync_file
+    sync = availability.sync_file_data
+    synced = []
 
     def synchronize(path):
         sync(path)
+        synced.append(path)
         later.write_text("appeared after selection")
 
-    monkeypatch.setattr(durability, "sync_file", synchronize)
+    monkeypatch.setattr(availability, "sync_file_data", synchronize)
     spec = ExecutionSpec(
-        ("true",), directory=local, input_files=("input*.dat",),
-        staging=StagingSpec(local_root=local, remote_root=remote, shared_filesystem=True),
+        ("true",),
+        file_plan=FilePlan(
+        directory=local,
+        input_files=("input*.dat",),
+        mapping=FileMapping(local_root=local, remote_root=remote, shared_filesystem=True),
+    ),
     )
-    session = ExecutionClient(target=SharedMount()).file_session(spec)
-    try:
-        session.prepare_submission()
-        assert tuple(version.path for version in session.files.input_versions) == (original,)
-        assert session.files.input_versions[0].is_current()
-        assert later.exists()
-    finally:
-        session.close()
+    staging_directory, session = mapped_file_session(ExecutionClient(target=SharedMount()), spec.file_plan)
+    _, staged_files = file_session_module.prepare_submission(session.target, session.files, staging_directory, spec=spec)
+    assert tuple(version.path for version in staged_files.input_versions) == (original,)
+    assert staged_files.input_versions[0].is_current()
+    assert synced == [str(original)]
+    assert later.exists()
+
+
+@pytest.mark.parametrize("field,value,error", [
+    ("shared_filesystem", 1, TypeError),
+    ("filesystem_id", "", ValueError),
+])
+def test_mapping_rejects_invalid_shared_fields(tmp_path, field, value, error):
+    from kkrunner.files.manifest import FileMapping
+
+    with pytest.raises(error):
+        FileMapping(local_root=tmp_path, remote_root="/remote", **{field: value})
+
+
+@pytest.mark.parametrize("field", ["input_sync", "output_sync"])
+@pytest.mark.parametrize("kind", ["plan", "manifest"])
+def test_invalid_sync_policy_is_rejected_by_calculation_declaration(kind, field):
+    from kkrunner.files.manifest import FileManifest
+
+    from kkrunner import FilePlan
+
+    cls = FilePlan if kind == "plan" else FileManifest
+    with pytest.raises(ValueError, match=f"Invalid {field}"):
+        cls(**{field: "invalid"})

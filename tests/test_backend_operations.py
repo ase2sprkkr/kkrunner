@@ -7,22 +7,15 @@ import sys
 import pytest
 
 from kkrunner.backends import backend_class
-from kkrunner.backends.support.class_helper import static_methods
 from kkrunner.targets.implementations.ssh.helpers import ssh_function
-from kkrunner.client.contracts import Operation
+from kkrunner.targets.contracts import Operation
 from kkrunner.targets.implementations.ssh.rpc import operation_command
 
-MANAGED_OPERATIONS = {"submit", "status", "cancel", "recover", "follow",
-                      "stream", "acknowledge", "acknowledge_submission"}
+MANAGED_OPERATIONS = {"submit", "status", "cancel", "recover", "follow"}
+SUPERVISED_OPERATIONS = {"submit_and_follow", "acknowledge", "acknowledge_submission"}
 
 
-@pytest.mark.parametrize("kind", ("kkrunner", "psij"))
-def test_managed_backend_exposes_static_operations(kind):
-    expected = MANAGED_OPERATIONS | ({"submit_and_follow"} if kind == "kkrunner" else set())
-    assert set(static_methods(backend_class(kind))) == expected
-
-
-@pytest.mark.parametrize("kind", ("kkrunner", "psij"))
+@pytest.mark.parametrize("kind", ("kkrunner", "psij", "slurm"))
 def test_backend_imports_in_fresh_interpreter(kind):
     backend = backend_class(kind)
     script = ("import importlib,json,sys\n"
@@ -30,15 +23,25 @@ def test_backend_imports_in_fresh_interpreter(kind):
               "print(json.dumps(sorted(k for k,v in vars(cls).items() if isinstance(v,staticmethod))))\n")
     result = subprocess.run([sys.executable, "-c", script, backend.__module__, backend.__name__],
                             check=True, capture_output=True, text=True)
-    expected = MANAGED_OPERATIONS | ({"submit_and_follow"} if kind == "kkrunner" else set())
+    expected = MANAGED_OPERATIONS
+    if kind == "kkrunner":
+        expected = expected | SUPERVISED_OPERATIONS
+    elif kind == "psij":
+        expected = expected - {"recover"}
+    elif kind == "slurm":
+        expected = expected - {"follow"}
     assert set(json.loads(result.stdout)) == expected
 
 
 def test_direct_backend_exposes_its_own_operations():
-    assert set(static_methods(backend_class("direct"))) == {"prepare_mpi", "prepare_target_outputs", "status", "cancel", "stream", "follow"}
+    backend = backend_class("direct")
+    assert {name for name, member in vars(backend).items()
+            if isinstance(member, staticmethod) and not name.startswith("_")} == {
+        "status", "cancel", "stream", "follow",
+    }
 
 
-@pytest.mark.parametrize("kind", ("kkrunner", "psij"))
+@pytest.mark.parametrize("kind", ("kkrunner", "psij", "slurm"))
 def test_ssh_helper_imports_one_backend_method(kind):
     backend = backend_class(kind)
     operation = Operation.for_backend(backend, "submit")
@@ -50,7 +53,7 @@ def test_ssh_helper_imports_one_backend_method(kind):
     assert source.count("def ") == 1
 
 
-@pytest.mark.parametrize("kind", ("kkrunner", "psij"))
+@pytest.mark.parametrize("kind", ("kkrunner", "psij", "slurm"))
 def test_operation_command_dispatches_static_method(kind):
     backend = backend_class(kind)
     operation = Operation.for_backend(backend, "status")
@@ -60,12 +63,13 @@ def test_operation_command_dispatches_static_method(kind):
     assert f"return {backend.__name__}.status" in command[2]
 
 
-@pytest.mark.parametrize("kind", ("direct", "kkrunner", "psij"))
+@pytest.mark.parametrize("kind", ("direct", "kkrunner", "psij", "slurm"))
 def test_backend_operation_reference_is_well_formed(kind):
     backend = backend_class(kind)
-    operation = Operation.for_backend(backend, "stream")
+    method = "status" if kind == "slurm" else "follow"
+    operation = Operation.for_backend(backend, method)
     assert operation.backend is backend
-    assert operation.method == "stream"
+    assert operation.method == method
     assert operation.function is None
 
 
@@ -74,5 +78,46 @@ def test_portable_direct_stream_is_self_contained():
     command = operation_command(Operation.for_backend(backend, "stream"), framed="execute")
     code = command[-1]
     compile(code, "<portable direct stream>", "exec")
-    assert "async def stream(request" in code
+    from kkrunner.targets.implementations.ssh.source import portable_bundle
+    symbol, _ = portable_bundle(backend.stream)
+    assert f"async def {symbol}(request" in code
     assert "from kkrunner" not in code
+
+
+class _OperationFixture:
+    @staticmethod
+    def public():
+        return 42
+
+    @staticmethod
+    def _private():
+        pass
+
+    @classmethod
+    def class_method(cls):
+        pass
+
+    def instance_method(self):
+        pass
+
+
+class _InheritedOperation(_OperationFixture):
+    pass
+
+
+@pytest.mark.parametrize("name", ["_private", "class_method", "instance_method", "missing", None])
+def test_operation_requires_explicit_public_static_method(name):
+    with pytest.raises(ValueError, match="static backend operation"):
+        Operation.for_backend(_OperationFixture, name)
+
+
+def test_operation_accepts_declared_static_method_but_not_inherited_or_nested():
+    assert Operation.for_backend(_OperationFixture, "public").method == "public"
+    with pytest.raises(ValueError, match="static backend operation"):
+        Operation.for_backend(_InheritedOperation, "public")
+
+    class Nested:
+        public = staticmethod(lambda: 42)
+
+    with pytest.raises(TypeError, match="top-level class"):
+        Operation.for_backend(Nested, "public")

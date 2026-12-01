@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from kkrunner.backends.contracts import Backend, BackendCapability, DirectOperations
-from kkrunner.backends.support.process import prepare_mpi
+from kkrunner.backends.contracts import Backend
+from kkrunner.backends.support.messages import collect_statuses, process_exit_reply, status_reply
+from kkrunner.backends.support.process import collect_piped_process, finish_owned_task, prepare_mpi, start_piped_process, stop_process_group
 from kkrunner.files.availability import prepare_target_outputs
-from kkrunner.files.streams import open_new_output
+from kkrunner.files.streams import deliver_output, open_new_output
 from kkrunner.support.decorators import depends_on, portable
 from kkrunner.support.growing_file_tail import controlled_named_files, observe_file_subscription
 
-from .process import observe_linux_process, observe_process, parse_cancel_identity, wait_detached_process
+from kkrunner.support.procfs import read_boot_id, read_proc_stat
+
+from .process import direct_status, observe_linux_process, parse_cancel_identity, wait_detached_process
 
 if TYPE_CHECKING:
     from typing import Awaitable, BinaryIO, Callable, Mapping, Optional, Union
@@ -19,27 +22,22 @@ if TYPE_CHECKING:
     from kkrunner.backends.support.messages import ExecutionRequest, ExecutionReply
 
 
-class DirectBackend(Backend, DirectOperations):
+class DirectBackend(Backend):
     """Session-owned execution without a supervisor or durable outcome receipt."""
 
     name = "direct"
-    prepare_mpi = staticmethod(prepare_mpi)
-    prepare_target_outputs = staticmethod(prepare_target_outputs)
 
-    _supports = frozenset({BackendCapability.CANCEL, BackendCapability.STATUS, BackendCapability.REATTACH, BackendCapability.FLEXIBLE_DETACHMENT})
+    flexible_detachment = True
 
     @staticmethod
     @portable
-    @depends_on(observe_process)
-    def status(remote_id: str):
-        """Observe termination of the whole job, without asserting success."""
-        state, error = observe_process(remote_id)
-        return {"state": state, "return_code": None,
-                "failure_phase": None, "error": error}
+    @depends_on(direct_status, collect_statuses)
+    def status(remote_ids):
+        return collect_statuses(direct_status, remote_ids)
 
     @staticmethod
     @portable
-    @depends_on(observe_process, controlled_named_files)
+    @depends_on(direct_status, controlled_named_files)
     async def follow(
         remote_id, stdout, stderr, *,
         stdout_offset=0, stderr_offset=0, poll_interval=0.2,
@@ -53,38 +51,40 @@ class DirectBackend(Backend, DirectOperations):
         """
         if type(poll_interval) not in (int, float) or not 0.05 <= poll_interval <= 10:
             raise ValueError("Invalid follow interval")
-        offsets = {"out": stdout_offset, "err": stderr_offset}
-        paths = {"out": stdout_path, "err": stderr_path}
-        sinks = {"out": stdout, "err": stderr}
-        for kind, offset in offsets.items():
-            if offset is not None and (type(offset) is not int or offset < 0):
-                raise ValueError(f"Invalid {kind} output offset")
-        def terminal():
-            state, message = observe_process(remote_id)
-            if state != "running":
-                return {"state": state, "return_code": None,
-                        "failure_phase": None, "error": message}
+        import asyncio
+
+        async def completion():
+            while True:
+                facts = direct_status(remote_id)
+                if facts["state"] != "running":
+                    return facts
+                await asyncio.sleep(poll_interval)
 
         return await controlled_named_files(
-            paths, sinks, offsets, terminal, poll_interval, output=output, control=control,
+            completion(), stdout, stderr, stdout_path=stdout_path, stderr_path=stderr_path,
+            stdout_offset=stdout_offset, stderr_offset=stderr_offset,
+            poll_interval=poll_interval, output=output, control=control,
         )
 
     @classmethod
-    def reference_unavailable_reason(cls, capability, backend_id, *, stream_paths=()):
-        if capability == BackendCapability.REATTACH and not any(stream_paths):
+    def reattach_unavailable_reason(cls, stream_paths):
+        if not any(stream_paths):
             return "Direct execution has no saved output or error file to monitor."
-        if capability == BackendCapability.CANCEL:
-            try:
-                parse_cancel_identity(backend_id)
-            except NotImplementedError:
-                return "This direct run has no verified PID/start-time identity."
-            except ValueError as exc:
-                return str(exc)
+        return None
+
+    @classmethod
+    def cancel_unavailable_reason(cls, backend_id):
+        try:
+            parse_cancel_identity(backend_id)
+        except NotImplementedError:
+            return "This direct run has no verified PID/start-time identity."
+        except ValueError as exc:
+            return str(exc)
         return None
 
     @staticmethod
     @portable
-    @depends_on(observe_linux_process, parse_cancel_identity)
+    @depends_on(observe_linux_process, parse_cancel_identity, status_reply)
     def cancel(remote_id: str, *, timeout: float = 1.0):
         """Signal the original direct process group using a verified Linux identity.
 
@@ -99,24 +99,16 @@ class DirectBackend(Backend, DirectOperations):
         if type(timeout) not in (int, float) or not 0 <= timeout <= 30:
             raise ValueError("Cancellation timeout must be between 0 and 30 seconds")
 
-        def reply(state, message=None):
-            return {
-                "state": state,
-                "return_code": None,
-                "failure_phase": None,
-                "error": message,
-            }
-
         current, error = observe_linux_process(pid, start, boot)
         if current == "finished":
-            return reply("finished", "The original process is no longer running; exit status unavailable")
+            return status_reply("finished", error="The original process is no longer running; exit status unavailable")
         if current != "running":
-            return reply("unknown", error)
+            return status_reply("unknown", error=error)
 
         try:
             os.killpg(pid, signal.SIGTERM)
         except ProcessLookupError:
-            return reply("finished", "Process exited before cancellation; exit status unavailable")
+            return status_reply("finished", error="Process exited before cancellation; exit status unavailable")
 
         def wait_for_exit(duration):
             deadline = time.monotonic() + duration
@@ -141,16 +133,16 @@ class DirectBackend(Backend, DirectOperations):
                 current, error = wait_for_exit(min(1.0, max(0.1, timeout)))
 
         if current == "finished":
-            return reply("cancelled")
-        return reply(
+            return status_reply("cancelled")
+        return status_reply(
             "running" if current == "running" else "unknown",
-            "Cancellation signal sent; termination not yet verified"
+            error="Cancellation signal sent; termination not yet verified"
             if current == "running" else error,
         )
 
     @staticmethod
     @portable
-    @depends_on(observe_file_subscription, open_new_output, wait_detached_process)
+    @depends_on(observe_file_subscription, open_new_output, wait_detached_process, prepare_target_outputs, prepare_mpi, read_proc_stat, read_boot_id, status_reply, start_piped_process, stop_process_group, deliver_output, process_exit_reply, collect_piped_process, finish_owned_task)
     async def stream(
         request: ExecutionRequest, *,
         stdout: Union[ByteSink, AsyncByteSink],
@@ -176,7 +168,6 @@ class DirectBackend(Backend, DirectOperations):
         import asyncio
         import inspect
         import os
-        import signal
         import subprocess
         import sys
         from uuid import uuid4
@@ -187,17 +178,18 @@ class DirectBackend(Backend, DirectOperations):
         cancelled = False
         observation_error = None
         output_drained = False
+        mpi_warning = None
 
-        def outcome(state, code=None, *, phase=None, error=None):
-            return {
-                "state": state, "return_code": code, "failure_phase": phase,
-                "error": error, "remote_id": identity,
-            }
+        def outcome(facts):
+            facts = dict(facts, remote_id=identity)
+            if mpi_warning is not None:
+                facts["mpi_warning"] = mpi_warning
+            return facts
 
         async def execute():
             nonlocal identity, cancelled, observation_error, output_drained
-            child = stopping = None
-            completed = False
+            child = stopping = exited = None
+            owns_pipes = False
             tasks = []
             with ExitStack() as resources:
                 stdin_path = request.get("stdin")
@@ -213,67 +205,53 @@ class DirectBackend(Backend, DirectOperations):
                             raise ValueError("Detached stdin requires a file descriptor")
                         forwarded_input, input_stream = input_stream, asyncio.subprocess.PIPE
                 outputs = dict(files or {})
-                opened = {}
-                for kind, path in (("out", request.get("output_file")), ("err", request.get("error_file"))):
+                paths = (("out", request.get("output_file")), ("err", request.get("error_file")))
+                # An explicit borrowed handle already materializes its named
+                # path. Reuse it for the other role rather than replacing its inode.
+                opened = {path: outputs[kind] for kind, path in paths
+                          if path is not None and kind in outputs}
+                for kind, path in paths:
                     if kind not in outputs and path is not None:
-                        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
                         if path not in opened:
+                            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
                             opened[path] = resources.enter_context(open_new_output(path, buffering=0))
                         outputs[kind] = opened[path]
-
-                async def terminate_group():
-                    try:
-                        os.killpg(child.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        return
-                    # Descendants can outlive their leader. Finish the grace period
-                    # even when child.wait() has already returned.
-                    await asyncio.sleep(1)
-                    try:
-                        os.killpg(child.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
 
                 def stop():
                     nonlocal stopping
                     if stopping is None:
-                        stopping = asyncio.create_task(terminate_group())
+                        stopping = asyncio.create_task(stop_process_group(child.pid, exited))
 
                 def cancel():
                     nonlocal cancelled
                     cancelled = True
                     stop()
 
-                async def read_control():
+                async def read_control(stop_requested):
+                    nonlocal cancelled
                     # Only attached Direct owns native pipes and lifetime.
                     try:
                         while line := await control.readline():
                             if line.strip() == b"cancel":
-                                cancel()
+                                cancelled = True
+                                stop_requested.set_result(None)
                                 return
                     finally:
-                        if child.returncode is None:
-                            stop()
+                        if child.returncode is None and not stop_requested.done():
+                            stop_requested.set_result(None)
 
                 async def wait_native():
-                    nonlocal completed
-                    code = (await wait_detached_process(child) if detached
-                            else await child.wait())
+                    code = await wait_detached_process(child)
                     if stopping is not None:
-                        await stopping
-                    completed = True
+                        await asyncio.shield(stopping)
                     return code
 
-                async def pump(source, sink, kind):
-                    while data := await source.read(65536):
-                        target = outputs.get(kind)
-                        if target is not None:
-                            target.write(data)
-                            target.flush()
-                        pending = sink.write(data)
-                        if inspect.isawaitable(pending):
-                            await pending
-                        sink.flush()
+                async def emit(kind, data):
+                    target = outputs.get(kind)
+                    if target is not None:
+                        target.write(data)
+                        target.flush()
+                    await deliver_output(stdout if kind == "out" else stderr, data)
 
                 async def feed_input():
                     # Only attached execution can depend on the caller's feeder.
@@ -303,33 +281,19 @@ class DirectBackend(Backend, DirectOperations):
                             start_new_session=True,
                         )
                     else:
-                        launch = asyncio.create_task(asyncio.create_subprocess_exec(
-                            *request["argv"], cwd=request["directory"], stdin=input_stream,
-                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                            start_new_session=True,
-                        ))
-                        try:
-                            child = await asyncio.shield(launch)
-                        except asyncio.CancelledError:
-                            # Reclaim a child created concurrently with cancellation.
-                            child = await launch
-                            stop()
-                            raise
+                        exited = asyncio.get_running_loop().create_future()
+                        child = await start_piped_process(
+                            request["argv"], cwd=request["directory"], stdin=input_stream,
+                            exited=exited,
+                        )
                     identity = session_id
                     # A verified Linux process-group leader can be cancelled
                     # after the original SSH/client session has disappeared.
                     # Do not require KKRunner or psutil on the target host.
                     try:
-                        with open(f"/proc/{child.pid}/stat", encoding="ascii") as source:
-                            fields = source.read().rsplit(")", 1)[1].split()
-                        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as source:
-                            boot_id = source.read().strip()
-                        from uuid import UUID
-                        if (
-                            int(fields[2]) == child.pid
-                            and int(fields[3]) == child.pid
-                            and str(UUID(boot_id)) == boot_id
-                        ):
+                        fields = read_proc_stat(f"/proc/{child.pid}/stat")
+                        boot_id = read_boot_id()
+                        if int(fields[2]) == child.pid and int(fields[3]) == child.pid:
                             identity = f"direct:{child.pid}:{int(fields[19])}:{boot_id}"
                     except (OSError, IndexError, ValueError):
                         pass  # Retain an opaque live-session reference.
@@ -349,7 +313,7 @@ class DirectBackend(Backend, DirectOperations):
                         except (OSError, ValueError, subprocess.CalledProcessError):
                             pass
                     if started is not None:
-                        notification = started(outcome("running"))
+                        notification = started(outcome(status_reply("running")))
                         if inspect.isawaitable(notification):
                             await notification
                     input_task = control_task = None
@@ -364,47 +328,52 @@ class DirectBackend(Backend, DirectOperations):
                             output=output, poll_interval=0.2, cancel=cancel,
                         )
                     else:
-                        control_task = asyncio.create_task(read_control())
-                        output_tasks = [
-                            asyncio.create_task(pump(child.stdout, stdout, "out")),
-                            asyncio.create_task(pump(child.stderr, stderr, "err")),
-                        ]
-                        tasks.extend((control_task, *output_tasks))
-                        # Native attached pipes must be drained before returning.
-                        code, *_ = await asyncio.gather(wait_native(), *output_tasks)
-                        if stopping is not None:
-                            await stopping
+                        stop_requested = asyncio.get_running_loop().create_future()
+                        control_task = asyncio.create_task(read_control(stop_requested))
+                        tasks.append(control_task)
+                        owns_pipes = True
+                        code = await collect_piped_process(child, exited, stop_requested, emit)
                         if control_task.done():
                             control_task.result()
                     if input_task is not None and input_task.done():
                         input_task.result()
                     return code
                 except BaseException:
-                    if child is not None and not detached:
+                    if child is not None and not detached and not owns_pipes:
                         stop()
                     raise
                 finally:
-                    for task in tasks:
-                        task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    if child is not None and child.returncode is None and not detached:
-                        stop()
-                    if stopping is not None and child is not None and not completed:
-                        await stopping
-                        await wait_native()
+                    async def cleanup():
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        if stopping is not None:
+                            await stopping
+                            if detached and child.returncode is None:
+                                await wait_detached_process(child)
+
+                    if tasks or stopping is not None:
+                        retirement = asyncio.create_task(cleanup())
+                        try:
+                            await asyncio.shield(retirement)
+                        except asyncio.CancelledError:
+                            await finish_owned_task(retirement)
+                            raise
 
         try:
+            # Resolve the selected command on its execution host before touching outputs.
+            prepared = prepare_mpi(request)
+            request = prepared["request"]
+            mpi_warning = prepared["warning"]
+            if not prepared["use_stdin"]:
+                stdin = None
+            prepare_target_outputs(request)
             code = await execute()
         except Exception as exc:
             if identity is not None and detached:
-                return outcome("unknown", error=str(exc))
-            return outcome("failed", phase="launch" if identity is None else "execution", error=str(exc))
-        if cancelled:
-            facts = outcome("cancelled", code)
-        elif code == 0:
-            facts = outcome("finished", code)
-        else:
-            facts = outcome("failed", code, phase="execution", error=f"Process exited with status {code}")
+                return outcome(status_reply("unknown", error=str(exc)))
+            return outcome(status_reply("failed", failure_phase="launch" if identity is None else "execution", error=str(exc)))
+        facts = outcome(process_exit_reply(code, cancelled=cancelled))
         if detached:
             facts["output_drained"] = output_drained
             if observation_error is not None:

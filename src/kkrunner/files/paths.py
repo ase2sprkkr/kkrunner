@@ -7,6 +7,13 @@ from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path, PurePath
 
+from kkrunner.support.decorators import portable
+
+
+
+def normalized_local_path(path):
+    """Absolute lexical file identity, without resolving filesystem aliases."""
+    return os.path.abspath(os.path.expanduser(os.fsdecode(path)))
 
 
 def file_path(value, directory=None, *, required=False):
@@ -30,15 +37,46 @@ def file_path(value, directory=None, *, required=False):
     return os.path.abspath(path)
 
 
-def relative_local_path(path, local_root):
-    """Resolve a local path and enforce the run's mapped root boundary."""
-    path = Path(path).expanduser().resolve()
-    root = Path(local_root).expanduser().resolve()
+@portable
+def open_regular_file(path, source_directory=None):
+    """Open a regular binary file and return its initial descriptor stat."""
+    import os
+    import stat
+    from pathlib import Path
+
+    path = Path(path).expanduser()
+    if source_directory is not None:
+        root = Path(os.path.abspath(Path(source_directory).expanduser()))
+        path = Path(os.path.abspath(root / path))
+        try:
+            path.relative_to(root)
+            path = path.resolve()
+            path.relative_to(root.resolve())
+        except ValueError as exc:
+            raise ValueError(f"Source {path} is outside mapped root {root}") from exc
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"Source is not a regular file: {path}")
+    # Nonblocking open also avoids waiting on a FIFO substituted after stat.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
     try:
-        return path.relative_to(root)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Source is not a regular file: {path}")
+        return os.fdopen(fd, "rb"), info
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def relative_local_path(path, resolved_root):
+    """Resolve a local path against an already canonical mapping root."""
+    path = Path(path).expanduser().resolve()
+    try:
+        return path.relative_to(resolved_root)
     except ValueError as exc:
         raise ValueError(
-            f"Local path {path} is outside mapped root {root}; specify local_root/remote_root explicitly"
+            f"Local path {path} is outside mapped root {resolved_root}; specify local_root/remote_root explicitly"
         ) from exc
 
 
@@ -74,26 +112,40 @@ def path_matches(path, pattern, *, include_hidden=False, prefix=False):
         return path == pattern or (prefix and PurePath(path) in PurePath(pattern).parents)
     components, parts = PurePath(path).parts, PurePath(pattern).parts
 
-    @lru_cache(None)
     def match(i, j):
-        if prefix and i == len(components):
-            return True
-        if j == len(parts):
-            return i == len(components)
-        if parts[j] == "**":
-            return match(i, j + 1) or (
+        while True:
+            if prefix and i == len(components):
+                return True
+            if j == len(parts):
+                return i == len(components)
+            if parts[j] == "**":
+                return match(i, j + 1) or (
+                    i < len(components)
+                    and (include_hidden or not components[i].startswith("."))
+                    and match(i + 1, j)
+                )
+            if not (
                 i < len(components)
-                and (include_hidden or not components[i].startswith("."))
-                and match(i + 1, j)
-            )
-        return (
-            i < len(components)
-            and (include_hidden or not components[i].startswith(".") or parts[j].startswith("."))
-            and fnmatchcase(components[i], parts[j])
-            and match(i + 1, j + 1)
-        )
+                and (include_hidden or not components[i].startswith(".") or parts[j].startswith("."))
+                and fnmatchcase(components[i], parts[j])
+            ):
+                return False
+            i += 1
+            j += 1
 
+    # Only globstar can revisit a matching state.
+    if "**" in parts:
+        match = lru_cache(None)(match)
     return match(0, 0)
+
+
+@portable
+def directory_entry_path(path):
+    """Resolve parent aliases without following the final directory entry."""
+    import os
+
+    path = os.path.abspath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
 def local_path_identities(path):
@@ -104,13 +156,11 @@ def local_path_identities(path):
 
 def declaration_matches(path, declaration, *, pattern=False, directory=False, include_hidden=False):
     """Test a concrete pathname against a file, directory tree or glob."""
-    path, declaration = os.path.normpath(path), os.path.normpath(declaration)
-    if directory:
-        # Directory declarations are literal, including hidden descendants.
-        return path == declaration or PurePath(declaration) in PurePath(path).parents
-    if pattern:
+    if pattern and not directory:
         return path_matches(path, declaration, include_hidden=include_hidden)
-    return path == declaration
+    path, declaration = os.path.normpath(path), os.path.normpath(declaration)
+    # Directory declarations are literal, including hidden descendants.
+    return path == declaration or (directory and PurePath(declaration) in PurePath(path).parents)
 
 
 def paths_overlap(first, second, *, first_pattern=None, second_pattern=None,
@@ -120,14 +170,15 @@ def paths_overlap(first, second, *, first_pattern=None, second_pattern=None,
     first_magic = not first_directory and first_pattern is not False and has_file_magic(first)
     second_magic = not second_directory and second_pattern is not False and has_file_magic(second)
     if first_directory and second_directory:
-        return (declaration_matches(first, second, directory=True)
-                or declaration_matches(second, first, directory=True))
-    if first_directory:
-        return (path_matches(first, second, include_hidden=True, prefix=True) if second_magic
-                else declaration_matches(second, first, directory=True))
-    if second_directory:
-        return (path_matches(second, first, include_hidden=True, prefix=True) if first_magic
-                else declaration_matches(first, second, directory=True))
+        if first == second:
+            return True
+        a, b = PurePath(first), PurePath(second)
+        return a in b.parents or b in a.parents
+    if first_directory or second_directory:
+        root, other, wildcard = ((first, second, second_magic) if first_directory
+                                 else (second, first, first_magic))
+        return (path_matches(root, other, include_hidden=True, prefix=True) if wildcard
+                else declaration_matches(other, root, directory=True))
     if not first_magic and not second_magic:
         return first == second
     if not first_magic:

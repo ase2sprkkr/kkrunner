@@ -1,8 +1,9 @@
 """Clearing a promoted directory cache must retain file safety checks."""
 
+from kkrunner import FilePlan
 import pytest
 
-from kkrunner.files import FileEntry, FileManifest
+from kkrunner.files import FileEntry, FileManifest, OutputDeclarations
 from kkrunner.files.availability import prepare_target_outputs, discover_local_files
 from kkrunner.runs.conflicts import submission_conflicts
 from kkrunner.runs.manager import RunManager
@@ -13,8 +14,8 @@ def request(root, directory, *, input_file=None):
     return {
         "directory": str(root), "input_file": None if input_file is None else str(input_file),
         "stdin": None, "protected_files": [], "output_file": None,
-        "error_file": None, "protected_patterns": [], "output_files": [str(directory)],
-        "output_directories": [str(directory)],
+        "error_file": None, "protected_patterns": [],
+        "output_declarations": [[str(directory), "tree"]],
     }
 
 
@@ -42,7 +43,7 @@ def test_directory_cleanup_rejects_inputs_inside(tmp_path):
 def test_directory_discovery_recognizes_optional_output(tmp_path):
     directory = tmp_path / "Fe.tau.dir"
     declaration = FileEntry(local_path=str(directory), kind="directory", optional=True)
-    manifest = FileManifest(outputs=(declaration,))
+    manifest = FileManifest(outputs=OutputDeclarations((declaration,)))
     assert discover_local_files(manifest).outputs[0].availability_state == "skipped"
     directory.mkdir()
     assert discover_local_files(manifest).outputs[0].availability_state == "available"
@@ -53,7 +54,7 @@ def test_directory_reservation_conflicts_with_child_file(tmp_path):
     directory = tmp_path / "Fe.tau.dir"
     output = manager.new_record(
         directory=tmp_path,
-        files=FileManifest(outputs=(FileEntry(str(directory), kind="directory", optional=True),)),
+        files=FileManifest(outputs=OutputDeclarations((FileEntry(str(directory), kind="directory", optional=True),))),
     )
     reader = manager.new_record(
         directory=tmp_path,
@@ -63,17 +64,19 @@ def test_directory_reservation_conflicts_with_child_file(tmp_path):
 
 
 def test_target_request_declares_directory_outputs(tmp_path):
-    from kkrunner.client.execution_request import execution_request
-    from kkrunner.files import TaskFile
+    from tests._helpers import local_execution_request
+    from kkrunner.files import FileSpec
     from kkrunner.runs.base import ExecutionSpec
 
     spec = ExecutionSpec(
-        argv=("true",), directory=str(tmp_path),
-        output_files=(TaskFile("Fe.tau.dir", kind="directory", optional=True),),
+        argv=("true",),
+        file_plan=FilePlan(
+        directory=str(tmp_path),
+        output_files=(FileSpec("Fe.tau.dir", kind="directory", optional=True),),
+    ),
     )
-    request = execution_request(spec)
-    assert request["output_directories"] == [str(tmp_path / "Fe.tau.dir")]
-    assert request["output_files"] == [str(tmp_path / "Fe.tau.dir")]
+    request = local_execution_request(spec)
+    assert request["output_declarations"] == [[str(tmp_path / "Fe.tau.dir"), "tree"]]
 
 
 def test_directory_output_refuses_to_remove_working_directory(tmp_path):

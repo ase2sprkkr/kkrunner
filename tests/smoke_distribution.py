@@ -1,3 +1,4 @@
+from kkrunner import FilePlan
 import importlib.metadata as md
 import importlib.util
 import json
@@ -9,10 +10,11 @@ import tempfile
 from pathlib import Path
 
 import kkrunner
-from kkrunner import ExecutionSpec, ProcessingPending, Run, RunState, RunFileState
+from kkrunner import ExecutionSpec, ProcessingPending, RunManager, RunState, RunFileState
 from kkrunner.backends import DirectBackend, SupervisedBackend
-from kkrunner.client import ExecutionClient, SshTarget, StagingSpec
-from kkrunner.projects import ProjectRunManager, ProjectRepository
+from kkrunner.client import ExecutionClient, SshTarget
+from kkrunner.files import FileMapping
+from kkrunner.projects import ProjectRepository
 
 assert not os.environ.get("PYTHONPATH")
 assert importlib.util.find_spec("ase") is None
@@ -26,32 +28,34 @@ root = Path(tempfile.mkdtemp(prefix="kkrunner-distribution-"))
 raw = ExecutionClient(DirectBackend).create_run(
     ExecutionSpec(
         [sys.executable, "-c", "print(42)"],
-        directory=root,
-        output_file="raw.out",
+        file_plan=FilePlan(directory=root, output_file="raw.out"),
     ), tracked=False)
 assert raw.run().return_code == 0
 assert (root / "raw.out").read_text() == "42\n"
 
 projects = ProjectRepository(root / "projects")
 project = projects.create("Wheel review", directory=root)
-manager = ProjectRunManager(project_repository=projects, project=project)
+manager = RunManager(project_repository=projects)
 run = ExecutionClient(SupervisedBackend).create_run(
     ExecutionSpec(
         [sys.executable, "-c", "print(43)"],
-        directory=root,
-        output_file="managed.out",
-    ), tracked=manager,
+        file_plan=FilePlan(directory=root, output_file="managed.out"),
+    ), tracked=manager, project_id=project.id,
     processing_required=True,
 )
 try:
     run.run()
 except ProcessingPending:
     pass
+else:
+    raise AssertionError("Expected pending postprocessing")
+assert manager.store.get(run.id).project_id == project.id
 assert manager.store.get(run.id).state == RunState.FINISHED
 assert manager.store.get(run.id).file_state == RunFileState.READY
-restarted = ProjectRunManager(project_repository=projects, project=project)
+restarted = RunManager(project_repository=ProjectRepository(projects.directory))
 assert restarted.retry_postprocessing(run.id, lambda outcome: int(Path(outcome.output_file).read_text())) == 43
 assert restarted.store.get(run.id).state == RunState.FINISHED
+assert restarted.store.get(run.id).file_state == RunFileState.POSTPROCESSED
 
 local, remote = root / "local", root / "remote"
 local.mkdir()
@@ -71,18 +75,20 @@ client = ExecutionClient(DirectBackend, target=LoopbackSshTransport())
 run = client.create_run(
     ExecutionSpec(
         [sys.executable, "-c", "print(44)"],
+        file_plan=FilePlan(
         directory=local,
         output_file="remote.out",
-        staging=StagingSpec(local_root=local, remote_root=remote),
+        mapping=FileMapping(local_root=local, remote_root=remote),
+    ),
     ), tracked=False)
 assert run.run().return_code == 0
 assert (local / "remote.out").read_text() == "44\n"
 commands = {entry.name for entry in md.distribution("kkrunner").entry_points if entry.group == "console_scripts"}
-assert commands == {"kkrunner", "kkrunner-agent"}, commands
+assert commands == {"kkrunner"}, commands
 assert importlib.util.find_spec("kkrunner_cli") is not None
-for command in ("kkrunner", "kkrunner-agent"):
-    for arguments in (("--help",), ("status", "--help")):
-        subprocess.run([str(Path(sys.executable).parent / command), *arguments], check=True, stdout=subprocess.DEVNULL)
+for arguments in (("--help",), ("status", "--help")):
+    subprocess.run([str(Path(sys.executable).parent / "kkrunner"), *arguments], check=True, stdout=subprocess.DEVNULL)
+subprocess.run([sys.executable, "-m", "kkrunner_cli", "--help"], check=True, stdout=subprocess.DEVNULL)
 print(
     json.dumps(
         {

@@ -1,84 +1,84 @@
 """Project membership is the run-store namespace, not a reference list."""
 
+from kkrunner import FilePlan
 from types import SimpleNamespace
+
+from tests._helpers import NativeBinding
 
 import pytest
 
 from kkrunner.backends import SupervisedBackend
-from kkrunner.backends.contracts import JobStatus
+from kkrunner.execution import ExecutionStatus
 from kkrunner.client import ExecutionClient
-from kkrunner.projects import ProjectRunManager, ProjectRepository
-from kkrunner import ExecutionSpec, RunState
+from kkrunner.projects import ProjectRepository
+from kkrunner import ExecutionSpec, RunManager, RunState
 
+class _Runner(NativeBinding):
+    can_stop_observation = True
 
-class _Runner:
     def __init__(self):
+        super().__init__()
         self.state = RunState.NEW
-        self.backend_id = None
         self.result = SimpleNamespace(return_code=0)
         self.exception = None
         self.failure_phase = None
         self.failure_message = None
         self.return_code = 0
-        self.output_error = None
         self.submit_calls = 0
         self.on_submit = None
 
-    async def submit_async(self, *, on_submitted=None):
+    def submit(self, request, on_output, **options):
         self.submit_calls += 1
         if self.on_submit:
             self.on_submit()
-        self.backend_id = "native-1"
         self.state = RunState.FINISHED
-        if on_submitted is not None:
-            await on_submitted()
-        return self.status()
+        return "native-1", self.status("native-1"), None
 
     def configure_detached(self, detached):
         pass
 
-    def configure_submission(self, request, **observation):
+    def configure_observation(self, **observation):
         pass
 
-    def status(self):
-        return JobStatus(self.state, return_code=self.return_code)
+    def status(self, backend_id):
+        return ExecutionStatus(self.state, return_code=self.return_code)
 
-    def cancel(self):
+    async def cancel(self, backend_id):
         self.state = RunState.CANCELLED
+        return self.status(backend_id)
 
-    def add_output_listener(self, callback):
-        pass
+    async def _observe(self, backend_id, on_output, **options):
+        return self.status(backend_id), None
 
-    def add_output_error_listener(self, callback):
-        pass
-
+    def close(self):
+        return None, None
 
 class _Executor(ExecutionClient):
     def __init__(self):
         super().__init__(SupervisedBackend)
 
-    async def acknowledge_submission_async(self, record):
+    def acknowledge_submission(self, record):
         return False
 
-    def create_run_parts(self, spec, *, submission_key=None):
-        self.run_id = submission_key
+    def create_run(self, spec, **kwargs):
+        run = super().create_run(spec, **kwargs)
+        self.run_id = run.execution.submission_key
         self.runner = _Runner()
         self.runner.spec = spec
-        return self.runner, self.file_session(spec)
-
+        run._binding = self.runner
+        return run
 
 def _fixture(tmp_path):
     projects = ProjectRepository(tmp_path / "projects")
     project = projects.create("Project")
-    manager = ProjectRunManager(project_repository=projects).for_project(project)
+    manager = RunManager(project_repository=projects)
     return (manager, projects, project)
-
 
 def test_run_is_durable_in_project_namespace_before_backend_submit(tmp_path):
     manager, projects, project = _fixture(tmp_path)
     executor = _Executor()
     run = executor.create_run(
-        ExecutionSpec(("unused",), directory=str(tmp_path)), tracked=manager,
+        ExecutionSpec(("unused",), file_plan=FilePlan(directory=str(tmp_path))), tracked=manager, project_id=project.id,
         process_result=lambda outcome: outcome,
         metadata={"test": {"task": "DOS", "input_definition": "DOS"}},
     )
@@ -89,40 +89,23 @@ def test_run_is_durable_in_project_namespace_before_backend_submit(tmp_path):
     assert executor.run_id != run.id
     assert observed == [RunState.SUBMITTING]
     stored = manager.store.get(run.id)
+    assert stored.project_id == project.id
     assert stored.metadata["test"]["input_definition"] == "DOS"
     assert stored.execution.backend_id == "native-1"
     assert manager.store.directory == tmp_path / "projects_runs"
     assert not hasattr(projects.project(project.id), "persistent_refs")
-
-
-@pytest.mark.parametrize("explicit", (False, True), ids=("missing", "invalid"))
-def test_project_must_exist_before_backend_is_created(tmp_path, explicit):
-    projects = ProjectRepository(tmp_path / "projects")
-    manager = ProjectRunManager(project_repository=projects)
-    executor = _Executor()
-    errors = (KeyError, ValueError) if explicit else ValueError
-    message = None if explicit else "existing project"
-    with pytest.raises(errors, match=message):
-        selected = manager.for_project("missing") if explicit else manager
-        executor.create_run(
-            ExecutionSpec(("unused",), directory=str(tmp_path)), tracked=selected,
-            process_result=lambda outcome: outcome,
-            metadata={"test": {"task": "DOS"}},
-        )
-    assert not hasattr(executor, "runner")
-
 
 @pytest.mark.parametrize("create_before_delete", [True, False])
 def test_deleted_project_cannot_reserve_a_new_run(tmp_path, create_before_delete):
     projects = ProjectRepository(tmp_path / "projects")
     root = projects.create("Root")
     project = projects.create("Child", parent_id=root.id)
-    manager = ProjectRunManager(project_repository=projects, project=project)
+    manager = RunManager(project_repository=projects)
     executor = _Executor()
 
     def create_run():
         return executor.create_run(
-            ExecutionSpec(("unused",), directory=str(tmp_path)), tracked=manager,
+            ExecutionSpec(("unused",), file_plan=FilePlan(directory=str(tmp_path))), tracked=manager, project_id=project.id,
         )
 
     if create_before_delete:

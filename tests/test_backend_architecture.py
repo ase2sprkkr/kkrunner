@@ -1,5 +1,6 @@
 """Behavioral checks for backend/location independence and portable direct I/O."""
 
+from kkrunner import FilePlan
 import asyncio
 import json
 import os
@@ -14,10 +15,11 @@ import psutil
 import pytest
 
 from kkrunner import ExecutionSpec, Run
-from kkrunner.backends import DirectBackend, PsijBackend, SupervisedBackend
-from kkrunner.client import ExecutionClient, LocalTarget, SshTarget, StagingSpec
+from kkrunner.backends import DirectBackend, PsijBackend, SupervisedBackend, SlurmBackend
+from kkrunner.client import ExecutionClient, LocalTarget, SshTarget
+from kkrunner.files import FileMapping
 from kkrunner.backends.config import BackendConfig
-from kkrunner.client.contracts import Operation
+from kkrunner.targets.contracts import Operation
 from kkrunner.targets.implementations.ssh.rpc import operation_command
 from kkrunner.targets.rpc import operation_payload
 
@@ -33,20 +35,20 @@ class LoopbackSshTransport(SshTarget):
         return argv
 
 
-@pytest.mark.parametrize("backend", (DirectBackend, SupervisedBackend, PsijBackend))
+@pytest.mark.parametrize("backend", (DirectBackend, SupervisedBackend, PsijBackend, SlurmBackend))
 @pytest.mark.parametrize("location", ("local", "ssh"))
 def test_backend_and_location_round_trip_independently(backend, location):
     transport = LocalTarget() if location == "local" else SshTarget("example")
     client = ExecutionClient(backend, target=transport)
-    config = (client.target.to_dict(), asdict(client.backend_config))
+    config = (client.target.to_dict(), asdict(client.backend))
     restored = ExecutionClient.from_config(*json.loads(json.dumps(config)))
 
     assert client.target.kind == location
     assert client.backend.name == backend.name
     assert restored.backend.name == backend.name
     assert restored.backend.options == client.backend.options
-    assert restored.default_detached == backend().default_detached
-    assert restored.backend.supports == backend().supports
+    assert restored.default_detached == backend.default_detached
+    assert restored.backend.supports == BackendConfig(backend.name).supports
 
 
 @pytest.mark.parametrize("backend", (DirectBackend, SupervisedBackend))
@@ -58,8 +60,12 @@ def test_same_ssh_endpoint_runs_selected_backend(tmp_path, monkeypatch, backend)
     client = ExecutionClient(backend, target=LoopbackSshTransport())
     spec = ExecutionSpec(
         (sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"),
-        directory=str(local), output_file="stdout", error_file="stderr",
-        staging=StagingSpec(local_root=str(local), remote_root=str(remote)),
+        file_plan=FilePlan(
+        directory=str(local),
+        output_file="stdout",
+        error_file="stderr",
+        mapping=FileMapping(local_root=str(local), remote_root=str(remote)),
+    ),
     )
     run = client.create_run(spec, tracked=False)
     assert run.run().return_code == 0
@@ -142,12 +148,14 @@ def test_cancel_stops_calculation_while_remote_output_is_blocked(tmp_path, descr
 
 
 def test_native_scheduler_status_contains_only_execution_facts(monkeypatch):
-    from kkrunner.backends.contracts import JobStatus
-    from kkrunner.backends.implementations.psij import slurm
+    from kkrunner.execution import ExecutionStatus
+    from kkrunner.backends.implementations.slurm import scheduler
 
-    monkeypatch.setattr(slurm, "_slurm_details", lambda identity: {"JobState": "COMPLETED", "ExitCode": "7:0"})
-    status = slurm.status("42")
-    assert isinstance(status, JobStatus)
+    name = scheduler.submission_marker("run-42")
+    monkeypatch.setattr(scheduler, "_scheduler_output",
+                        lambda argv: f"42|{name}|COMPLETED|7:0\n" if argv[0] == "sacct" else "")
+    status = scheduler.statuses([("42", name)])[("42", name)]
+    assert isinstance(status, ExecutionStatus)
     assert status.state.value == "failed"
     assert status.return_code == 7
     assert not hasattr(status, "files")
@@ -173,15 +181,79 @@ def test_local_direct_preserves_client_streams_and_working_directory(tmp_path):
 
 def test_native_psij_status_contains_only_execution_facts(monkeypatch):
     from types import SimpleNamespace
-    from kkrunner.backends.implementations.psij import support as psij_support
     from kkrunner.remote.handles import encode_handle
 
     native_status = SimpleNamespace(state=SimpleNamespace(name="COMPLETED"), exit_code=7, message="native")
-    monkeypatch.setattr(psij_support, "_attach_job", lambda identity: SimpleNamespace(status=native_status))
+    from kkrunner.backends.implementations.psij import backend as psij_backend
+    monkeypatch.setattr(psij_backend, "_attach_job", lambda identity: SimpleNamespace(status=native_status))
     remote_id = encode_handle({"kind": "psij", "executor_name": "pbs", "url": None, "native_id": "42"})
-    facts = PsijBackend.status(remote_id)
+    facts = PsijBackend.status([remote_id])[0]
     assert facts["state"] == "failed"
     assert facts["return_code"] == 7
     assert facts["error"] == "native"
     assert "files" not in facts
     assert "execution" not in facts
+
+
+def test_status_checks_validated_backend_options_without_revalidation(tmp_path, monkeypatch):
+    from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
+
+    client = ExecutionClient(PsijBackend, backend_options={"executor_name": "pbs"})
+    directory = WorkingDirectory(str(tmp_path))
+    matching = ExecutionMetadata(
+        client.target, directory, backend_id="job-1",
+        backend=BackendConfig("psij", {"executor_name": "pbs"}),
+    )
+    different = ExecutionMetadata(
+        client.target, directory, backend_id="job-2",
+        backend=BackendConfig("psij", {"executor_name": "slurm"}),
+    )
+    calls = []
+
+    def invoke(self, operation, tokens):
+        calls.append((operation.method, tokens))
+        return [{"state": "running"} for _ in tokens]
+
+    def validate(*args, **kwargs):
+        pytest.fail("Already validated backend options must not be revalidated")
+
+    monkeypatch.setattr(type(client.target), "call", invoke)
+    monkeypatch.setattr(PsijBackend, "validate_options", classmethod(validate))
+
+    with pytest.raises(ValueError, match="different transport or backend"):
+        client.status(matching, different)
+    assert calls == []
+    first, = client.status(matching)
+    assert first.state.value == "running"
+    assert first.backend_id == "job-1"
+    assert calls == [("status", ["job-1"])]
+
+
+def test_local_history_metadata_does_not_load_ssh_implementation():
+    code = """
+import sys
+from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
+from kkrunner.targets import LocalTarget, target_from_dict, require_persistable_target
+
+ssh = "kkrunner.targets.implementations.ssh.target"
+assert ssh not in sys.modules
+target = LocalTarget()
+execution = ExecutionMetadata(target, WorkingDirectory("."))
+assert execution.submitted("local-job").target is target
+assert target.to_dict() == {"kind": "local"}
+assert require_persistable_target(target_from_dict(target.to_dict())) == target
+old = target_from_dict({"kind": "old-transport", "host": "old"})
+assert require_persistable_target(old) is old
+assert ssh not in sys.modules
+
+# Preserve exact-class validation, including for custom local subclasses.
+class Custom(LocalTarget):
+    pass
+try:
+    require_persistable_target(Custom())
+except TypeError:
+    pass
+else:
+    raise AssertionError("Custom targets must not become persistable")
+"""
+    subprocess.run((sys.executable, "-c", code), check=True)

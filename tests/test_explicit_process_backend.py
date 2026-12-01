@@ -1,49 +1,52 @@
 """Direct/supervised process strategy is an explicit backend decision."""
 
+from kkrunner import FilePlan
+from tests._helpers import create_native_run_parts
+
 import pytest
 
 from kkrunner import ExecutionSpec, RunManager, RunStore
 from kkrunner.client import ExecutionClient, LocalTarget
 from kkrunner.backends import SupervisedBackend
-from kkrunner.client.job import Job
+from kkrunner.runs.run import Run
 from kkrunner.backends.config import BackendConfig
 
 
 def test_direct_mode_never_switches_implicitly(tmp_path):
     backend = ExecutionClient()
-    spec = ExecutionSpec(("echo", "example"), directory=str(tmp_path))
-    assert isinstance(backend.create_run_parts(spec)[0], Job)
-    assert isinstance(backend.create_run_parts(spec, submission_key="run-id")[0], Job)
+    spec = ExecutionSpec(("echo", "example"), file_plan=FilePlan(directory=str(tmp_path)))
+    assert isinstance(create_native_run_parts(backend, spec)[0], Run)
+    assert isinstance(create_native_run_parts(backend, spec, submission_key="run-id")[0], Run)
     manager = RunManager(RunStore(tmp_path / "runs"))
     assert backend.create_run(spec, tracked=manager).record is not None
 
 
 def test_supervised_mode_is_explicit_and_persistable(tmp_path):
     backend = ExecutionClient(SupervisedBackend)
-    spec = ExecutionSpec(("echo", "example"), directory=str(tmp_path))
-    assert isinstance(backend.create_run_parts(spec)[0], Job)
-    assert isinstance(backend.create_run_parts(spec, submission_key="run-id")[0], Job)
+    spec = ExecutionSpec(("echo", "example"), file_plan=FilePlan(directory=str(tmp_path)))
+    assert isinstance(create_native_run_parts(backend, spec)[0], Run)
+    assert isinstance(create_native_run_parts(backend, spec, submission_key="run-id")[0], Run)
     assert backend.target == LocalTarget()
-    assert backend.backend_config == BackendConfig("kkrunner")
-    restored = ExecutionClient.from_config(backend.target.to_dict(), backend.backend_config)
-    assert isinstance(restored.backend, SupervisedBackend)
-    assert isinstance(ExecutionClient.from_config(LocalTarget().to_dict(), BackendConfig()).backend,
-                      type(ExecutionClient().backend))
-    assert backend.backend_config != ExecutionClient().backend_config
+    assert backend.backend == BackendConfig("kkrunner")
+    restored = ExecutionClient.from_config(backend.target.to_dict(), backend.backend)
+    assert restored.backend.implementation is SupervisedBackend
+    assert ExecutionClient.from_config(LocalTarget().to_dict(), BackendConfig()).backend == ExecutionClient().backend
+    assert backend.backend != ExecutionClient().backend
 
 
 def test_native_client_capabilities_match_backend(tmp_path):
     direct = ExecutionClient()
     supervised = ExecutionClient(SupervisedBackend)
-    assert direct.backend.execution_mode == "direct"
-    assert callable(supervised.open_run_parts)
+    assert callable(direct.backend.implementation.stream)
+    assert callable(supervised.backend.implementation.submit)
+    assert not hasattr(supervised.backend.implementation, "stream")
 
 
 def test_backend_status_uses_shared_state_enum_without_client_phases():
-    from kkrunner.backends.contracts import JobStatus
+    from kkrunner.execution import ExecutionStatus
     from kkrunner.runs.base import RunState
     from kkrunner.execution import RunState as SharedState
     assert RunState is SharedState
-    assert JobStatus("running").state is RunState.RUNNING
+    assert ExecutionStatus("running").state is RunState.RUNNING
     with pytest.raises(ValueError, match="not a valid RunState"):
-        JobStatus("collecting")
+        ExecutionStatus("collecting")

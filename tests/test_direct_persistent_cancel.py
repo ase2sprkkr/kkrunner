@@ -7,13 +7,13 @@ import time
 
 import pytest
 
+from ._helpers import save_snapshot
+
 from kkrunner.backends.implementations.direct.backend import DirectBackend
-from kkrunner.backends.contracts import BackendCapability
 from kkrunner.client import ExecutionClient, LocalTarget
-from kkrunner.client.contracts import JobAttachment
 from kkrunner import RunManager, RunState, RunStore
 from kkrunner.backends.config import BackendConfig
-from kkrunner.client.contracts import Operation
+from kkrunner.targets.contracts import Operation
 from kkrunner.targets.implementations.ssh.rpc import operation_command
 from kkrunner.targets.rpc import operation_payload, operation_result
 
@@ -40,8 +40,10 @@ def _identity(pid):
     return f"direct:{pid}:{int(fields[19])}:{boot}"
 
 
-def test_direct_backend_advertises_cancel_capability():
-    assert BackendCapability.CANCEL in DirectBackend().supports
+def test_direct_backend_accepts_verified_cancel_identity():
+    assert BackendConfig("direct").cancel_unavailable_reason(
+        "direct:42:123:00000000-0000-0000-0000-000000000000"
+    ) is None
 
 
 def test_direct_cancel_rejects_legacy_session_identity():
@@ -90,7 +92,7 @@ def test_cancellation_terminates_descendant_ignoring_term(tmp_path, remote, lead
         if leader_already_exited:
             leader.terminate()
             leader.wait(timeout=5)
-        assert DirectBackend.status(identity)["state"] == "running"
+        assert DirectBackend.status([identity])[0]["state"] == "running"
         if remote:
             command = operation_command(Operation.for_backend(DirectBackend, "cancel"),
                                         python=(sys.executable, "-I", "-S"))
@@ -101,9 +103,9 @@ def test_cancellation_terminates_descendant_ignoring_term(tmp_path, remote, lead
             outcome = DirectBackend.cancel(identity, timeout=0.05)
         assert outcome["state"] in ("cancelled", "running")
         deadline = time.monotonic() + 5
-        while DirectBackend.status(identity)["state"] == "running" and time.monotonic() < deadline:
+        while DirectBackend.status([identity])[0]["state"] == "running" and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert DirectBackend.status(identity)["state"] == "finished"
+        assert DirectBackend.status([identity])[0]["state"] == "finished"
         try:
             with open(f"/proc/{descendant_pid}/stat") as source:
                 state = source.read().rsplit(")", 1)[1].split()[0]
@@ -132,7 +134,7 @@ def test_direct_cancel_does_not_signal_reused_pid(tmp_path, monkeypatch, mismatc
             from uuid import uuid4
             components[3] = str(uuid4())
         wrong_identity = ":".join(components)
-        assert DirectBackend.status(wrong_identity)["state"] == "finished"
+        assert DirectBackend.status([wrong_identity])[0]["state"] == "finished"
         seen = []
         monkeypatch.setattr(os, "killpg", lambda pid, signum: seen.append((pid, signum)))
         result = DirectBackend.cancel(wrong_identity)
@@ -153,7 +155,7 @@ def test_restart_manager_cancels_saved_direct_job(tmp_path):
             target=LocalTarget(),
             backend=BackendConfig("direct"),
         ))
-        record = manager.transition(
+        record = save_snapshot(
             record,
             state=RunState.RUNNING,
             execution=record.execution.submitted(_identity(child.pid)),

@@ -1,11 +1,13 @@
 """Path-valued specs work without application-owned pre-opened handles."""
 
+from kkrunner import FilePlan
 import sys
 
 import pytest
 
 from kkrunner import ExecutionSpec, Run
-from kkrunner.client import ExecutionClient, StagingSpec
+from kkrunner.client import ExecutionClient
+from kkrunner.files import FileMapping
 from kkrunner.backends import DirectBackend, SupervisedBackend
 from kkrunner.client import SshTarget
 
@@ -15,17 +17,59 @@ def test_raw_local_paths_and_stdin_are_materialized_at_submission(tmp_path):
     (tmp_path / "primary.txt").write_text("main input is not stdin")
     spec = ExecutionSpec(
         [sys.executable, "-c", 'import sys; print(sys.stdin.read()); print("err",file=sys.stderr)'],
+        file_plan=FilePlan(
         directory=tmp_path,
         input_file="primary.txt",
         stdin="input.txt",
         output_file="stdout.txt",
         error_file="stderr.txt",
+    ),
     )
     run = ExecutionClient(DirectBackend).create_run(spec, tracked=False)
     assert not (tmp_path / "stdout.txt").exists()
     assert run.run().return_code == 0
     assert (tmp_path / "stdout.txt").read_text() == "answer\n"
     assert (tmp_path / "stderr.txt").read_text() == "err\n"
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_local_direct_merged_named_output_replaces_artifact_once(tmp_path, detached):
+    path = tmp_path / "nested" / "out"
+    path.parent.mkdir()
+    path.write_bytes(b"old\n")
+    spec = ExecutionSpec(
+        [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"],
+        file_plan=FilePlan(directory=tmp_path, output_file=path, error_file="nested/out"),
+    )
+    with path.open("rb") as previous:
+        run = ExecutionClient(DirectBackend).create_run(spec, detached=detached)
+        assert run.run().return_code == 0
+        assert sorted(path.read_bytes().splitlines()) == [b"err", b"out"]
+        assert previous.read() == b"old\n"
+
+
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("borrowed_role", ["out", "err"])
+def test_local_direct_merged_path_and_borrowed_handle(tmp_path, detached, borrowed_role):
+    import os
+
+    path = tmp_path / "out"
+    alias = tmp_path / "alias"
+    with path.open("wb") as handle:
+        os.link(path, alias)
+        spec = ExecutionSpec(
+            [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"],
+            file_plan=FilePlan(
+            directory=tmp_path,
+            output_file=handle if borrowed_role == "out" else "out",
+            error_file=handle if borrowed_role == "err" else "out",
+        ),
+        )
+        run = ExecutionClient(DirectBackend).create_run(spec, detached=detached)
+        assert run.run().return_code == 0
+        assert handle.closed
+        assert sorted(path.read_bytes().splitlines()) == [b"err", b"out"]
+        assert os.path.samefile(path, alias)
 
 
 def test_raw_remote_paths_work_with_only_runner_on_target(tmp_path):
@@ -46,8 +90,12 @@ def test_raw_remote_paths_work_with_only_runner_on_target(tmp_path):
     for message in ("first", "second"):
         spec = ExecutionSpec(
             [sys.executable, "-c", f"import sys; print({message!r}); print({message!r}, file=sys.stderr)"],
-            directory=local, output_file="stdout.txt", error_file="stderr.txt",
-            staging=StagingSpec(local_root=local, remote_root=remote),
+            file_plan=FilePlan(
+            directory=local,
+            output_file="stdout.txt",
+            error_file="stderr.txt",
+            mapping=FileMapping(local_root=local, remote_root=remote),
+        ),
         )
         run = client.create_run(spec, tracked=False)
         assert run.run().return_code == 0
@@ -80,8 +128,12 @@ def test_remote_live_observation_does_not_touch_local_files(tmp_path, monkeypatc
         [sys.executable, "-c",
          "from pathlib import Path; import time; print('ready', flush=True); "
          "exec('while not Path(\"release\").exists(): time.sleep(.01)'); print('done')"],
-        directory=local, output_file="stdout.txt", error_file="stderr.txt",
-        staging=StagingSpec(local_root=local, remote_root=remote),
+        file_plan=FilePlan(
+        directory=local,
+        output_file="stdout.txt",
+        error_file="stderr.txt",
+        mapping=FileMapping(local_root=local, remote_root=remote),
+    ),
     )
     run = client.create_run(spec, tracked=False,
                             output_listener=lambda text, kind: ready.set() if "ready" in text else None)
@@ -132,10 +184,15 @@ def test_shared_workspace_disables_all_file_transfers(tmp_path, monkeypatch):
         [sys.executable, "-c",
          "from pathlib import Path; print('out'); Path('result.dat').write_text('result'); "
          "Path('cache.dat').write_text('cache'); Path('restart-a.dat').write_text('restart')"],
-        directory=tmp_path, output_file="stdout.txt", output_files=("result.dat",),
+        file_plan=FilePlan(
+        directory=tmp_path,
+        output_file="stdout.txt",
+        output_files=("result.dat",),
         cache_files=("cache.dat", "restart-*.dat"),
-        staging=StagingSpec(local_root=tmp_path, remote_root=tmp_path,
-                            input_sync="never", output_sync="never"),
+        mapping=FileMapping(local_root=tmp_path, remote_root=tmp_path),
+        input_sync="never",
+        output_sync="never",
+    ),
     )
     run = client.create_run(spec, tracked=False)
     assert run.run().return_code == 0
@@ -143,7 +200,7 @@ def test_shared_workspace_disables_all_file_transfers(tmp_path, monkeypatch):
     assert (tmp_path / "result.dat").read_text() == "result"
     assert (tmp_path / "cache.dat").read_text() == "cache"
     assert (tmp_path / "restart-a.dat").read_text() == "restart"
-    assert all(entry.availability_state == "available" for entry in run.files.artifacts)
+    assert all(entry.availability_state == "available" for entry in run.files.result_files)
 
 
 @pytest.mark.parametrize("remote", [False, True])
@@ -156,6 +213,8 @@ def test_shared_workspace_disables_all_file_transfers(tmp_path, monkeypatch):
     (DirectBackend, True, "never"),
     (DirectBackend, True, "before"),
     (DirectBackend, True, "during"),
+    (DirectBackend, True, "accepted"),
+    (SupervisedBackend, True, "accepted"),
 ])
 def test_client_requests_named_output_only_for_a_listener(tmp_path, monkeypatch, remote, backend, detached, subscription):
     from threading import Event
@@ -196,8 +255,11 @@ def test_client_requests_named_output_only_for_a_listener(tmp_path, monkeypatch,
         (sys.executable, "-c",
          "from pathlib import Path; import time; print('ready', flush=True); "
          "exec('while not Path(\"release\").exists(): time.sleep(.01)'); print('done')"),
-        directory=local, output_file="stdout.txt",
-        staging=StagingSpec(local_root=local, remote_root=target_root) if remote else StagingSpec(),
+        file_plan=FilePlan(
+        directory=local,
+        output_file="stdout.txt",
+        mapping=FileMapping(local_root=local, remote_root=target_root) if remote else FileMapping(),
+    ),
     )
     ready = Event()
     received = []
@@ -213,7 +275,7 @@ def test_client_requests_named_output_only_for_a_listener(tmp_path, monkeypatch,
     if subscription == "convenience":
         run = client.submit(
             spec.argv, directory=local, output_file="stdout.txt",
-            staging=spec.staging, tracked=False, detached=detached,
+            mapping=spec.file_plan.mapping, input_sync=spec.file_plan.input_sync, output_sync=spec.file_plan.output_sync, tracked=False, detached=detached,
         )
         drive = run.wait
     else:
@@ -221,7 +283,11 @@ def test_client_requests_named_output_only_for_a_listener(tmp_path, monkeypatch,
             spec, tracked=False, detached=detached,
             output_listener=listener if subscription == "before" else None,
         )
-        drive = run.run
+        if subscription == "accepted":
+            def drive():
+                return run.run(on_submitted=lambda current: current.add_output_listener(listener))
+        else:
+            drive = run.run
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         observation = pool.submit(drive)
@@ -232,11 +298,11 @@ def test_client_requests_named_output_only_for_a_listener(tmp_path, monkeypatch,
             ):
                 assert time.monotonic() < deadline
                 time.sleep(.01)
-            if subscription != "before":
+            if subscription not in ("before", "accepted"):
                 assert observed == []
             if subscription == "during":
                 run.add_output_listener(listener)
-            if subscription in ("before", "during"):
+            if subscription in ("before", "during", "accepted"):
                 assert ready.wait(5)
         finally:
             (target_root / "release").touch()
@@ -248,7 +314,7 @@ def test_client_requests_named_output_only_for_a_listener(tmp_path, monkeypatch,
     else:
         assert outcome.return_code == 0
     assert (local / "stdout.txt").read_bytes() == b"ready\ndone\n"
-    if subscription in ("before", "during"):
+    if subscription in ("before", "during", "accepted"):
         assert "".join(received) == "ready\ndone\n"
         assert b"".join(data for kind, data in observed if kind == "out") == b"ready\ndone\n"
     else:
@@ -261,7 +327,8 @@ def test_local_direct_keeps_borrowed_named_output_handle(tmp_path):
     handle = path.open("wb")
     try:
         spec = ExecutionSpec(
-            (sys.executable, "-c", "print('output')"), directory=tmp_path, output_file=handle,
+            (sys.executable, "-c", "print('output')"),
+            file_plan=FilePlan(directory=tmp_path, output_file=handle),
         )
         assert ExecutionClient(DirectBackend).create_run(spec).run().return_code == 0
         assert path.read_bytes() == b"output\n"

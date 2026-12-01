@@ -15,7 +15,15 @@ downloading files or processing results.
 
 :class:`~kkrunner.RunStore` stores durable :class:`~kkrunner.runs.RunRecord` objects
 in a directory. Each record contains a stable run ID, backend identity, file
-manifest and lifecycle state. :class:`~kkrunner.RunManager` creates managed
+manifest and lifecycle state. Run IDs have the form ``YYYYMMDD-<suffix>``,
+with the creation date (UTC for newly generated IDs) and a generated UUID.
+An explicit ``run_id`` must use the same format and match the creation date.
+The ID determines the only two possible record paths, under ``active/`` or
+its ``YYYY-MM-DD/`` history directory. Individual lookups and mutations do
+not enumerate unrelated history. The old ID format and store layout are not
+supported; finish or recover old runs with their original KKRunner version
+and use a new store.
+:class:`~kkrunner.RunManager` creates managed
 runs backed by that store and returns a :class:`~kkrunner.Run`.
 Tracking is opt-in for every backend: ``tracked=True`` uses the default
 manager, while ``tracked=manager`` selects a specific one. Without a run
@@ -27,8 +35,16 @@ After restarting the client, reopen the same store and call
 ``manager.attach(run_id)`` to continue a nonterminal run.
 
 Projects optionally group these runs by name and working directory.
-:class:`~kkrunner.projects.ProjectRunManager` adds project membership to the same
-lifecycle; persistence does not require a project. See :doc:`projects`.
+A repository-configured :class:`~kkrunner.RunManager` checks project membership
+when a new run is reserved; persistence does not require a project. See :doc:`projects`.
+
+Reservations use recorded file ownership only. A conflicting submission or
+historical retry raises ``DuplicateSubmissionError`` with the conflicting
+reservations. It does not query their backends or implicitly recover them.
+To reconcile stale tracked runs, call ``manager.refresh()`` explicitly (or
+pass the conflicting store-bound run records), then retry the operation.
+Create a fresh Run for a rejected submission. Temporary file reservations
+are released by their owners and cannot be refreshed.
 
 Result processing
 -------------------
@@ -48,7 +64,7 @@ its missing result processor. The command is not submitted again:
    import sys
    import tempfile
    from pathlib import Path
-   from kkrunner import ExecutionSpec, ProcessingPending, RunManager, RunStore
+   from kkrunner import ExecutionSpec, FilePlan, ProcessingPending, RunManager, RunStore
    from kkrunner.backends import SupervisedBackend
    from kkrunner.client import ExecutionClient
 
@@ -58,8 +74,7 @@ its missing result processor. The command is not submitted again:
    run = ExecutionClient(SupervisedBackend).create_run(
        ExecutionSpec(
            [sys.executable, "-c", "print(43)"],
-           directory=directory,
-           output_file="stdout.txt",
+           file_plan=FilePlan(directory=directory, output_file="stdout.txt"),
        ), tracked=manager,
        processing_required=True,
    )
@@ -121,11 +136,22 @@ Malformed records still raise ``CorruptRunRecord`` by default; an explicit
 ``on_error`` handler may report and skip them in history viewers.
 
 * ``run.stop_observation()`` detaches this observer without cancelling execution.
-* ``run.cancel()`` requests backend cancellation.
+* ``run.cancel()`` waits for backend cancellation and publishes the reply in
+  the requesting thread. It returns the native status (or ``None`` if there
+  is no reply), and raises cancellation errors directly. Call it from a
+  worker thread when the UI or an application event loop must remain responsive.
+  Do not call it synchronously from a shared client-loop output callback.
   ``manager.cancel(id)`` records the native reply without downloading result
   files. Use the existing observer or ``manager.collect_files(id)`` once
   output publication is confirmed.
 * ``manager.refresh()`` reconciles backend facts and durable terminal receipts.
+  Explicit ``manager.refresh(records)`` accepts store-bound records returned by
+  a store or tracked run. Use the owning store to load serialized snapshots
+  before refreshing; the manager does not infer a storage namespace.
+* ``manager.complete(record, status)`` accepts an already confirmed terminal
+  ``ExecutionStatus`` and uses the same output collection as refresh, without querying
+  the backend. It respects pending publication and exclusive file ownership;
+  it does not run application postprocessing.
 * ``manager.attach(id, process_result=...)`` resumes a nonterminal run.
 * ``manager.collect_files(id)`` completes confirmed output collection or
   explicitly retries a failed download under one file ownership lock.

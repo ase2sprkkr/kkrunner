@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import stat as stat_module
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
 from kkrunner.files.fingerprints import FileFingerprint, file_fingerprint
-from kkrunner.files.queries import directory_digest, file_digest
+from kkrunner.files.paths import normalized_local_path
+from kkrunner.files.queries import file_digest
 
 _STABLE_CAPTURE_ATTEMPTS = 2
 
@@ -22,13 +24,19 @@ class FileState(str, Enum):
     UNAVAILABLE = "unavailable"
 
 
+def directory_state(path) -> FileState:
+    """Observe a concrete directory, without following a substituted symlink."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return FileState.MISSING
+    except OSError:
+        return FileState.UNAVAILABLE
+    return FileState.CURRENT if stat_module.S_ISDIR(mode) else FileState.OVERWRITTEN
+
+
 class FileVersionCaptureError(OSError):
     """A stable content identity could not be captured for an existing file."""
-
-
-def _matches_kind(fingerprint: FileFingerprint, kind: str) -> bool:
-    return (stat_module.S_ISDIR(fingerprint.mode) if kind == "directory"
-            else stat_module.S_ISREG(fingerprint.mode))
 
 
 def _fingerprint(value) -> FileFingerprint | None:
@@ -53,13 +61,10 @@ class FileVersion:
     path: Path
     fingerprint: FileFingerprint | None
     digest: str | None = None
-    kind: str = "file"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "path", Path(self.path).expanduser().absolute())
+        object.__setattr__(self, "path", Path(normalized_local_path(self.path)))
         object.__setattr__(self, "fingerprint", _fingerprint(self.fingerprint))
-        if self.kind not in ("file", "directory"):
-            raise ValueError("FileVersion kind must be file or directory")
 
     @classmethod
     def capture(
@@ -68,87 +73,85 @@ class FileVersion:
         *,
         digest: bool = True,
         require_digest: bool = False,
-        kind: str = "file",
     ) -> "FileVersion":
         """Capture *path*, optionally requiring a stable content digest.
 
         A digest is never associated with metadata observed before or after a
         concurrent rewrite. Strict callers such as persistent-history capture
-        retry once and then fail instead of degrading to metadata-only identity.
+        retry once on unstable observations, but fail on I/O errors or
+        nonregular filesystem objects.
         """
         if require_digest and not digest:
             raise ValueError("require_digest requires digest=True")
-        resolved = Path(path).expanduser().absolute()
+        return cls._capture(Path(normalized_local_path(path)),
+                            digest=digest, require_digest=require_digest)
+
+    @classmethod
+    def _capture(cls, resolved, *, digest=True, require_digest=False, previous=None):
         try:
             fingerprint = file_fingerprint(resolved)
         except OSError:
             if require_digest:
                 raise
-            return cls(path=resolved, fingerprint=None, kind=kind)
+            return cls(path=resolved, fingerprint=None)
 
-        if not _matches_kind(fingerprint, kind):
+        if not stat_module.S_ISREG(fingerprint.mode):
             if require_digest:
-                raise FileVersionCaptureError(f"Expected {kind} at {resolved}")
-            return cls(path=resolved, fingerprint=fingerprint, kind=kind)
+                raise FileVersionCaptureError(f"Expected file at {resolved}")
+            return cls(path=resolved, fingerprint=fingerprint)
+        if (previous is not None and fingerprint == previous.fingerprint
+                and (not require_digest or previous.digest is not None)):
+            return previous
         if not digest:
-            return cls(path=resolved, fingerprint=fingerprint, kind=kind)
+            return cls(path=resolved, fingerprint=fingerprint)
 
-        digest_file = directory_digest if kind == "directory" else file_digest
-        last_error = None
         for _ in range(_STABLE_CAPTURE_ATTEMPTS if require_digest else 1):
             try:
-                content_digest = digest_file(resolved)
+                content_digest = file_digest(resolved)
                 after = file_fingerprint(resolved)
-            except OSError as exc:
-                last_error = exc
+            except OSError:
                 if require_digest:
-                    continue
-                return cls(path=resolved, fingerprint=fingerprint, kind=kind)
+                    raise
+                return cls(path=resolved, fingerprint=fingerprint)
 
             if after == fingerprint and content_digest is not None:
                 return cls(
                     path=resolved,
                     fingerprint=fingerprint,
                     digest=content_digest,
-                    kind=kind,
                 )
             fingerprint = after
-            if not _matches_kind(fingerprint, kind):
+            if content_digest is None or not stat_module.S_ISREG(fingerprint.mode):
                 break
 
         if require_digest:
-            message = f"Cannot capture stable contents of {resolved}"
-            if last_error is not None:
-                raise FileVersionCaptureError(message) from last_error
-            raise FileVersionCaptureError(message)
-        return cls(path=resolved, fingerprint=fingerprint, kind=kind)
+            raise FileVersionCaptureError(f"Cannot capture stable contents of {resolved}")
+        return cls(path=resolved, fingerprint=fingerprint)
 
     @property
     def available(self) -> bool:
         """Whether this snapshot has usable content identity."""
         return self.digest is not None and (
-            self.fingerprint is None or _matches_kind(self.fingerprint, self.kind)
+            self.fingerprint is None or stat_module.S_ISREG(self.fingerprint.mode)
         )
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, FileVersion):
             return NotImplemented
-        if self.path != other.path or self.kind != other.kind:
+        if self.path != other.path:
             return False
         if self.digest is not None or other.digest is not None:
-            return self.digest is not None and other.digest is not None and self.digest == other.digest
+            return self.digest == other.digest
         return self.fingerprint == other.fingerprint
 
     def __hash__(self) -> int:
-        if self.digest is not None:
-            return hash((self.path, self.kind, self.digest))
-        return hash((self.path, self.kind, self.fingerprint))
+        identity = self.digest if self.digest is not None else self.fingerprint
+        return hash((self.path, identity))
 
-    def current(self) -> "FileVersion":
-        """Return this version if current, otherwise capture the version on disk."""
-        if self.is_current():
-            return self
-        return type(self).capture(self.path, kind=self.kind)
+    def current(self, *, require_digest=False) -> "FileVersion":
+        """Return the current disk version, reusing an unchanged file fingerprint."""
+        return type(self)._capture(self.path, previous=self,
+                                   require_digest=require_digest)
 
     def is_current(self) -> bool:
         return self.state() is FileState.CURRENT
@@ -157,21 +160,17 @@ class FileVersion:
         """Return the current relationship to the captured version."""
         try:
             before = file_fingerprint(self.path)
-        except FileNotFoundError:
-            return FileState.MISSING
-        except OSError:
-            return FileState.UNAVAILABLE
+            if not stat_module.S_ISREG(before.mode):
+                return FileState.OVERWRITTEN
+            if self.fingerprint is not None:
+                if before == self.fingerprint:
+                    return FileState.CURRENT
+                if before.size != self.fingerprint.size:
+                    return FileState.OVERWRITTEN
+            if self.digest is None:
+                return FileState.OVERWRITTEN
 
-        if not _matches_kind(before, self.kind):
-            return FileState.OVERWRITTEN
-        if self.kind == "file" and self.fingerprint is not None and before == self.fingerprint:
-            return FileState.CURRENT
-        if self.digest is None:
-            return FileState.OVERWRITTEN
-
-        try:
-            digest_file = directory_digest if self.kind == "directory" else file_digest
-            digest = digest_file(self.path)
+            digest = file_digest(self.path)
             after = file_fingerprint(self.path)
         except FileNotFoundError:
             return FileState.MISSING

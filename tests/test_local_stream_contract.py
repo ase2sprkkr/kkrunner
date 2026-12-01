@@ -1,5 +1,10 @@
 """Direct local streams, cancellation and immutable declarations."""
 
+import kkrunner.client.file_session as file_session_module
+from kkrunner import FilePlan
+from tests._helpers import create_native_run_parts, prepare_native_submission, drive_native
+
+import asyncio
 import os
 import signal
 import sys
@@ -26,7 +31,7 @@ def test_local_stream_targets_are_independent(tmp_path, store_stdout, store_stde
     run = _run(ExecutionSpec(
         argv=(sys.executable, "-c",
               "import sys; print('from stdout'); print('from stderr', file=sys.stderr)"),
-        input_file=None, output_file=stdout, error_file=stderr, directory=str(tmp_path),
+        file_plan=FilePlan(input_file=None, output_file=stdout, error_file=stderr, directory=str(tmp_path)),
     ))
     observed = {"out": [], "err": []}
     run.add_output_listener(lambda data, kind: observed[kind].append(data))
@@ -44,7 +49,7 @@ def test_local_stream_targets_are_independent(tmp_path, store_stdout, store_stde
         assert stderr.closed
 
 
-def test_repeated_cancel_schedules_a_single_stop(tmp_path, monkeypatch):
+def test_concurrent_cancel_sends_a_single_stop(tmp_path, monkeypatch):
     calls = []
     killpg = os.killpg
 
@@ -56,17 +61,34 @@ def test_repeated_cancel_schedules_a_single_stop(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "killpg", observe)
     run = _run(ExecutionSpec(
         argv=(sys.executable, "-c", "import time; time.sleep(30)"),
-        directory=str(tmp_path), input_file=None, output_file=None,
+        file_plan=FilePlan(directory=str(tmp_path), input_file=None, output_file=None),
     ))
+    import asyncio
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    accepted = Event()
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    from tests.test_cancellation import _join_cancel
+
+    accepted, cancelling, release = Event(), Event(), Event()
+    original = run._binding.cancel
+
+    def cancel(*args, **kwargs):
+        cancelling.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(run._binding, "cancel", cancel)
+    with ThreadPoolExecutor(max_workers=3) as pool:
         future = pool.submit(run.run, on_submitted=lambda _: accepted.set())
         assert accepted.wait(5)
-        run.cancel()
-        run.cancel()
+        first = pool.submit(run.cancel)
+        try:
+            assert cancelling.wait(5)
+            second = _join_cancel(pool, run, monkeypatch)
+        finally:
+            release.set()
+        assert first.result(timeout=5) is second.result(timeout=5) is None
         future.result(timeout=5)
+        assert run.cancel() is None
     assert run.state is RunState.CANCELLED
     assert len(calls) == 1
     assert calls[0] > 0
@@ -89,7 +111,7 @@ def test_failed_output_pump_terminates_child_without_wrapper(tmp_path, monkeypat
     monkeypatch.setattr(OutputSink, "write", failing_write)
     run = _run(ExecutionSpec(
         argv=(sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"),
-        directory=str(tmp_path), input_file=None, output_file=None,
+        file_plan=FilePlan(directory=str(tmp_path), input_file=None, output_file=None),
     ))
     result = run.run()
     assert run.state is RunState.FAILED
@@ -104,18 +126,15 @@ def test_failed_output_pump_terminates_child_without_wrapper(tmp_path, monkeypat
 
 def test_missing_declared_output_fails_run_but_not_backend_job(tmp_path):
     spec = ExecutionSpec(
-        argv=(sys.executable, "-c", "print('ok')"), directory=str(tmp_path),
-        output_files=("missing.output",),
+        argv=(sys.executable, "-c", "print('ok')"),
+        file_plan=FilePlan(directory=str(tmp_path), output_files=("missing.output",)),
     )
     client = ExecutionClient(DirectBackend)
-    part_job, part_files = client.create_run_parts(spec)
-    part_files.prepare_submission()
-    part_job.configure_submission(part_files.prepare_job(), **part_files.observation())
-    try:
-        assert part_job.run().return_code == 0
-        assert part_job.state is RunState.FINISHED
-    finally:
-        part_files.close()
+    part_job, part_files = create_native_run_parts(client, spec)
+    request, _ = file_session_module.prepare_submission(part_files.target, part_files.files, part_job.execution.directory, spec=spec)
+    prepare_native_submission(part_job, request)
+    assert drive_native(part_job, request=request).return_code == 0
+    assert part_job.state is RunState.FINISHED
 
     run = client.create_run(spec, tracked=False)
     with pytest.raises(FileNotFoundError, match="Required output file is missing"):
@@ -123,23 +142,26 @@ def test_missing_declared_output_fails_run_but_not_backend_job(tmp_path):
     from kkrunner import RunFileState
     assert run.state is RunState.FINISHED
     assert run.file_state is RunFileState.FAILED
-    assert run.files.failed_artifacts
+    assert run.files.failed_files
     assert run.failure_phase is None
-    assert run.file_failure_phase.value == "artifacts"
+    assert run.file_failure_phase.value == "files"
 
 
 def test_local_direct_spec_retains_declared_paths_during_execution(tmp_path):
     spec = ExecutionSpec(
         argv=(sys.executable, "-c", "print('ready', flush=True)"),
-        directory=str(tmp_path), output_file=str(tmp_path / "stdout.txt"),
+        file_plan=FilePlan(
+        directory=str(tmp_path),
+        output_file=str(tmp_path / "stdout.txt"),
         error_file=str(tmp_path / "stderr.txt"),
+    ),
     )
     run = _run(spec)
     assert run.spec is spec
     assert run.run().return_code == 0
     assert run.spec is spec
-    assert run.spec.output_file == str(tmp_path / "stdout.txt")
-    assert run.spec.error_file == str(tmp_path / "stderr.txt")
+    assert run.spec.file_plan.output_file == str(tmp_path / "stdout.txt")
+    assert run.spec.file_plan.error_file == str(tmp_path / "stderr.txt")
     assert (tmp_path / "stdout.txt").read_text() == "ready\n"
 
 
@@ -150,7 +172,7 @@ def test_local_direct_mpi_resolution_does_not_replace_declaration(tmp_path):
         mpi=MpiSpec(required=True, launcher=(
             sys.executable, "-c", "import os,sys; os.execv(sys.argv[1], sys.argv[1:])",
         )),
-        directory=str(tmp_path), output_file=str(tmp_path / "output.txt"),
+        file_plan=FilePlan(directory=str(tmp_path), output_file=str(tmp_path / "output.txt")),
     )
     run = _run(spec)
     assert run.spec is spec
@@ -167,9 +189,41 @@ def test_named_direct_output_preserves_previous_hardlinked_artifact(tmp_path):
     os.link(path, alias)
     run = _run(ExecutionSpec(
         (sys.executable, "-c", "print('new output')"),
-        directory=tmp_path, output_file=path,
+        file_plan=FilePlan(directory=tmp_path, output_file=path),
     ))
     assert run.run().return_code == 0
     assert path.read_bytes() == b"new output\n"
     assert alias.read_bytes() == b"old output"
     assert not os.path.samefile(path, alias)
+
+
+def test_attached_direct_flushes_named_output_before_async_delivery(tmp_path):
+    path = tmp_path / "out"
+    delivered = bytearray()
+
+    class Sink:
+        async def write(self, data):
+            assert path.read_bytes() == bytes(delivered) + data
+            await asyncio.sleep(0)
+            delivered.extend(data)
+
+        def flush(self):
+            assert path.read_bytes() == bytes(delivered)
+
+    async def check():
+        import io
+
+        facts = await DirectBackend.stream(
+            {
+                "directory": str(tmp_path),
+                "argv": [sys.executable, "-c", "print('output')"],
+                "output_file": str(path),
+                "detached": False,
+            },
+            stdout=Sink(), stderr=io.BytesIO(), control=asyncio.StreamReader(),
+        )
+        assert facts["state"] == "finished", facts
+        assert facts["return_code"] == 0
+        assert bytes(delivered) == path.read_bytes() == b"output\n"
+
+    asyncio.run(check())

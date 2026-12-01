@@ -1,21 +1,26 @@
 """Backend outcome and client file delivery have independent lifecycles."""
 
+from kkrunner import FilePlan
+from kkrunner.files import OutputDeclarations
 import asyncio
 import subprocess
 
 import pytest
 
-from kkrunner import ExecutionSpec, Run, RunState
+from ._helpers import attached_file_fixture, collect_fixture, discover_fixture, file_fixture
+from ._helpers import native_run, save_snapshot
+
+from kkrunner import ExecutionSpec, RunState
 from kkrunner.backends import SupervisedBackend
-from kkrunner.backends.contracts import JobRef
-from kkrunner.client import ExecutionClient, StagingSpec
-from kkrunner.client.backend_execution import ManagedExecution
-from kkrunner.client.file_context import FileContext
-from kkrunner.client.file_session import FileSession
-from kkrunner.client.job import Job
+from kkrunner.execution import ExecutionStatus
+from kkrunner.client import ExecutionClient
+from kkrunner.files import FileMapping
+from kkrunner.client.backend_execution import ExecutionBinding
+from kkrunner.client.file_session import map_submission
 from kkrunner.targets import LocalTarget
-from kkrunner.files.manifest import FileEntry, FileManifest, FileSyncPolicy
+from kkrunner.files.manifest import FileEntry, FileManifest, FileMapping, FileSyncPolicy
 from kkrunner.runs.base import FailurePhase
+from kkrunner.runs.model import WorkingDirectory
 
 from .transfer_helpers import LoopbackFileTransfer
 
@@ -43,20 +48,20 @@ class _Transport(LoopbackFileTransfer):
             "error": "application failed" if self.backend_state == RunState.FAILED else None,
         }
 
-    async def call(self, operation, *args, **kwargs):
+    async def call_async(self, operation, *args, **kwargs):
         if operation.method == "status":
             if self.status_error is not None:
                 raise self.status_error
-            return self.facts()
-        return await super().call(operation, *args, **kwargs)
+            return [self.facts() for _ in args[0]]
+        return await super().call_async(operation, *args, **kwargs)
 
     async def follow(self, operation, identity, on_output, *, subscription=None, **options):
         object.__setattr__(self, "follow_calls", self.follow_calls + 1)
         if self.follow_error is not None:
             raise self.follow_error
         if self.status_error is not None:
-            from kkrunner.client.contracts import Operation
-            await self.call(Operation.for_backend(SupervisedBackend, "status"), identity)
+            from kkrunner.targets.contracts import Operation
+            await self.call_async(Operation.for_backend(SupervisedBackend, "status"), [identity])
         if subscription is None or subscription.enabled:
             on_output(b"streamed\n", "out")
         return self.facts()
@@ -64,13 +69,8 @@ class _Transport(LoopbackFileTransfer):
 
 def _session(tmp_path, transport, spec, *, files=None):
     client = ExecutionClient(SupervisedBackend, target=transport)
-    context = FileContext(
-        client.target, StagingSpec(local_root=tmp_path, remote_root=tmp_path,
-                            output_sync=FileSyncPolicy.CHANGED),
-    )
-    return client, FileSession(
-        context, spec, files=files, remote_directory=str(tmp_path),
-    )
+    return client, (WorkingDirectory(spec.file_plan.directory, tmp_path),
+                    file_fixture(client.target, files))
 
 
 def _run(tmp_path, state=RunState.FINISHED):
@@ -78,16 +78,18 @@ def _run(tmp_path, state=RunState.FINISHED):
     remote = tmp_path / "authoritative.out"
     remote.write_bytes(b"streamed\n")
     destination.write_bytes(b"old local output")
-    spec = ExecutionSpec(argv=(), output_file=destination, directory=tmp_path)
-    files = FileManifest(stdout=FileEntry(str(destination), str(remote))).initialize_availability()
+    spec = ExecutionSpec(argv=(), file_plan=FilePlan(output_file=destination, directory=tmp_path))
+    files = FileManifest(
+        outputs=OutputDeclarations(stdout=FileEntry(str(destination), str(remote), availability_state="pending")),
+        mapping=FileMapping(str(tmp_path), str(tmp_path)),
+    )
     transport = _Transport(state)
     client, session = _session(tmp_path, transport, spec, files=files)
-    execution = ManagedExecution(
-        client.backend, transport, ref=JobRef("kkrunner", "opaque-handle"),
-        status={"state": "running", "remote_id": "opaque-handle"},
+    execution = ExecutionBinding(
+        client.backend, transport,
     )
-    job = Job(execution, spec)
-    return Run(job, session, client=client), transport, destination
+    return native_run(execution, session, client=client, backend_id="opaque-handle",
+               initial_status=ExecutionStatus(RunState.RUNNING)), transport, destination
 
 
 def test_terminal_backend_state_triggers_file_synchronization(tmp_path):
@@ -103,13 +105,13 @@ def test_terminal_backend_state_triggers_file_synchronization(tmp_path):
     assert transport.follow_calls == 1
 
 
-def test_unknown_backend_state_preserves_existing_output_without_downloading(tmp_path):
+def test_unknown_backend_state_preserves_existing_output_without_downloading(tmp_path, monkeypatch):
     run, _, destination = _run(tmp_path, RunState.UNKNOWN)
 
-    async def fail_sync(*, required):
+    def fail_sync(*args, **kwargs):
         raise AssertionError("Unknown execution must not download results")
 
-    run._file_session._synchronize = fail_sync
+    monkeypatch.setattr(file_session_module, "_collect_remote_results", fail_sync)
     outcome = run.wait()
     assert outcome.output_file == str(destination)
     assert run.state == RunState.UNKNOWN
@@ -124,13 +126,13 @@ def test_unknown_backend_state_preserves_existing_output_without_downloading(tmp
         (RunState.CANCELLED, None),
     ],
 )
-def test_diagnostic_transfer_error_preserves_backend_outcome(tmp_path, state, expected_phase):
+def test_diagnostic_transfer_error_preserves_backend_outcome(tmp_path, state, expected_phase, monkeypatch):
     run, _, _ = _run(tmp_path, state)
 
-    async def unavailable(*, required):
+    def unavailable(*args, **kwargs):
         raise OSError("download unavailable")
 
-    run._file_session._synchronize = unavailable
+    monkeypatch.setattr(file_session_module, "_collect_remote_results", unavailable)
     from kkrunner import RunFileState
     with pytest.raises(OSError, match="download unavailable"):
         run.wait()
@@ -143,13 +145,15 @@ def test_diagnostic_transfer_error_preserves_backend_outcome(tmp_path, state, ex
 
 
 def test_file_finalization_owns_pending_artifact_failures(tmp_path):
-    from kkrunner.runs.base import RunStatus
+    from kkrunner.execution import ExecutionStatus
 
     run, _, destination = _run(tmp_path)
-    session = run._file_session
+    session = attached_file_fixture(run.execution.target, run.files)
     (tmp_path / "authoritative.out").unlink()
+    status = ExecutionStatus(RunState.FINISHED, return_code=0)
+    discover_fixture(session, status)
     with pytest.raises(FileNotFoundError, match="was not created"):
-        session.finalize(RunStatus(RunState.FINISHED, return_code=0))
+        collect_fixture(session, status)
     assert session.files.stdout.availability_state == "failed"
     assert destination.read_bytes() == b"old local output"
 
@@ -173,8 +177,7 @@ def test_lost_follow_with_confirmed_terminal_status_still_downloads_files(tmp_pa
         transport, "follow_error", subprocess.CalledProcessError(17, ("ssh",)),
     )
     assert run.wait().return_code == 0
-    assert run._job.state == RunState.FINISHED
-    assert isinstance(run._job.output_error, subprocess.CalledProcessError)
+    assert isinstance(run._output_error, subprocess.CalledProcessError)
     assert destination.read_bytes() == b"streamed\n"
     assert run.state == RunState.FINISHED
     assert run.failure_phase is None
@@ -206,7 +209,7 @@ def test_untracked_refresh_after_observation_loss_reports_pending_download(tmp_p
 @pytest.mark.parametrize("storage", ("local", "remote", "shared"))
 @pytest.mark.parametrize("phase", (FailurePhase.LAUNCH, FailurePhase.SUBMISSION))
 def test_no_execution_does_not_finalize_stale_outputs(tmp_path, storage, phase, monkeypatch):
-    from kkrunner.runs.base import RunStatus
+    from kkrunner.execution import ExecutionStatus
 
     local = tmp_path / "local"
     remote = tmp_path / "remote"
@@ -215,72 +218,87 @@ def test_no_execution_does_not_finalize_stale_outputs(tmp_path, storage, phase, 
     for path in (local / "out", local / "result.dat", remote / "out", remote / "result.dat"):
         path.write_text("not produced by this run")
     spec = ExecutionSpec(
-        argv=(), directory=local, output_file="out", output_files=("result.dat",),
+        argv=(),
+        file_plan=FilePlan(directory=local, output_file="out", output_files=("result.dat",)),
     )
     client = ExecutionClient(target=LocalTarget() if storage == "local" else _Transport())
-    context = FileContext(client.target, StagingSpec(
+    mapping = FileMapping(
         local_root=local, remote_root=remote, shared_filesystem=storage == "shared",
-    ))
-    files = asyncio.run(context.map_manifest(FileManifest.from_spec(spec))).initialize_availability()
-    session = FileSession(context, spec, files=files)
+    ).canonicalized(client.target)
+    directory = WorkingDirectory(spec.file_plan.directory)
+    files = FileManifest.from_plan(spec.file_plan, directory=directory.local)
+    directory, files = map_submission(client.target, files, directory, mapping)
+    session = file_fixture(client.target, files)
 
-    async def unexpected_transfer(*args, **kwargs):
+    def unexpected_transfer(*args, **kwargs):
         pytest.fail("A failed launch must not synchronize result files")
 
-    monkeypatch.setattr(session, "_synchronize", unexpected_transfer)
-    final = session.finalize(RunStatus(RunState.FAILED, return_code=127, failure_phase=phase))
+    from dataclasses import replace
+    from kkrunner import RunFileState
+    from kkrunner.runs import RunRecord
+    from kkrunner.runs.processing import collect_result_files
+
+    record = replace(RunRecord.new(directory=directory, target=client.target,
+                                   files=session.files),
+                     state=RunState.FAILED, return_code=127, failure_phase=phase,
+                     file_state=RunFileState.COLLECTING)
+    with pytest.raises(RuntimeError, match="confirmed uncaptured producer output"):
+        collect_fixture(session, record.observed_status())
+    monkeypatch.setattr(file_session_module, "validate_collection", unexpected_transfer)
+    fields, error = collect_result_files(record)
+    assert error is None
+    assert fields["file_state"] is RunFileState.DONE
+    final = fields["files"]
     assert final.captured_at is None
     assert not final.output_versions
-    assert not final.cache_versions
-    assert all(entry.availability_state == "skipped" for entry in final.artifacts)
+    assert not final.caches
+    assert all(entry.availability_state == "skipped" for entry in final.result_files)
     assert (local / "result.dat").read_text() == "not produced by this run"
 
 
 @pytest.mark.parametrize("observer", ["untracked", "tracked", "historical"])
 def test_publication_error_never_collects_and_marks_pending_artifacts(tmp_path, monkeypatch, observer):
     from kkrunner import MemoryRunStore, RunFileState, RunManager
-    from kkrunner.backends.contracts import JobStatus
+    from kkrunner.execution import ExecutionStatus
     from kkrunner.files import availability
-    from kkrunner.runs.base import RunStatus
+    from kkrunner.execution import ExecutionStatus
 
     destination = tmp_path / "out"
     destination.write_bytes(b"old local output")
-    spec = ExecutionSpec(argv=(), directory=tmp_path, output_file=destination)
+    spec = ExecutionSpec(argv=(), file_plan=FilePlan(directory=tmp_path, output_file=destination))
     client = ExecutionClient(SupervisedBackend)
-    files = FileManifest(stdout=FileEntry(str(destination))).initialize_availability()
-    session = FileSession(FileContext(client.target, spec.staging), spec, files=files)
-    execution = ManagedExecution(
-        client.backend, client.target, ref=JobRef("kkrunner", "opaque-handle"),
-        status={"state": "running", "remote_id": "opaque-handle"},
+    files = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(destination), availability_state="pending")))
+    session = WorkingDirectory(spec.file_plan.directory), file_fixture(client.target, files)
+    execution = ExecutionBinding(
+        client.backend, client.target,
     )
-    job = Job(execution, spec)
     manager = record = None
     if observer != "untracked":
         manager = RunManager(MemoryRunStore())
         record = manager.store.save(manager.new_record(
-            directory=tmp_path, target=client.target, backend=client.backend_config, files=files,
+            directory=tmp_path, target=client.target, backend=client.backend, files=files,
         ))
-        record = manager.transition(record, state=RunState.RUNNING, file_state=RunFileState.WAITING,
+        record = save_snapshot(record, state=RunState.RUNNING, file_state=RunFileState.WAITING,
                                     execution=record.execution.submitted("opaque-handle"))
 
     def unexpected(*args, **kwargs):
         pytest.fail("A failed publisher must not collect files")
 
     monkeypatch.setattr(availability, "local_manifest", unexpected)
-    status = JobStatus(RunState.FINISHED, return_code=0, file_error="publisher lost")
+    status = ExecutionStatus(RunState.FINISHED, return_code=0, file_error="publisher lost")
     if observer == "historical":
-        result = manager.update(record, RunStatus.from_job_status(status))
+        result = manager._apply_file_observation(record.update_native(status))
     else:
-        async def wait():
-            job._apply_status(status)
+        result = native_run(execution, session, client=client, manager=manager, record=record,
+                     backend_id="opaque-handle" if record is None else None,
+                     initial_status=ExecutionStatus(RunState.RUNNING))
+        job = result
 
-        async def acknowledge(record):
-            pass
+        def wait(**kwargs):
+            result._record_native(status)
 
-        monkeypatch.setattr(job, "wait_async", wait)
-        if manager is not None:
-            monkeypatch.setattr(manager, "_acknowledge_result_async", acknowledge)
-        result = Run(job, session, client=client, manager=manager, record=record)
+        monkeypatch.setattr(job, "_execute_native", wait)
+        monkeypatch.setattr(client, "acknowledge", lambda execution: False)
         with pytest.raises(OSError, match="publisher lost"):
             result.wait()
     assert result.state == RunState.FINISHED

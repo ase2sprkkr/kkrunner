@@ -22,18 +22,19 @@ save it with `output_file="run.out"`.
 ## Start a job and reconnect later
 
 ```python
-from kkrunner import submit
+from kkrunner import ExecutionSpec, FilePlan, Run
 
-job = submit(
-    ["sh", "-c", "echo started; sleep 120; echo done"],
+job = Run.create(
+    ExecutionSpec(["sh", "-c", "echo started; sleep 120; echo done"],
+                  file_plan=FilePlan(output_file="run.out")),
     backend="kkrunner",
-    output_file="run.out",
     tracked=True,
 )
+job.submit()
 print(job.id)
 ```
 
-`submit()` starts the job without waiting for it to finish. The `kkrunner`
+`job.submit()` starts the job without waiting for it to finish. The `kkrunner`
 backend keeps it running even after you exit Python. `tracked=True` saves
 its details so you can find it again by ID.
 
@@ -77,34 +78,34 @@ Use `output_files` for additional result files.
 Combine SSH with `backend="kkrunner"` for reconnectable remote jobs
 (requires KKRunner on the remote machine).
 
-## Run on a computing cluster with PSI/J
+## Run on a Slurm computing cluster
 
 ```python
 from kkrunner import run
 
-run(["echo", "Hello"], backend="psij", output_file="slurm.out")
+run(["echo", "Hello"], backend="slurm", output_file="slurm.out")
 ```
 
 This submits a job to Slurm and waits for its completion. As with other
-backends, you can use `submit()` instead, or add `target="user@cluster"`
-to submit remotely.
+backends, use `Run.create(...)` followed by `job.submit()` to start without
+waiting, or set `target="user@cluster"` to submit remotely.
 
 For example, to run an MPI application through the remote scheduler:
 
 ```python
-from kkrunner import submit
+from kkrunner import ExecutionSpec, FilePlan, Run
 
-job = submit(
-    "my_mpi_program",
+job = Run.create(
+    ExecutionSpec("my_mpi_program", mpi=8, file_plan=FilePlan(output_file="mpi.out")),
     target="user@cluster",
-    backend="psij",
-    mpi=8,
-    output_file="mpi.out",
+    backend="slurm",
 )
+job.submit()
 ```
 
-Scheduler execution requires KKRunner with the PSI/J extra and a configured
-scheduler on the execution host. See [installation](#installation).
+Native Slurm execution needs KKRunner and Slurm command-line tools on the execution host,
+not PSI/J. Use the optional `psij` backend for other schedulers through PSI/J's public API.
+See [installation](#installation).
 
 ## Keep a history of calculations
 
@@ -114,12 +115,13 @@ default, regardless of the backend.
 Organize calculations into projects:
 
 ```python
-from kkrunner import ProjectRepository, ProjectRunManager, run
+from kkrunner import ProjectRepository, RunManager, run
 
-project_id = ProjectRepository().create("My project").id
-manager = ProjectRunManager(project=project_id)
+projects = ProjectRepository()
+project_id = projects.create("My project").id
+manager = RunManager(project_repository=projects)
 
-run(["echo", "Hello"], tracked=manager, output_file="project.out")
+run(["echo", "Hello"], tracked=manager, project_id=project_id, output_file="project.out")
 ```
 
 Reuse the same project ID for later calculations, including from other
@@ -154,7 +156,8 @@ backends use the same Python API, locally or over SSH.
 | --- | --- |
 | `direct` (default) | Run a command directly, without a scheduler or supervisor. |
 | `kkrunner` | Run independent jobs that you can reconnect to, with a retained exit status. |
-| `psij` | Submit jobs to Slurm (the default) or another configured PSI/J executor. |
+| `slurm` | Native Slurm submission, cancellation, batched status and recovery. |
+| `psij` | Use any configured PSI/J executor through its public API. |
 
 For scheduler configuration, MPI launchers and recovery capabilities, see
 [execution backends](docs/backends.rst).
@@ -169,12 +172,12 @@ For example, run a calculation in a remote scratch directory and bring
 its results back to your local working directory:
 
 ```python
-from kkrunner import StagingSpec, run
+from kkrunner import FileMapping, run
 
 run(
     "my_program",
     target="user@cluster",
-    staging=StagingSpec(local_root=".", remote_root="/scratch/user/work"),
+    mapping=FileMapping(local_root=".", remote_root="/scratch/user/work"),
     input_files=["input.dat", "parameters/*.txt"],
     output_files="results/*.dat",
     cache_files="cache.bin",
@@ -217,8 +220,9 @@ These four properties describe different aspects of a job:
 - **Waiting:** `run()` executes and waits in your calling thread.
   `submit()` starts an independent (detached) execution without monitoring it.
   `wait()` explicitly observes and finalizes an accepted job. For attached
-  Direct execution use `run()`, or `await run.run_async()` in your own
-  asyncio loop. GUI applications can call `run()` in their own worker.
+  Direct execution use `run()`. GUI and asyncio applications can call it in
+  their own worker thread; use `Run.cancel()` in a requesting worker for
+  synchronous native cancellation and publication.
   A standalone detached Direct submission releases its live connection;
   the exit code is not recoverable through a later observation.
 - **Detachment:** the job keeps running when your Python session exits.
@@ -244,7 +248,7 @@ Python 3.9 or newer. Install from the KKRunner checkout in a virtual environment
 
 ```sh
 python -m pip install .
-# With scheduler support:
+# With optional PSI/J support:
 python -m pip install '.[psij]'
 ```
 
@@ -258,3 +262,7 @@ For repeated commands, [configure an execution client](docs/client.rst) once.
 For advanced lifecycle control, see the [Python quickstart](docs/quickstart.rst).
 
 [Development and tests](docs/development.rst) · [Architecture](docs/architecture.md) · [MIT license](LICENCE)
+
+### Application file ownership
+
+A run owns its execution I/O handles, not the application's working directory or files. Keep those paths available while execution, collection, or later result access may require them. Use application-side context managers or result ownership for temporary workspaces. Detached or uncertain executions require a workspace that survives the client. Closing a Run never deletes application files.

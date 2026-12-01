@@ -4,50 +4,74 @@ The client sends only these function definitions, not this module's imports.
 The remote interpreter requires Python's standard library but not KKRunner.
 """
 
-from kkrunner.support.decorators import portable
+from kkrunner.support.decorators import depends_on, portable
+from kkrunner.targets.contracts import invoke_sync
 
 
 @portable
-def _json_call(function):
-    """Target bootstrap for a completed JSON call; stdout is protocol-only."""
-    import asyncio
-    import inspect
+@depends_on(invoke_sync)
+def _json_reply(raw, function=None, *, namespace=None):
+    """Invoke one synchronous JSON operation, optionally installing pooled definitions."""
     import json
     import sys
     from contextlib import redirect_stdout
 
-    payload = json.loads(sys.stdin.buffer.read())
-    try:
-        with redirect_stdout(sys.stderr):
-            result = function(*payload["args"], **payload["kwargs"])
-            if inspect.isawaitable(result):
-                result = asyncio.run(result)
-        encoded = json.dumps({"version": 1, "result": result}, allow_nan=False)
-    except Exception as exc:
-        encoded = json.dumps({"version": 1, "error": {
-            "type": type(exc).__name__, "message": str(exc),
-            "submission_started": getattr(exc, "submission_started", None),
-            "errno": getattr(exc, "errno", None),
-        }}, allow_nan=False)
-    sys.stdout.write(encoded)
+    payload = json.loads(raw)
+    with redirect_stdout(sys.stderr):
+        # A partial installation invalidates the interpreter, not the operation.
+        if namespace is not None:
+            for name, source in payload["definitions"]:
+                if not name.startswith("_kkrunner_"):
+                    raise ValueError("Invalid portable function identity")
+                exec(source, namespace, namespace)
+            function = namespace[payload["function"]]
+        try:
+            result = invoke_sync(function, *payload["args"], **payload["kwargs"])
+            return json.dumps({"version": 1, "result": result}, allow_nan=False, separators=(",", ":"))
+        except Exception as exc:
+            error = {
+                "type": type(exc).__name__, "message": str(exc),
+                "submission_started": getattr(exc, "submission_started", None),
+                "errno": getattr(exc, "errno", None),
+            }
+            return json.dumps({"version": 1, "error": error}, separators=(",", ":"))
 
 
 @portable
-def _stream_call(function):
-    """Target bootstrap leaving standard streams available to the operation."""
-    import asyncio
-    import inspect
-    import json
+@depends_on(_json_reply)
+def _json_call(function):
+    """Target bootstrap for a completed JSON call; stdout is protocol-only."""
     import sys
 
-    payload = json.loads(sys.argv[1])
-    result = function(*payload["args"], **payload["kwargs"])
-    if inspect.isawaitable(result):
-        result = asyncio.run(result)
+    sys.stdout.write(_json_reply(sys.stdin.buffer.read(), function))
 
 
 @portable
-def _framed_call(function, protocol_factory, mode):
+@depends_on(invoke_sync)
+def _stream_call(function, direction):
+    """Call a function with a binary stream, independently of its meaning.
+
+    The first line is the ordinary JSON argument payload. For input calls,
+    the remaining stdin is the binary stream and stdout is the JSON result.
+    Output calls write binary data to stdout and must return None.
+    """
+    import json
+    import sys
+    from contextlib import redirect_stdout
+
+    payload = json.loads(sys.stdin.buffer.readline())
+    output = sys.stdout
+    stream = sys.stdin.buffer if direction == "input" else output.buffer
+    with redirect_stdout(sys.stderr):
+        result = invoke_sync(function, *payload["args"], stream=stream, **payload["kwargs"])
+    if direction == "input":
+        json.dump(result, output, allow_nan=False)
+    elif result is not None:
+        raise TypeError("An output-stream operation must return None")
+
+
+@portable
+def _framed_call(function, protocol_factory, submitting):
     """Portable invocation carrying accepted identity, output and backend status."""
     import asyncio
     import json
@@ -100,8 +124,7 @@ def _framed_call(function, protocol_factory, mode):
         async def started(facts):
             await write(protocol.encode("started", facts))
 
-        # The transport owns stdin in both modes. The direct operation
-        # consumes control messages; a passive observer only watches EOF.
+        # Both execution and observation receive the transport control channel.
         control = asyncio.StreamReader()
         pipe = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
         try:
@@ -113,34 +136,12 @@ def _framed_call(function, protocol_factory, mode):
             os.set_blocking(descriptor, blocking)
             raise
 
-        async def invoke():
-            options = dict(payload["kwargs"], stdout=Sink("out"), stderr=Sink("err"))
-            if mode in ("execute", "submit"):
-                options["started"] = started
-            if mode != "follow":
-                options["control"] = control
-            return await function(*payload["args"], **options)
-
         try:
             await write(protocol.magic)
-            if mode == "follow":
-                running = asyncio.create_task(invoke())
-                disconnected = asyncio.create_task(control.read(1))
-                try:
-                    done, _ = await asyncio.wait(
-                        (running, disconnected), return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    if running not in done:
-                        if disconnected.result():
-                            raise ValueError("Observation-only call received unexpected input")
-                        return
-                    facts = running.result()
-                finally:
-                    for task in (running, disconnected):
-                        task.cancel()
-                    await asyncio.gather(running, disconnected, return_exceptions=True)
-            else:
-                facts = await invoke()
+            options = dict(payload["kwargs"], stdout=Sink("out"), stderr=Sink("err"), control=control)
+            if submitting:
+                options["started"] = started
+            facts = await function(*payload["args"], **options)
             await write(protocol.encode("terminal", facts))
         finally:
             transport.close()

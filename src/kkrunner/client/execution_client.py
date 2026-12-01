@@ -2,32 +2,15 @@
 
 from __future__ import annotations
 
-from subprocess import SubprocessError
-
 from kkrunner.backends import configured_backend
 from kkrunner.backends.config import BackendConfig
-from kkrunner.backends.contracts import BackendCapability, JobRef, decode_job_status
-from kkrunner.client.backend_execution import bind_execution
-from kkrunner.client.contracts import Operation
-from kkrunner.client.file_context import FileContext
-from kkrunner.client.file_session import FileSession
-from kkrunner.client.job import Job
-from kkrunner.client.staging import StagingSpec
-from kkrunner.runs.base import RunState, RunStatus
-from kkrunner.support.async_utils import run_coro_sync as _run_sync
-
-
-def normalize_config(target, backend):
-    """Normalize a stored client configuration before reconstruction or pooling."""
-    from kkrunner.targets import require_persistable_target, target_from_dict
-    if isinstance(target, dict):
-        target = target_from_dict(target)
-    if isinstance(backend, dict):
-        backend = BackendConfig(**backend)
-    require_persistable_target(target)
-    if not target.available or not backend.available:
-        raise ValueError("Unsupported backend or transport; only local history is available")
-    return target, backend
+from kkrunner.backends.contracts import decode_job_status
+from kkrunner.client.backend_execution import (
+    cancel_native, query_native_status,
+    require_submission_recovery,
+)
+from kkrunner.targets.contracts import Operation
+from kkrunner.files.manifest import FileMapping, FileSyncPolicy
 
 
 class ExecutionClient:
@@ -38,11 +21,12 @@ class ExecutionClient:
     """
 
     def __init__(self, backend=None, *, target=None, backend_options=None):
-        from kkrunner.targets import LocalTarget, SshTarget
         self.backend = configured_backend(backend, options=backend_options)
         if target is None:
+            from kkrunner.targets import LocalTarget
             target = LocalTarget()
         elif isinstance(target, str):
+            from kkrunner.targets import SshTarget
             target = SshTarget(target)
         self.target = target
         if not self.target.available:
@@ -50,267 +34,189 @@ class ExecutionClient:
 
     def create_run(
         self, spec, *, tracked=False, detached=None, process_result=None,
-        callback=None, output_listener=None, owned_resources=None, preprocess=None,
-        metadata=None, processing_required=None, run_id=None,
+        callback=None, output_listener=None, preprocess=None,
+        metadata=None, processing_required=None, run_id=None, project_id=None,
     ):
         """Create an unstarted Run using this configured client."""
-        from kkrunner.runs.run import Run
+        from uuid import uuid4
 
-        return Run._create(
-            self, spec,
-            tracked=tracked, detached=detached, process_result=process_result,
-            callback=callback, output_listener=output_listener, owned_resources=owned_resources,
-            preprocess=preprocess, metadata=metadata, processing_required=processing_required,
-            run_id=run_id,
+        from kkrunner.client.execution_request import require_named_files
+        from kkrunner.files.manifest import FileManifest
+        from kkrunner.runs.base import ExecutionSpec
+        from kkrunner.runs.manager import RunManager
+        from kkrunner.runs.model import WorkingDirectory
+        from kkrunner.runs.records import RunRecord
+        from kkrunner.runs.run import Run
+        from kkrunner.targets import require_persistable_target
+
+        if not isinstance(spec, ExecutionSpec):
+            spec = ExecutionSpec(spec)
+
+        if isinstance(tracked, RunManager):
+            manager = tracked
+        elif tracked is True:
+            manager = RunManager.get_default()
+        elif tracked is False:
+            manager = None
+        else:
+            raise TypeError("tracked must be bool or a RunManager")
+
+        if detached is None:
+            detached = self.default_detached
+        if type(detached) is not bool:
+            raise TypeError("detached must be None or bool")
+        if (detached != self.default_detached
+                and not self.backend.implementation.flexible_detachment):
+            raise ValueError("Detached policy is fixed by the selected backend")
+
+        if manager is not None:
+            if manager.store is None:
+                raise ValueError("A tracked Run requires a RunManager with a store")
+            require_persistable_target(self.target)
+        elif project_id is not None:
+            raise ValueError("Project membership requires a tracked Run")
+        if processing_required is False and process_result is not None:
+            raise ValueError("A result callback requires processing_required=True")
+
+        submission_key = uuid4().hex if manager is not None else None
+        from kkrunner.client.backend_execution import ExecutionBinding
+
+        plan = spec.file_plan
+        directory = WorkingDirectory(plan.directory)
+        files = FileManifest.from_plan(plan, directory=directory.local)
+        if not self.target.is_local:
+            require_named_files(plan, files, message="Remote execution requires named files")
+        mapping = plan.mapping.canonicalized(self.target)
+        execution = ExecutionBinding(self.backend, self.target)
+        record = RunRecord.new(
+            files=files, metadata=metadata,
+            processing_required=process_result is not None if processing_required is None else processing_required,
+            directory=directory, target=self.target, backend=self.backend,
+            run_id=run_id, project_id=project_id, submission_key=submission_key,
+            detached=detached,
+        )
+        return Run(
+            execution, client=self, manager=manager, record=record, spec=spec,
+            submission_mapping=mapping,
+            process_result=process_result, callback=callback,
+            preprocess=preprocess,
+            output_listener=output_listener,
         )
 
     def run(
         self, argv, *, directory=".", input_file=None, output_file=None,
         stdin=None, error_file=None, input_files=(), output_files=(), cache_files=(),
-        mpi_argv=None, mpi=None, staging=None, mpi_uses_stdin=True,
-        tracked=False, detached=None, process_result=None, output_listener=None,
+        mpi_argv=None, mpi=None, mapping=FileMapping(),
+        input_sync=FileSyncPolicy.CHANGED, output_sync=FileSyncPolicy.CHANGED, mpi_uses_stdin=True,
+        tracked=False, detached=None, project_id=None, process_result=None, output_listener=None,
     ):
         """Run a command and wait; Direct attached displays unredirected output."""
-        runner = self._command_run(
-            argv, directory=directory, input_file=input_file, output_file=output_file,
-            stdin=stdin, error_file=error_file, input_files=input_files,
-            output_files=output_files, cache_files=cache_files, mpi_argv=mpi_argv,
-            mpi=mpi, staging=staging, mpi_uses_stdin=mpi_uses_stdin,
-            tracked=tracked, detached=detached, process_result=process_result,
-            output_listener=output_listener,
-        )
-        if runner.record is None and BackendCapability.ACKNOWLEDGE in self.backend.supports:
-            return _run_sync(self._run_one_shot(runner))
-        return runner.run()
-
-    async def _run_one_shot(self, runner):
-        """Consume the receipt when the convenience call returns only a result."""
-        from kkrunner.runs.files import receipt_ready_to_acknowledge
-
-        try:
-            return await runner.run_async()
-        finally:
-            if runner.backend_id is not None and receipt_ready_to_acknowledge(runner):
-                try:
-                    await self._acknowledge_outcome(runner.backend_id)
-                except (OSError, SubprocessError, RuntimeError, ValueError):
-                    pass
-
-    def submit(
-        self, argv, *, directory=".", input_file=None, output_file=None,
-        stdin=None, error_file=None, input_files=(), output_files=(), cache_files=(),
-        mpi_argv=None, mpi=None, staging=None, mpi_uses_stdin=True,
-        tracked=False, detached=None, process_result=None, output_listener=None,
-    ):
-        """Submit a command and return its Run; managed output requires a listener."""
-        runner = self._command_run(
-            argv, directory=directory, input_file=input_file, output_file=output_file,
-            stdin=stdin, error_file=error_file, input_files=input_files,
-            output_files=output_files, cache_files=cache_files, mpi_argv=mpi_argv,
-            mpi=mpi, staging=staging, mpi_uses_stdin=mpi_uses_stdin,
-            tracked=tracked, detached=detached, process_result=process_result,
-            output_listener=output_listener,
-        )
-        runner.submit()
-        return runner
-
-    def _command_run(
-        self, argv, *, directory, input_file, output_file, stdin, error_file,
-        input_files, output_files, cache_files, mpi_argv, mpi, staging,
-        mpi_uses_stdin, tracked, detached, process_result, output_listener,
-    ):
         import sys
 
+        from kkrunner.files.plan import FilePlan
         from kkrunner.runs.base import ExecutionSpec
 
-        spec = ExecutionSpec(
-            argv, directory=directory, input_file=input_file, output_file=output_file,
+        plan = FilePlan(
+            directory=directory, input_file=input_file, output_file=output_file,
             stdin=stdin, error_file=error_file, input_files=input_files,
-            output_files=output_files, cache_files=cache_files, mpi_argv=mpi_argv,
-            mpi=mpi, staging=StagingSpec() if staging is None else staging, mpi_uses_stdin=mpi_uses_stdin,
+            output_files=output_files, cache_files=cache_files,
+            mapping=mapping, input_sync=input_sync, output_sync=output_sync,
         )
+        spec = ExecutionSpec(argv, file_plan=plan, mpi_argv=mpi_argv,
+                             mpi=mpi, mpi_uses_stdin=mpi_uses_stdin)
         # Managed jobs and detached Direct do not implicitly subscribe to
         # files. Only a native attached Direct session has console streams.
-        effective_detached = self.backend.default_detached if detached is None else detached
-        if (output_listener is None and self.backend.execution_mode == "direct"
-                and not effective_detached and (spec.output_file is None or spec.error_file is None)):
+        effective_detached = self.backend.implementation.default_detached if detached is None else detached
+        if (output_listener is None and self.backend.name == "direct"
+                and not effective_detached and (plan.output_file is None or plan.error_file is None)):
             def output_listener(text, kind):
-                if kind == "out" and spec.output_file is None:
+                if kind == "out" and plan.output_file is None:
                     sys.stdout.write(text)
                     sys.stdout.flush()
-                elif kind == "err" and spec.error_file is None:
+                elif kind == "err" and plan.error_file is None:
                     sys.stderr.write(text)
                     sys.stderr.flush()
 
         return self.create_run(
-            spec, tracked=tracked, detached=detached,
+            spec, tracked=tracked, detached=detached, project_id=project_id,
             process_result=process_result, output_listener=output_listener,
-        )
+        ).run()
 
     @classmethod
     def from_config(cls, target, backend):
         """Reconstruct a client from supported stored connection/backend data."""
-        target, backend = normalize_config(target, backend)
-        return cls(backend.create(), target=target)
-
-    @property
-    def backend_config(self):
-        return BackendConfig(self.backend.name, self.backend.options)
+        from kkrunner.targets import require_persistable_target, target_from_dict
+        if isinstance(target, dict):
+            target = target_from_dict(target)
+        if isinstance(backend, dict):
+            backend = BackendConfig(**backend)
+        require_persistable_target(target)
+        if not target.available or not backend.available:
+            raise ValueError("Unsupported backend or transport; only local history is available")
+        return cls(backend, target=target)
 
     @property
     def default_detached(self):
-        return self.backend.default_detached
-
-    async def _invoke(self, name, *args, **kwargs):
-        operation = Operation.for_backend(type(self.backend), name)
-        return await self.target.call(operation, *args, **kwargs)
+        return self.backend.implementation.default_detached
 
     def _validate_execution(self, execution):
-        if execution.target != self.target or execution.backend != self.backend_config:
+        if (execution.target != self.target
+                or execution.backend != self.backend):
             raise ValueError("Run belongs to a different transport or backend")
 
-    def submission_directory(self, spec):
-        """Preview the file service's target mapping without contacting the target."""
-        return FileContext(self.target, spec.staging).preview_path(spec.directory)
-
-    def acknowledge_submission(self, run):
-        return _run_sync(self.acknowledge_submission_async(run))
-
-    async def acknowledge_submission_async(self, run):
-        """Release the submission receipt after the manager persisted acceptance."""
-        if BackendCapability.ACKNOWLEDGE not in self.backend.supports:
+    def _can_acknowledge(self, execution, operation, identity):
+        if not hasattr(self.backend.implementation, operation):
             return False
-        self._validate_execution(run.execution)
-        key = run.execution.submission_key or run.id
-        return (await self._invoke("acknowledge_submission", key))["acknowledged"]
+        self._validate_execution(execution)
+        return identity is not None
 
-    def acknowledge(self, run):
-        return _run_sync(self.acknowledge_async(run))
-
-    async def acknowledge_async(self, run):
-        """Release a delivered receipt after the manager persisted completion."""
-        if BackendCapability.ACKNOWLEDGE not in self.backend.supports:
+    def _acknowledge(self, execution, operation, identity):
+        if not self._can_acknowledge(execution, operation, identity):
             return False
-        self._validate_execution(run.execution)
-        return await self._acknowledge_outcome(run.execution.backend_id)
+        return self.target.call(Operation.for_backend(self.backend.implementation, operation), identity)
 
-    async def _acknowledge_outcome(self, backend_id):
-        if backend_id is None:
-            return False
-        return (await self._invoke("acknowledge", backend_id))["acknowledged"]
+    def acknowledge_submission(self, execution):
+        """Release the receipt identified by the original execution metadata."""
+        return self._acknowledge(execution, "acknowledge_submission", execution.submission_key)
 
-    def status(self, *runs):
-        return _run_sync(self.status_async(*runs))
+    def acknowledge(self, execution):
+        """Release a delivered receipt for an accepted native execution."""
+        return self._acknowledge(execution, "acknowledge", execution.backend_id)
 
-    async def status_async(self, *runs):
-        """Query each native job; a failed connection leaves only that observation unknown."""
-        if BackendCapability.STATUS not in self.backend.supports:
-            from kkrunner.backends.contracts import UnsupportedCapability
-            raise UnsupportedCapability("This backend has no independent status query")
-        for run in runs:
-            self._validate_execution(run.execution)
-            if not run.execution.backend_id:
+    def status(self, *executions):
+        """Query each distinct native job once, returning facts in caller order."""
+        for execution in executions:
+            self._validate_execution(execution)
+            if not execution.backend_id:
                 raise ValueError("Run lacks a backend identity")
+        identities = [execution.backend_id for execution in executions]
+        unique = list(dict.fromkeys(identities))
+        replies = query_native_status(self.backend.implementation, self.target, unique)
+        observed = dict(zip(unique, map(decode_job_status, replies)))
+        return tuple(observed[identity] for identity in identities)
 
-        result = []
-        for run in runs:
-            token = run.execution.backend_id
-            try:
-                facts = await self._invoke("status", token)
-            except (OSError, SubprocessError) as exc:
-                result.append(RunStatus(
-                    RunState.UNKNOWN, backend_id=token,
-                    message=f"Cannot query execution status: {exc}",
-                ))
-            else:
-                result.append(RunStatus.from_job_status(decode_job_status(facts), backend_id=token))
-        return tuple(result)
+    def cancel(self, execution):
+        """Cancel an accepted execution and return the native facts."""
+        self._validate_execution(execution)
+        return cancel_native(self.backend, self.target, execution.backend_id)
 
-    def cancel(self, attachment):
-        return _run_sync(self.cancel_async(attachment))
-
-    async def cancel_async(self, attachment):
-        """Cancel an accepted job using its persisted native reference.
-
-        Return backend facts, not a synthetic terminal cancellation status.
-        """
+    def recover_submission(self, execution, *, submitted_at=None):
+        """Return the recovered receipt, None if not found, or raise UnsupportedCapability."""
         from kkrunner.backends.contracts import UnsupportedCapability
-        if BackendCapability.CANCEL not in self.backend.supports:
-            raise UnsupportedCapability("Backend does not support cancellation after restart")
-        self._validate_execution(attachment.execution)
-        native_id = attachment.execution.backend_id
-        if native_id is None:
-            raise ValueError("Run has no native execution identity")
 
-        try:
-            reply = await self._invoke("cancel", native_id)
-        except NotImplementedError as exc:
-            raise UnsupportedCapability(f"This backend cannot cancel this run: {exc}") from exc
-        return RunStatus.from_job_status(
-            decode_job_status(reply), backend_id=native_id,
-        )
-
-    def recover_submission(self, submission_key, execution, *, submitted_at=None):
-        return _run_sync(self.recover_submission_async(submission_key, execution, submitted_at=submitted_at))
-
-    async def recover_submission_async(self, submission_key, execution, *, submitted_at=None):
-        """Recover a native job reference using its original execution metadata."""
-        from kkrunner.backends.contracts import RecoveryResult
-
-        if BackendCapability.RECOVER not in self.backend.supports:
-            return RecoveryResult.unsupported("The selected backend has no submission recovery")
         self._validate_execution(execution)
-        directory = await self.target.resolve_path(execution.directory.target)
-        state = await self._invoke(
-            "recover", submission_key,
-            {"backend": self.backend.name, "backend_options": dict(self.backend.options), "directory": directory},
-            submitted_at=submitted_at,
-        )
-        if state is None:
-            return RecoveryResult.indeterminate("Remote submission receipt was not found")
-        if state.get("unsupported"):
-            return RecoveryResult.unsupported(state.get("error"))
-        remote_id = state.get("remote_id")
-        if not remote_id:
-            raise RuntimeError("Recovered submission has no remote_id")
-        return RecoveryResult.found(
-            JobRef(self.backend.name, str(remote_id)), directory=state.get("directory") or directory,
-            output_file=state.get("output_file"), error_file=state.get("error_file"),
-        )
-
-    def file_session(self, spec):
-        return FileSession(FileContext(self.target, spec.staging), spec,
-                           allow_live_streams=self.backend.execution_mode == "direct")
-
-    def create_run_parts(self, spec, *, submission_key=None):
-        spec.require_complete()
-        files = self.file_session(spec)
-        execution = bind_execution(
-            self.backend, self.target, local_io=files.local_call_io,
-            submission_key=submission_key,
-        )
-        return Job(execution, spec), files
-
-    async def open_run_parts_async(self, attachment, *, output_listener=None):
-        """Open an existing execution for observation."""
-        if BackendCapability.REATTACH not in self.backend.supports:
-            from kkrunner.backends.contracts import UnsupportedCapability
-            raise UnsupportedCapability("The selected backend does not support reattachment")
-        execution = attachment.execution
-        self._validate_execution(execution)
-        if execution.backend_id is None:
-            raise ValueError("Run lacks a backend identity")
-        facts = await self._invoke("status", execution.backend_id)
-        files = FileSession.from_attachment(self.target, attachment)
+        require_submission_recovery(self.backend, execution.submission_key)
         try:
-            binding = bind_execution(
-                self.backend, self.target, ref=JobRef(self.backend.name, execution.backend_id), status=facts,
+            state = self.target.call(
+                Operation.for_backend(self.backend.implementation, "recover"),
+                execution.submission_key, dict(self.backend.options),
+                submitted_at=submitted_at,
             )
-            job = Job(binding, files.spec, output_listener=output_listener)
-            return job, files
-        except BaseException:
-            files.close()
-            raise
-
-    def open_run_parts(self, attachment, *, output_listener=None):
-        return _run_sync(self.open_run_parts_async(attachment, output_listener=output_listener))
+        except NotImplementedError as exc:
+            raise UnsupportedCapability(str(exc)) from exc
+        if state is None:
+            return None
+        remote_id = state.get("remote_id")
+        if not isinstance(remote_id, str) or not remote_id:
+            raise RuntimeError("Recovered submission has no valid remote_id")
+        return state

@@ -1,16 +1,23 @@
 """Execution status projection and observable client postprocessing."""
 
+from kkrunner import FilePlan
+from kkrunner.files import OutputDeclarations
+from ._helpers import use_test_client
+
 import sys
 from threading import Event
 
 import pytest
 
+from ._helpers import save_snapshot
+
+from kkrunner.files.availability import capture_result_files
 from kkrunner import RunFileState
 from kkrunner import ExecutionSpec, RunState, RunStore
 from kkrunner.backends import DirectBackend, SupervisedBackend
 from kkrunner.client import ExecutionClient, SshTarget
-from kkrunner.runs import FailurePhase, RunStatus
-from kkrunner.client.pool import ClientPool
+from kkrunner.runs import FailurePhase
+from kkrunner.execution import ExecutionStatus
 from kkrunner.runs.run import Run
 from kkrunner.runs.manager import RunManager
 
@@ -24,17 +31,16 @@ class _Executor(ExecutionClient):
         self.status_value = status
         self.failure_phase = failure_phase
 
-    async def acknowledge_async(self, record):
+    def acknowledge(self, record):
         # This suite verifies state projection, not remote receipt transport.
         return None
 
-    async def acknowledge_submission_async(self, record):
+    def acknowledge_submission(self, execution):
         return None
 
-    async def status_async(self, *runs):
+    def status(self, *runs):
         return tuple(
-            RunStatus(
-                backend_id=run.execution.backend_id,
+            ExecutionStatus(
                 state=self.status_value,
                 return_code=(0 if self.status_value == RunState.FINISHED else
                              1 if self.status_value in (RunState.FAILED, RunState.CANCELLED) else None),
@@ -45,17 +51,17 @@ class _Executor(ExecutionClient):
 
 
 def _record(tmp_path, executor, state=RunState.RUNNING):
-    manager = RunManager(RunStore(tmp_path / "runs"), client_pool=ClientPool())
-    manager.register_client(executor)
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    use_test_client(manager, executor)
     record = manager.store.save(manager.new_record(
         directory=str(tmp_path),
         target=executor.target,
-        backend=executor.backend_config,
+        backend=executor.backend,
         remote_directory="/remote/job" if not executor.target.is_local else None,
         metadata={"test": {"task": "DOS"}},
         processing_required=True,
     ))
-    record = manager.transition(
+    record = save_snapshot(
         record, state=state, execution=record.execution.submitted("job-1"),
     )
     return manager, record
@@ -92,7 +98,10 @@ def test_postprocessing_is_observable_until_processor_finishes(tmp_path):
         return outcome
 
     run = ExecutionClient(DirectBackend).create_run(
-        ExecutionSpec((sys.executable, "-c", "print('complete')"), directory=str(tmp_path)), tracked=False,
+        ExecutionSpec(
+            (sys.executable, "-c", "print('complete')"),
+            file_plan=FilePlan(directory=str(tmp_path)),
+        ), tracked=False,
         process_result=process,
     )
     from concurrent.futures import ThreadPoolExecutor
@@ -110,26 +119,22 @@ def test_postprocessing_is_observable_until_processor_finishes(tmp_path):
 
 def test_failed_wait_keeps_original_error_when_backend_status_is_unavailable(tmp_path, monkeypatch):
     run = ExecutionClient(DirectBackend).create_run(
-        ExecutionSpec((sys.executable, "-c", "pass"), directory=str(tmp_path)), tracked=False,
+        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=str(tmp_path))), tracked=False,
     )
 
-    async def fail_wait():
+    def fail_run(*, on_submitted=None, **kwargs):
+        from kkrunner.execution import ExecutionStatus
+        run._record_native(ExecutionStatus(RunState.RUNNING))
+        on_submitted()
+        run._observation_lost("original execution failure")
         raise ValueError("original execution failure")
-
-    async def fail_run(*, on_submitted=None):
-        from kkrunner.backends.contracts import JobStatus
-        run._job._apply_status(JobStatus(RunState.RUNNING))
-        await on_submitted()
-        run._job._observation_lost("original execution failure")
-        await fail_wait()
-    monkeypatch.setattr(run._job, "run_async", fail_run)
+    monkeypatch.setattr(run, "_execute_native", fail_run)
     with pytest.raises(ValueError, match="original execution failure"):
         run.run()
     assert run.state == RunState.UNKNOWN
     assert run.failure_phase is None
     assert run.failure_message == "original execution failure"
-    with pytest.raises(ValueError, match="original execution failure"):
-        run.wait()
+    assert str(run.exception) == "original execution failure"
 
 
 def test_manager_refresh_owns_remote_transfer_boundary(tmp_path):
@@ -137,13 +142,13 @@ def test_manager_refresh_owns_remote_transfer_boundary(tmp_path):
     manager, record = _record(tmp_path, executor)
     (refreshed,) = manager.refresh((record,))
     assert refreshed.state == RunState.FINISHED
-    assert refreshed.file_state == RunFileState.COLLECTING
+    assert refreshed.file_state == RunFileState.DISCOVERING
     assert refreshed.return_code == 0
     assert refreshed in manager.store.runs(active=True)
 
 
 @pytest.mark.parametrize("phase,expected_state", (
-    (FailurePhase.EXECUTION, RunFileState.COLLECTING),
+    (FailurePhase.EXECUTION, RunFileState.DISCOVERING),
     (FailurePhase.PREPROCESSING, RunFileState.DONE),
     (FailurePhase.SUBMISSION, RunFileState.DONE),
     (FailurePhase.LAUNCH, RunFileState.DONE),
@@ -162,37 +167,39 @@ def test_cancelled_remote_job_keeps_transfer_reservation(tmp_path):
     manager, record = _record(tmp_path, executor)
     (refreshed,) = manager.refresh((record,))
     assert refreshed.state == RunState.CANCELLED
-    assert refreshed.file_state == RunFileState.COLLECTING
+    assert refreshed.file_state == RunFileState.DISCOVERING
     assert refreshed in manager.store.runs(active=True)
 
 
 @pytest.mark.parametrize("transfer_error", [None, OSError("remote stream unavailable")])
 def test_direct_remote_cancellation_preserves_confirmed_outcome(tmp_path, monkeypatch, transfer_error):
-    from kkrunner.client.file_access import FileAccess
+    from kkrunner.client.file_session import FileSession
 
     executor = _Executor(RunState.FINISHED, remote=True, backend=DirectBackend)
     manager, record = _record(tmp_path, executor)
     calls = []
 
-    async def cancel(attachment):
-        return RunStatus(RunState.CANCELLED, backend_id=attachment.execution.backend_id)
+    async def cancel(execution):
+        return ExecutionStatus(RunState.CANCELLED)
     monkeypatch.setattr(executor, "cancel_async", cancel)
 
-    async def collect(access, current, status, *, on_resolved=None):
-        assert access.target == record.execution.target
-        assert current.id == record.id
+    async def collect(session, status, **kwargs):
+        assert session.context.target == record.execution.target
         assert status.state == RunState.CANCELLED
-        assert manager.store.get(record.id).state == RunState.CANCELLED
+        current = manager.store.get(record.id)
+        assert current.state == RunState.CANCELLED
+        assert current.file_state == RunFileState.COLLECTING
         calls.append(current.id)
-        from kkrunner.files.availability import capture_result_files
-        files = current.files if transfer_error is not None else capture_result_files(current.files, require_outputs=False)
-        return files, transfer_error
+        if transfer_error is not None:
+            raise transfer_error
+        from kkrunner.files.availability import snapshot_result_files
+        session._files = snapshot_result_files(session.files.skip_pending_files())
 
-    monkeypatch.setattr(FileAccess, "collect_ended_files_async", collect)
+    monkeypatch.setattr(FileSession, "finalize_async", collect)
     cancelled = manager.cancel(record.id)
     assert calls == []
     assert cancelled.state == RunState.CANCELLED
-    assert cancelled.file_state == RunFileState.COLLECTING
+    assert cancelled.file_state == RunFileState.DISCOVERING
     collected = manager.collect_files(cancelled)
     assert collected.state == RunState.CANCELLED
     if transfer_error is not None:
@@ -209,11 +216,15 @@ def test_direct_remote_cancellation_preserves_confirmed_outcome(tmp_path, monkey
 def test_stale_backend_status_does_not_replace_postprocessing(tmp_path, observe):
     executor = _Executor(RunState.FAILED)
     manager, stale = _record(tmp_path, executor)
-    current = manager.complete(stale, state=RunState.FINISHED,
-                               file_state=RunFileState.POSTPROCESSING, return_code=0,
-                               artifacts_available=True)
+    current = save_snapshot(
+        stale,
+        state=RunState.FINISHED,
+        file_state=RunFileState.POSTPROCESSING,
+        return_code=0,
+        files=capture_result_files(stale.files),
+    )
     if observe == "update":
-        result = manager.update(stale, RunStatus(RunState.FAILED, return_code=1))
+        result = stale.update_native(ExecutionStatus(RunState.FAILED, return_code=1))
     else:
         (result,) = manager.refresh((stale,))
     assert result == current
@@ -228,14 +239,14 @@ def test_update_reserves_local_diagnostics_until_refresh(tmp_path, state):
     manager, record = _record(tmp_path, executor)
     output = tmp_path / "run.out"
     output.write_text("diagnostic output")
-    record = manager.transition(
-        record, files=FileManifest(stdout=FileEntry(local_path=str(output))),
+    record = save_snapshot(
+        record, files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output)))),
     )
-    status, = executor.status(record)
+    status, = executor.status(record.execution)
 
-    updated = manager.update(record, status)
+    updated = record.update_native(status)
     assert updated.state == state
-    assert updated.file_state == RunFileState.COLLECTING
+    assert updated.file_state == RunFileState.DISCOVERING
     assert updated.files.captured_at is None
     assert updated in manager.store.runs(active=True)
 
@@ -250,7 +261,7 @@ def test_update_reserves_local_diagnostics_until_refresh(tmp_path, state):
 def test_lost_supervisor_cannot_retract_confirmed_native_exit(tmp_path):
     executor = _Executor(RunState.UNKNOWN)
     manager, record = _record(tmp_path, executor, state=RunState.FINISHED)
-    record = manager.transition(record, file_state=RunFileState.COLLECTING)
+    record = save_snapshot(record, file_state=RunFileState.DISCOVERING)
     (refreshed,) = manager.refresh((record,))
     assert refreshed.state == RunState.FINISHED
     assert refreshed.file_state == RunFileState.READY
@@ -276,11 +287,13 @@ def test_refresh_observes_native_exit_while_listener_is_stalled(tmp_path, monkey
     client = ExecutionClient(backend)
     manager = RunManager(RunStore(tmp_path / "runs")) if tracked else None
     run = client.create_run(
-        ExecutionSpec((sys.executable, "-c",
+        ExecutionSpec(
+            (sys.executable, "-c",
                        "from pathlib import Path; import time, sys\n"
                        "while not Path('start').exists(): time.sleep(.01)\n"
                        "print('ready', flush=True); sys.exit(7)"),
-                      directory=tmp_path, output_file="stdout"),
+            file_plan=FilePlan(directory=tmp_path, output_file="stdout"),
+        ),
         tracked=manager if tracked else False, detached=False, output_listener=listener,
     )
     from concurrent.futures import ThreadPoolExecutor
@@ -297,7 +310,8 @@ def test_refresh_observes_native_exit_while_listener_is_stalled(tmp_path, monkey
                 assert time.monotonic() < deadline, "Native process exit was not observable"
                 time.sleep(.01)
             assert run.state.is_terminal
-            assert run.file_state == RunFileState.WAITING
+            assert run.file_state in (RunFileState.WAITING, RunFileState.DISCOVERING)
+            assert run.record.is_active
             if tracked:
                 assert run.record.state.is_terminal
         finally:
@@ -310,24 +324,24 @@ def test_refresh_observes_native_exit_while_listener_is_stalled(tmp_path, monkey
 
 
 def test_live_job_facts_are_not_masked_by_previous_run_refresh(tmp_path, monkeypatch):
-    from kkrunner.backends.contracts import JobRef, JobStatus
+    from kkrunner.execution import ExecutionStatus
     from kkrunner.client import ExecutionClient
     from kkrunner.backends import DirectBackend
 
     run = ExecutionClient(DirectBackend).create_run(
-        ExecutionSpec((sys.executable, "-c", "pass"), directory=tmp_path), tracked=False,
+        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)), tracked=False,
     )
-    job = run._job
-    job.execution.ref = JobRef("direct", "native")
-    job._apply_status(JobStatus(RunState.UNKNOWN, message="old connection error"))
+    job = run
+    run._record_native(ExecutionStatus(RunState.UNKNOWN, message="old connection error"),
+                      backend_id="native")
 
-    async def unknown():
-        return JobStatus(RunState.UNKNOWN, message="old connection error")
+    def unknown(execution):
+        return (ExecutionStatus(RunState.UNKNOWN, message="old connection error"),)
 
-    monkeypatch.setattr(job.execution, "status", unknown)
+    monkeypatch.setattr(job.client, "status", unknown)
     assert run.refresh() == RunState.UNKNOWN
     assert run.failure_message == "old connection error"
-    job._apply_status(JobStatus(RunState.FAILED, return_code=7, failure_phase="execution",
+    run._record_native(ExecutionStatus(RunState.FAILED, return_code=7, failure_phase="execution",
                                 message="process exited with 7"))
     assert run.state == RunState.FAILED
     assert run.return_code == 7
@@ -344,7 +358,7 @@ def test_prelaunch_failure_is_not_replaced_by_refresh(tmp_path, tracked):
         raise ValueError("invalid input")
 
     run = ExecutionClient(DirectBackend).create_run(
-        ExecutionSpec((sys.executable, "-c", "pass"), directory=tmp_path),
+        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
         tracked=manager, preprocess=preprocess,
     )
     with pytest.raises(ValueError, match="invalid input"):

@@ -1,9 +1,12 @@
 """Unsupported execution implementations do not make file history corrupt."""
 
 import json
+from kkrunner.files import OutputDeclarations
 from dataclasses import replace
 
 import pytest
+
+from ._helpers import save_snapshot
 
 from kkrunner import RunManager, RunState, RunStore
 from kkrunner.files import FileEntry, FileManifest
@@ -16,10 +19,10 @@ def test_unsupported_execution_remains_browsable_and_preserves_reservations(tmp_
     manager = RunManager(RunStore(tmp_path / "runs"))
     output = tmp_path / "old.out"
     output.write_text("old result")
-    files = FileManifest(stdout=FileEntry(str(output)))
+    files = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output))))
     record = manager.store.save(manager.new_record(directory=tmp_path, files=files))
     from kkrunner import RunFileState
-    record = manager.transition(record, state=state, execution=record.execution.submitted("old-id"),
+    record = save_snapshot(record, state=state, execution=record.execution.submitted("old-id"),
                                 file_state=RunFileState.DONE if state.is_terminal else RunFileState.WAITING)
     path = next(manager.store.directory.rglob("*.json"))
     data = json.loads(path.read_text())
@@ -33,7 +36,8 @@ def test_unsupported_execution_remains_browsable_and_preserves_reservations(tmp_
     loaded = manager.store.get(record.id)
     assert not loaded.execution.available
     assert manager.store.runs() == (loaded,)
-    assert manager.output_file_is_current(loaded)
+    assert loaded.files.stdout.local_path == str(output)
+    assert output.read_text() == "old result"
     if state.is_terminal:
         assert manager.retrieve_result_files(loaded) == loaded
     assert manager.refresh((loaded,)) == (loaded,)

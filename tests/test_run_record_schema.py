@@ -1,25 +1,31 @@
+from kkrunner.files import InputFiles, OutputFiles, OutputDeclarations
 import json
 from dataclasses import replace
 
 import pytest
 
+from ._helpers import save_snapshot
+
 from kkrunner.runs import CorruptRunRecord, ExecutionMetadata, RunRecord, WorkingDirectory
+from kkrunner.runs.records import _RUN_RECORD_SCHEMA_VERSION
 from kkrunner.targets import LocalTarget
-from kkrunner.files import FileManifest
+from kkrunner.files import FileEntry, FileManifest
+from kkrunner.files.versions import FileVersion
 from kkrunner import RunFileState, RunState, RunStore
 
 
-@pytest.mark.parametrize("schema_version", [0, 1, 3, 4, 5])
+@pytest.mark.parametrize("schema_version", [*range(_RUN_RECORD_SCHEMA_VERSION), None,
+                                            float(_RUN_RECORD_SCHEMA_VERSION), str(_RUN_RECORD_SCHEMA_VERSION)])
 def test_only_current_run_record_schema_is_supported(tmp_path, schema_version):
     store = RunStore(tmp_path / "runs")
     created_at = "2026-10-17T12:34:56+00:00"
     directory = store.directory / "2026-10-17"
     directory.mkdir(parents=True)
-    path = directory / "foreign.json"
+    path = directory / "20261017-foreign.json"
     path.write_text(
         json.dumps(
             {
-                "id": "foreign",
+                "id": "20261017-foreign",
                 "state": "finished",
                 "created_at": created_at,
                 "updated_at": created_at,
@@ -30,7 +36,7 @@ def test_only_current_run_record_schema_is_supported(tmp_path, schema_version):
         )
     )
     with pytest.raises(CorruptRunRecord, match="unsupported schema version"):
-        store.get("foreign")
+        store.get("20261017-foreign")
 
 
 @pytest.mark.parametrize("backend_id", (None, "backend-42"))
@@ -38,7 +44,7 @@ def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backen
     store = RunStore(tmp_path / "runs")
     created_at = "2026-10-17T12:34:56+00:00"
     record = RunRecord(
-        id="record",
+        id="20261017-record",
         state=RunState.RUNNING,
         file_state=RunFileState.WAITING,
         created_at=created_at,
@@ -48,10 +54,37 @@ def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backen
         metadata={"test": {"task": "DOS"}},
         processing_required=True,
     )
-    store.save(record)
+    path = tmp_path / "input.dat"
+    path.write_text("input")
+    cache = FileEntry(remote_path="/remote/cache", remote_baseline=(1, 2, 3, 4, 5, 6))
+    record = replace(record, files=FileManifest(
+        inputs=InputFiles((FileEntry(path, version=FileVersion.capture(path)),)),
+        outputs=OutputDeclarations(caches=(cache,)),
+    ))
+    saved = store.save(record)
+    data = saved.to_dict()
+    assert "store" not in data
+    assert "target" not in data["execution"]
+    assert data["execution"]["transport"] == record.execution.target.to_dict()
+    assert "input_versions" not in data["files"]
+    assert "output_versions" not in data["files"]
+    assert "cache_baselines" not in data["files"]
+    assert "initial_caches" not in data["files"]
+    assert "caches" not in data["files"]
+    assert data["files"]["outputs"]["caches"][0]["remote_baseline"] == cache.remote_baseline
+    assert set(data["files"]["inputs"]) == {"entries"}
+    assert data["files"]["inputs"]["entries"][0]["version"]["path"] == str(path)
+    assert data["files"]["inputs"]["entries"][0]["version"]["digest"] == record.files.input_versions[0].digest
+    assert RunRecord.from_dict(json.loads(json.dumps(data))) == record
+    with pytest.raises(TypeError, match="ExecutionMetadata"):
+        replace(record, execution=data["execution"])
+    with pytest.raises(TypeError, match="FileManifest"):
+        replace(record, files=data["files"])
     loaded = store.get(record.id)
     assert loaded == record
-    assert loaded.schema_version == 2
+    assert data["schema_version"] == _RUN_RECORD_SCHEMA_VERSION
+    assert loaded.to_dict()["schema_version"] == _RUN_RECORD_SCHEMA_VERSION
+    assert not hasattr(loaded, "schema_version")
     assert loaded.file_state is RunFileState.WAITING
     assert loaded.execution.backend_id == backend_id
     for obsolete in (
@@ -74,18 +107,18 @@ def test_persisted_execution_identity_cannot_be_replaced(tmp_path):
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = manager.store.save(manager.new_record(directory=tmp_path, metadata={"test": {"task": "DOS"}}, processing_required=True))
-    first = manager.transition(record, state=RunState.RUNNING, execution=record.execution.submitted("job-42"))
+    first = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted("job-42"))
     assert manager.store.get(record.id).execution.backend_id == "job-42"
     with pytest.raises(ValueError, match="Backend identity"):
-        manager.transition(first, execution=replace(first.execution, backend_id="job-43"))
+        manager.store.update(first, lambda latest: replace(latest, execution=replace(first.execution, backend_id="job-43")))
     assert manager.store.get(record.id).execution.backend_id == "job-42"
 
 
-def test_run_store_rejects_duplicate_id_across_date_shards(tmp_path):
+def test_run_store_rejects_reused_id_and_mismatched_creation_date(tmp_path):
     store = RunStore(tmp_path / "runs")
     created = "2026-10-17T12:34:56+00:00"
     old = RunRecord(
-        id="same-id",
+        id="20261017-same-id",
         state=RunState.RUNNING,
         file_state=RunFileState.WAITING,
         created_at=created,
@@ -95,10 +128,12 @@ def test_run_store_rejects_duplicate_id_across_date_shards(tmp_path):
         metadata={"test": {"task": "DOS"}},
         processing_required=True,
     )
+    with pytest.raises(ValueError, match="date must match created_at"):
+        replace(old, created_at="2026-10-19T12:34:56+00:00")
     newest = replace(
         old,
-        created_at="2026-10-19T12:34:56+00:00",
-        updated_at="2026-10-19T12:34:56+00:00",
+        created_at="2026-10-17T13:34:56+00:00",
+        updated_at="2026-10-17T13:34:56+00:00",
         metadata={"test": {"task": "BSF"}},
     )
     store.save(old)
@@ -107,18 +142,18 @@ def test_run_store_rejects_duplicate_id_across_date_shards(tmp_path):
     (store.directory / "unrelated-file.txt").write_text("not a shard")
     backup = store.directory / "backup"
     backup.mkdir()
-    (backup / "same-id.json").write_text(json.dumps(newest.to_dict()))
+    (backup / "20261017-same-id.json").write_text(json.dumps(newest.to_dict()))
     (backup / "not-a-record.json").write_text("{}")
-    assert store.get("same-id") == old
+    assert store.get("20261017-same-id") == old
     assert store.runs() == (old,)
 
 
 def test_run_store_lookup_preserves_missing_directory_error(tmp_path):
     with pytest.raises(FileNotFoundError, match="missing-run"):
-        RunStore(tmp_path / "absent").get("missing-run")
+        RunStore(tmp_path / "absent").get("20261017-missing-run")
 
 
-def test_processing_token_is_not_part_of_persisted_history(tmp_path):
+def test_obsolete_processing_token_is_rejected_without_modifying_history(tmp_path):
     from kkrunner.runs.manager import RunManager
 
     store = RunStore(tmp_path / "runs")
@@ -129,14 +164,24 @@ def test_processing_token_is_not_part_of_persisted_history(tmp_path):
     assert "processing_attempt" not in data
     data["processing_attempt"] = "old-client-token"
     path.write_text(json.dumps(data))
-    assert store.get(record.id) == record
+    original = path.read_bytes()
+    with pytest.raises(CorruptRunRecord, match="processing_attempt"):
+        store.get(record.id)
+    assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize("run_id", ["", "..", "a/b", "a\\b"])
+@pytest.mark.parametrize("run_id", ["", "..", "a/b", "a\\b", "legacy-id", "20260230-invalid", "20260101-"])
 def test_history_mutations_reject_invalid_run_ids(tmp_path, run_id):
     store = RunStore(tmp_path / "runs")
     with pytest.raises(ValueError, match="filename component"):
+        store.get(run_id)
+    assert not store.directory.exists()
+    with pytest.raises(ValueError, match="filename component"):
+        store.observation_lock(run_id)
+    with pytest.raises(ValueError, match="filename component"):
         store.reassign_project(run_id, "project", expected_project_id=None)
+    with pytest.raises(ValueError, match="filename component"):
+        store.get(run_id)
     with pytest.raises(ValueError, match="filename component"):
         store.forget(run_id)
     assert store.runs() == ()
@@ -145,7 +190,173 @@ def test_history_mutations_reject_invalid_run_ids(tmp_path, run_id):
 def test_history_mutations_require_existing_record(tmp_path):
     store = RunStore(tmp_path / "runs")
     with pytest.raises(FileNotFoundError):
-        store.reassign_project("missing", "project", expected_project_id=None)
+        store.reassign_project("20261017-missing", "project", expected_project_id=None)
     with pytest.raises(FileNotFoundError):
-        store.forget("missing")
+        store.forget("20261017-missing")
     assert store.runs() == ()
+
+
+def test_dated_history_lookup_and_order(tmp_path):
+    store = RunStore(tmp_path / "runs")
+    records = []
+    for day in (19, 17, 18):
+        created = f"2026-10-{day}T12:34:56+00:00"
+        records.append(store.save(RunRecord(
+            id=f"202610{day}-run", state=RunState.FINISHED, file_state=RunFileState.DONE,
+            created_at=created, updated_at=created, finished_at=created, return_code=0,
+            execution=ExecutionMetadata(LocalTarget(), WorkingDirectory(str(tmp_path))),
+            files=FileManifest(),
+        )))
+    newest, oldest, middle = records
+    assert store.runs(active=False) == (oldest, middle, newest)
+    assert store.runs(active=False, newest=True, limit=2) == (newest, middle)
+    assert store.get(middle.id) == middle
+
+    path = store.directory / "2026-10-19" / f"{middle.id}.json"
+    path.write_text(json.dumps(middle.to_dict()))
+    # Direct lookup addresses the only legal bucket. A full history listing
+    # still detects a misplaced record rather than treating it as another ID.
+    assert store.get(middle.id) == middle
+    with pytest.raises(CorruptRunRecord, match="identity does not match") as error:
+        store.runs()
+    assert error.value.path == path
+
+
+def test_obsolete_cache_versions_are_rejected_without_modifying_history(tmp_path):
+    from kkrunner import RunManager
+
+    store = RunStore(tmp_path / "runs")
+    record = store.save(RunManager(store).new_record(directory=tmp_path))
+    path = store._path(record)
+    data = json.loads(path.read_text())
+    data["files"]["cache_versions"] = [{"obsolete": "cache metadata"}]
+    path.write_text(json.dumps(data))
+    original = path.read_bytes()
+    with pytest.raises(CorruptRunRecord, match="cache_versions"):
+        store.get(record.id)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("operation", ["update", "reassign"])
+def test_noop_mutation_finishes_interrupted_history_move(tmp_path, operation):
+    store = RunStore(tmp_path / "runs")
+    record = store.save(RunRecord.new(directory=tmp_path))
+    record = save_snapshot(record, state=RunState.FINISHED, return_code=0,
+                           file_state=RunFileState.DONE)
+    destination = store._path(record)
+    active = store.directory / "active" / destination.name
+    destination.rename(active)
+
+    def mutate():
+        if operation == "update":
+            return store.update(record, lambda current: current)
+        return store.reassign_project(record.id, record.project_id,
+                                      expected_project_id=record.project_id)
+
+    assert mutate() == record
+    assert destination.is_file()
+    assert not active.exists()
+    before = destination.stat()
+    assert mutate() == record
+    assert destination.stat().st_ino == before.st_ino
+    assert destination.stat().st_mtime_ns == before.st_mtime_ns
+
+
+def test_failed_declarations_round_trip_as_diagnostics(tmp_path):
+    declaration = FileEntry(tmp_path / "*.out", kind="pattern",
+                            availability_state="failed", availability_message="not created")
+    manifest = FileManifest(failed_declarations=(declaration,))
+    from dataclasses import asdict
+    restored = FileManifest.from_dict(json.loads(json.dumps(asdict(manifest))))
+    assert restored == manifest
+    assert restored.failed_files == (declaration,)
+    assert not tuple(restored.namespace_entries())
+
+
+
+def test_new_record_date_and_explicit_id_validation(tmp_path, monkeypatch):
+    from kkrunner.runs import records
+
+    monkeypatch.setattr(records, "_now", lambda: "2028-02-29T23:59:59+00:00")
+    first = RunRecord.new(directory=tmp_path)
+    second = RunRecord.new(directory=tmp_path)
+    assert first.id.startswith("20280229-")
+    assert len(first.id) == len("20280229-") + 32
+    assert first.id != second.id
+    assert RunRecord.new(directory=tmp_path, run_id="20280229-custom").id == "20280229-custom"
+    for invalid in ("20280228-wrong-day", "20280230-invalid", "legacy", ""):
+        with pytest.raises(ValueError):
+            RunRecord.new(directory=tmp_path, run_id=invalid)
+
+
+@pytest.mark.parametrize("entries", [(), (FileEntry("result.dat"),)])
+def test_output_membership_round_trips_independently_of_publication(entries):
+    from dataclasses import asdict
+
+    files = FileManifest(outputs=OutputDeclarations(entries))
+    frozen = files.freeze_outputs()
+    assert frozen.outputs == OutputFiles(entries)
+    assert frozen.captured_at is None
+    data = asdict(frozen)
+    assert set(data["outputs"]) == {"entries", "caches", "stdout", "stderr", "captured_at"}
+    assert data["outputs"]["captured_at"] is None
+    restored = FileManifest.from_dict(json.loads(json.dumps(data)))
+    assert restored == frozen
+    assert restored.freeze_outputs() is restored
+    assert type(files.outputs) is OutputDeclarations
+    captured = replace(frozen, outputs=replace(frozen.outputs, captured_at="captured"))
+    data = json.loads(json.dumps(asdict(captured)))
+    assert "captured_at" not in data
+    assert data["outputs"]["captured_at"] == "captured"
+    assert FileManifest.from_dict(data) == captured
+
+
+
+def test_materialized_output_rejects_unexpanded_cache_on_decode(tmp_path):
+    from dataclasses import asdict
+
+    files = FileManifest(outputs=OutputDeclarations(caches=(FileEntry(tmp_path / "*.cache", kind="pattern"),)))
+    data = asdict(files)
+    data["outputs"]["captured_at"] = None
+    with pytest.raises(ValueError, match="concrete result manifest"):
+        FileManifest.from_dict(json.loads(json.dumps(data)))
+
+
+def test_output_and_cache_membership_round_trip_together(tmp_path):
+    from dataclasses import asdict
+
+    output = FileEntry(tmp_path / "result")
+    cache = FileEntry(tmp_path / "cache", "/remote/cache", remote_baseline=(1, 2))
+    stream = FileEntry(tmp_path / "combined.log", "/remote/combined.log")
+    declared = FileManifest(outputs=OutputDeclarations((output,), (cache,), stdout=stream, stderr=stream))
+    data = asdict(declared)
+    assert "stdout" not in data and "stderr" not in data
+    assert FileManifest.from_dict(json.loads(json.dumps(data))) == declared
+    frozen = declared.freeze_outputs()
+    assert frozen.outputs == OutputFiles((output,), (cache,), stdout=stream, stderr=stream)
+    assert frozen.stdout is frozen.outputs.stdout
+    assert frozen.stderr is frozen.outputs.stderr
+    assert frozen.output_files == (stream.local_path, output.local_path)
+    assert frozen.outputs.caches[0].remote_baseline == (1, 2)
+    with pytest.raises(TypeError):
+        FileManifest(stdout=stream)
+    assert frozen.caches is frozen.outputs.caches
+    assert "caches" not in asdict(frozen)
+    assert FileManifest.from_dict(json.loads(json.dumps(asdict(frozen)))) == frozen
+
+
+@pytest.mark.parametrize("field,value", [
+    ("execution", []), ("transport", []), ("files", []),
+])
+def test_history_rejects_non_object_nested_data(tmp_path, field, value):
+    store = RunStore(tmp_path / "runs")
+    record = store.save(RunRecord.new(directory=tmp_path))
+    path = store._path(record)
+    data = json.loads(path.read_text())
+    target = data["execution"] if field == "transport" else data
+    target[field] = value
+    path.write_text(json.dumps(data))
+    original = path.read_bytes()
+    with pytest.raises(CorruptRunRecord, match="JSON object"):
+        store.get(record.id)
+    assert path.read_bytes() == original

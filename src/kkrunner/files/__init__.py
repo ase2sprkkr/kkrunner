@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from kkrunner.files.operations import FileOperations
     from kkrunner.files.fingerprints import FileFingerprint
-    from kkrunner.files.manifest import ArtifactAvailabilityState, CacheEntry, FileEntry, FileManifest, FileMapping, FileSyncPolicy
-    from kkrunner.files.task_file import TaskFile
+    from kkrunner.files.manifest import FileAvailabilityState, FileEntry, FileManifest, FileMapping, FileSyncPolicy, InputFiles, OutputDeclarations, OutputFiles
+    from kkrunner.files.file_spec import FileSpec
+    from kkrunner.files.plan import FilePlan
     from kkrunner.files.versions import FileState, FileVersion, FileVersionCaptureError
 
 __all__ = [
-    "ArtifactAvailabilityState",
-    "CacheEntry",
+    "FileAvailabilityState",
     "FileEntry",
     "FileFingerprint",
     "FileOperations",
@@ -24,7 +24,11 @@ __all__ = [
     "FileSyncPolicy",
     "FileVersion",
     "FileVersionCaptureError",
-    "TaskFile",
+    "FileSpec",
+    "FilePlan",
+    "InputFiles",
+    "OutputDeclarations",
+    "OutputFiles",
 ]
 
 
@@ -35,17 +39,21 @@ def __getattr__(name):
     elif name == "FileFingerprint":
         from .fingerprints import FileFingerprint as value
     elif name in (
-        "ArtifactAvailabilityState",
-        "CacheEntry",
+        "FileAvailabilityState",
         "FileEntry",
         "FileManifest",
         "FileMapping",
         "FileSyncPolicy",
+        "InputFiles",
+        "OutputDeclarations",
+        "OutputFiles",
     ):
         from . import manifest
         value = getattr(manifest, name)
-    elif name == "TaskFile":
-        from .task_file import TaskFile as value
+    elif name == "FilePlan":
+        from .plan import FilePlan as value
+    elif name == "FileSpec":
+        from .file_spec import FileSpec as value
     elif name in (
         "FileState",
         "FileVersion",

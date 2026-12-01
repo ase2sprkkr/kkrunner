@@ -5,11 +5,9 @@ import json
 import os
 import re
 from pathlib import Path
-from uuid import uuid4
 
-from kkrunner.backends.support.messages import status_reply
 from kkrunner.execution import FailurePhase, RunState
-from kkrunner.support.durability import durable_mkdir, durable_write_json, fsync_directory
+from kkrunner.support.durability import durable_mkdir, durable_unlink, durable_write_json
 
 _RECEIPT = re.compile(r"[0-9a-f]{32}\Z")
 
@@ -43,11 +41,13 @@ def _submission_ticket(run_id):
     return _state_root() / "remote-submissions" / (name + ".json")
 
 
-def publish_submission(run_id, reply):
+def publish_submission(run_id, remote_id):
     """Temporary identity handoff, never a target-side run lifecycle record."""
     path = _submission_ticket(run_id)
+    if not isinstance(remote_id, str) or not remote_id:
+        raise ValueError("Invalid submission identity")
     durable_mkdir(path.parent, parents=True, exist_ok=True, mode=0o700)
-    durable_write_json(path, reply, mode=0o600)
+    durable_write_json(path, {"remote_id": remote_id}, mode=0o600)
 
 
 def recover_submission(run_id):
@@ -58,46 +58,33 @@ def recover_submission(run_id):
 
 
 def acknowledge_submission(run_id):
-    path = _submission_ticket(run_id)
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return False
-    fsync_directory(path.parent)
-    return True
+    return durable_unlink(_submission_ticket(run_id), missing_ok=True)
 
 
-def publish_outcome(receipt_id, state, return_code, failure_phase=None, *, error=None, file_error=None):
-    """Publish once: cancellation must not overwrite natural completion."""
-    state = RunState(state)
-    if not state.is_terminal:
-        raise ValueError("Backend receipt requires a terminal state")
+def _validate_outcome(result):
+    required = {"state", "return_code", "failure_phase", "error"}
+    if not isinstance(result, dict) or not required <= result.keys() <= required | {"file_error"}:
+        raise ValueError("Unexpected terminal receipt fields")
+    if not RunState(result["state"]).is_terminal:
+        raise ValueError("Receipt is not terminal")
+    if result["failure_phase"] is not None:
+        FailurePhase(result["failure_phase"])
+    if result["return_code"] is not None and type(result["return_code"]) is not int:
+        raise ValueError("Invalid terminal receipt return code")
+    if result["error"] is not None and not isinstance(result["error"], str):
+        raise ValueError("Invalid terminal receipt error")
+    if "file_error" in result and not isinstance(result["file_error"], str):
+        raise ValueError("Invalid terminal receipt file error")
+
+
+def publish_outcome(receipt_id, outcome):
+    """Publish an encoded terminal reply once, without rebuilding its facts."""
+    _validate_outcome(outcome)
     path = _path(receipt_id)
     durable_mkdir(path.parent, parents=True, exist_ok=True, mode=0o700)
-    temporary = path.parent / ("." + receipt_id + "." + uuid4().hex + ".prepared")
-    try:
-        durable_write_json(
-            temporary,
-            status_reply(
-                state, None if return_code is None else int(return_code),
-                failure_phase=None if failure_phase is None else FailurePhase(failure_phase),
-                error=error, file_error=file_error,
-            ),
-            separators=(",", ":"),
-            mode=0o600,
-        )
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            return False
-        fsync_directory(path.parent)
-        return True
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
-        fsync_directory(path.parent)
+    return durable_write_json(
+        path, outcome, separators=(",", ":"), mode=0o600, overwrite=False,
+    )
 
 
 def read_outcome(receipt_id):
@@ -107,25 +94,20 @@ def read_outcome(receipt_id):
     except FileNotFoundError:
         return None
     try:
-        state = RunState(result["state"])
-        if not state.is_terminal:
-            raise ValueError("Receipt is not terminal")
-        phase = result.get("failure_phase")
-        return status_reply(
-            state, result.get("return_code"),
-            failure_phase=None if phase is None else FailurePhase(phase),
-            error=result.get("error"), file_error=result.get("file_error"),
-        )
+        _validate_outcome(result)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Invalid terminal receipt") from exc
+    return result
 
 
-def acknowledge_outcome(receipt_id):
-    """Delete only after the client has durably committed its own run state."""
+def acknowledge_outcome(receipt_id, *, active_path):
+    """Retire the status files after the client has committed its own state."""
     path = _path(receipt_id)
     try:
-        path.unlink()
+        path.stat()
     except FileNotFoundError:
         return False
-    fsync_directory(path.parent)
-    return True
+    # Retire the transient state first. Otherwise a racing STATUS could
+    # report it after the terminal receipt has been acknowledged.
+    active_path.unlink(missing_ok=True)
+    return durable_unlink(path, missing_ok=True)

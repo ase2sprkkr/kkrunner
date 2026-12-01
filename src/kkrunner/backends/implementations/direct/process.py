@@ -1,7 +1,9 @@
 """Portable observations of a direct process and its original process group."""
 
 
+from kkrunner.backends.support.messages import status_reply
 from kkrunner.support.decorators import depends_on, portable
+from kkrunner.support.procfs import read_boot_id, read_proc_stat
 
 
 @portable
@@ -27,6 +29,7 @@ def parse_cancel_identity(remote_id):
 
 
 @portable
+@depends_on(read_proc_stat, read_boot_id)
 def observe_linux_process(pid, start, boot):
     """Observe the original group using a parsed Linux process identity."""
     import os
@@ -35,13 +38,11 @@ def observe_linux_process(pid, start, boot):
     if not sys.platform.startswith("linux"):
         return "unknown", "Linux process identity cannot be verified on this host"
     try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as source:
-            current_boot = source.read().strip()
+        current_boot = read_boot_id()
         if current_boot != boot:
             return "finished", "Process belongs to an earlier boot; exit code unavailable"
         try:
-            with open(f"/proc/{pid}/stat", encoding="ascii") as source:
-                fields = source.read().rsplit(")", 1)[1].split()
+            fields = read_proc_stat(f"/proc/{pid}/stat")
             if int(fields[19]) != start:
                 return "finished", "Original process identity ended; exit code unavailable"
             if int(fields[2]) != pid or int(fields[3]) != pid:
@@ -56,8 +57,7 @@ def observe_linux_process(pid, start, boot):
                 if not entry.name.isdecimal():
                     continue
                 try:
-                    with open(entry.path + "/stat", encoding="ascii") as source:
-                        fields = source.read().rsplit(")", 1)[1].split()
+                    fields = read_proc_stat(entry.path + "/stat")
                 except FileNotFoundError:
                     continue
                 if int(fields[2]) != pid or fields[0] in ("Z", "X", "x"):
@@ -79,55 +79,67 @@ def observe_process(remote_id):
     Unknown observations never authorize signalling. No KKRunner installation
     or third-party module is required on the target.
     """
-    import os
-    import subprocess
-    import sys
-    parts = remote_id.split(":") if isinstance(remote_id, str) else ()
-    if len(parts) != 4 or parts[0] not in ("direct", "ps"):
-        return "unknown", "A verifiable direct process identity is unavailable"
-    if parts[0] == "direct":
+    if isinstance(remote_id, str) and remote_id.startswith("direct:"):
         try:
             pid, start, boot = parse_cancel_identity(remote_id)
+        except NotImplementedError:
+            return "unknown", "A verifiable direct process identity is unavailable"
         except ValueError:
             return "unknown", "Invalid direct process identity"
         return observe_linux_process(pid, start, boot)
-    else:
-        try:
-            pid = int(parts[1])
-            if pid <= 0:
-                raise ValueError("Invalid PID")
-        except ValueError:
-            return "unknown", "Invalid direct process identity"
-        if sys.platform.startswith("linux"):
-            return "unknown", "Non-Linux process identity cannot be verified on this host"
-        if parts[3] != str(pid):
-            return "unknown", "Invalid process group identity"
-        try:
-            probe = subprocess.run(
-                ("ps", "-p", str(pid), "-o", "lstart=", "-o", "stat="),
-                capture_output=True, text=True, check=False,
-                env={**os.environ, "LC_ALL": "C"},
-            )
-            if probe.returncode not in (0, 1):
-                return "unknown", probe.stderr.strip() or "Process query failed"
-            fields = probe.stdout.split()
-            if fields and "_".join(fields[:-1]).replace(":", "-") != parts[2]:
-                return "finished", "Original process identity ended; exit code unavailable"
-            if fields and fields[-1][0] not in ("Z", "X"):
+
+    parts = remote_id.split(":") if isinstance(remote_id, str) else ()
+    if len(parts) != 4 or parts[0] != "ps":
+        return "unknown", "A verifiable direct process identity is unavailable"
+    import sys
+    try:
+        pid = int(parts[1])
+        if pid <= 0:
+            raise ValueError("Invalid PID")
+    except ValueError:
+        return "unknown", "Invalid direct process identity"
+    if sys.platform.startswith("linux"):
+        return "unknown", "Non-Linux process identity cannot be verified on this host"
+    if parts[3] != str(pid):
+        return "unknown", "Invalid process group identity"
+    import os
+    import subprocess
+
+    env = {**os.environ, "LC_ALL": "C"}
+    try:
+        probe = subprocess.run(
+            ("ps", "-p", str(pid), "-o", "lstart=", "-o", "stat="),
+            capture_output=True, text=True, check=False,
+            env=env,
+        )
+        if probe.returncode not in (0, 1):
+            return "unknown", probe.stderr.strip() or "Process query failed"
+        fields = probe.stdout.split()
+        if fields and "_".join(fields[:-1]).replace(":", "-") != parts[2]:
+            return "finished", "Original process identity ended; exit code unavailable"
+        if fields and fields[-1][0] not in ("Z", "X"):
+            return "running", None
+        probe = subprocess.run(
+            ("ps", "-e", "-o", "pgid=,stat="),
+            capture_output=True, text=True, check=True,
+            env=env,
+        )
+        for line in probe.stdout.splitlines():
+            fields = line.split()
+            if (len(fields) >= 2 and fields[0].isdigit()
+                    and int(fields[0]) == pid and fields[1][0] not in ("Z", "X")):
                 return "running", None
-            probe = subprocess.run(
-                ("ps", "-e", "-o", "pgid=,stat="),
-                capture_output=True, text=True, check=True,
-                env={**os.environ, "LC_ALL": "C"},
-            )
-            for line in probe.stdout.splitlines():
-                fields = line.split()
-                if (len(fields) >= 2 and fields[0].isdigit()
-                        and int(fields[0]) == pid and fields[1][0] not in ("Z", "X")):
-                    return "running", None
-        except (OSError, subprocess.CalledProcessError):
-            return "unknown", "Cannot verify process-group members"
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown", "Cannot verify process-group members"
     return "finished", "Process ended; exit code unavailable"
+
+
+@portable
+@depends_on(observe_process, status_reply)
+def direct_status(remote_id: str):
+    """Observe termination of the whole job, without asserting success."""
+    state, error = observe_process(remote_id)
+    return status_reply(state, error=error)
 
 
 @portable

@@ -1,28 +1,34 @@
+from kkrunner import FilePlan
+from kkrunner.files import OutputDeclarations
 import asyncio
 import sys
 
 import pytest
 
+from ._helpers import mapped_file_session, native_run, save_snapshot
+
 from kkrunner import RunFileState
 from kkrunner.backends import DirectBackend
 from kkrunner.client import ExecutionClient, LocalTarget
-from kkrunner.client.execution_request import command_request, execution_request
+from kkrunner.client.execution_request import target_request
+from tests._helpers import local_execution_request, NativeBinding
 from kkrunner.execution import MpiSpec
-from kkrunner.files.manifest import ArtifactAvailabilityState, FileEntry, FileManifest
+from kkrunner.files.manifest import FileAvailabilityState, FileEntry, FileManifest
 from kkrunner.files.paths import file_path
 from kkrunner.runs.base import ExecutionSpec, FailurePhase, RunState, SubmissionNotStarted
 from kkrunner.runs.manager import RunManager
-from kkrunner.runs.run import Run
 from kkrunner.runs.records import RunStore
 
 
 def _local_spec(tmp_path, code="print('ok')"):
     return ExecutionSpec(
         argv=(sys.executable, "-c", code),
+        file_plan=FilePlan(
         input_file=None,
         output_file=(tmp_path / "out.txt").open("w+b"),
         error_file=(tmp_path / "err.txt").open("w+b"),
         directory=str(tmp_path),
+    ),
     )
 
 
@@ -48,10 +54,8 @@ def test_postprocessing_failure_does_not_change_raw_execution_state(tmp_path):
         raise ValueError("parser failed")
 
     runner = ExecutionClient(DirectBackend).create_run(_local_spec(tmp_path), tracked=False, process_result=fail)
-    raw = runner._job
     with pytest.raises(ValueError, match="parser failed"):
         runner.run()
-    assert raw.state == RunState.FINISHED
     assert runner.state == RunState.FINISHED
     assert runner.file_state == RunFileState.FAILED
     assert runner.file_failure_phase == FailurePhase.POSTPROCESSING
@@ -61,52 +65,49 @@ def test_callback_failure_does_not_change_local_execution_state(tmp_path):
     runner = ExecutionClient(DirectBackend).create_run(_local_spec(tmp_path), tracked=False,
         callback=lambda result: (_ for _ in ()).throw(ValueError("callback failed")),
     )
-    with pytest.raises(ValueError, match="callback failed"):
+    assert runner.run().state == RunState.FINISHED
+    assert runner.state == RunState.FINISHED
+    assert runner.exception is None
+
+
+def test_completion_callback_does_not_replace_processing_failure(tmp_path):
+    def fail(_):
+        raise ValueError("parser failed")
+
+    def callback(_):
+        raise RuntimeError("callback failed")
+
+    runner = ExecutionClient(DirectBackend).create_run(
+        _local_spec(tmp_path), process_result=fail, callback=callback,
+    )
+    with pytest.raises(ValueError, match="parser failed"):
         runner.run()
     assert runner.state == RunState.FINISHED
+    assert runner.file_state == RunFileState.FAILED
+    assert runner.file_failure_phase == FailurePhase.POSTPROCESSING
 
 
-class _UnknownRunner:
-    def status(self):
-        from kkrunner.backends.contracts import JobStatus
-        return JobStatus(self.state, return_code=self.return_code)
+class _UnknownExecution(NativeBinding):
 
-    result = object()
-    return_code = None
-    backend_id = None
-    state = RunState.NEW
-    exception = None
-    failure_phase = None
-    failure_message = None
 
-    def configure_submission(self, request, **options):
-        pass
+    def submit(self, request, on_output, **options):
+        from kkrunner.execution import ExecutionStatus
+        return "native", ExecutionStatus(RunState.QUEUED), None
 
-    async def run_async(self, *, on_submitted=None):
-        self.backend_id = "native"
-        self.state = RunState.UNKNOWN
-        if on_submitted is not None:
-            await on_submitted()
-        return self.result
+    async def _observe(self, backend_id, on_output, **options):
+        from kkrunner.execution import ExecutionStatus
+        return ExecutionStatus(RunState.UNKNOWN), None
 
-    async def wait_async(self):
-        return self.result
-
-    def add_output_listener(self, callback):
-        pass
-
-    def add_output_error_listener(self, callback):
-        pass
+    def close(self):
+        return None, None
 
 
 def test_unknown_raw_state_is_preserved_and_not_postprocessed():
-    raw = _UnknownRunner()
+    raw = _UnknownExecution()
     processed = []
     client = ExecutionClient(DirectBackend)
-    spec = ExecutionSpec(argv=("unused",), directory=".")
-    part_job, part_files = client.create_run_parts(spec)
-    part_job = raw
-    runner = Run(part_job, part_files, client=client,
+    spec = ExecutionSpec(argv=("unused",), file_plan=FilePlan(directory="."))
+    runner = native_run(raw, mapped_file_session(client, spec.file_plan), client=client, spec=spec,
                  process_result=lambda outcome: processed.append(outcome))
     outcome = runner.run()
     assert outcome.return_code is None
@@ -116,62 +117,33 @@ def test_unknown_raw_state_is_preserved_and_not_postprocessed():
     assert runner.failure_phase is None
 
 
-class _NotStartedRunner:
-    backend_id = None
-    result = None
-    state = RunState.NEW
-    exception = None
-    failure_phase = None
-    failure_message = None
-
-    def configure_submission(self, request, **options):
-        pass
-
-    def configure_detached(self, detached):
-        pass
-
-    async def run_async(self, *, on_submitted=None):
-        raise SubmissionNotStarted("input staging failed")
-
-    def add_output_listener(self, callback):
-        pass
-
-    def add_output_error_listener(self, callback):
-        pass
-
-
-class _UncertainRunner(_NotStartedRunner):
-    async def run_async(self, *, on_submitted=None):
-        raise OSError("connection lost during submit")
-
-
-def _project_wrapper(tmp_path, runner):
+def _project_wrapper(tmp_path, monkeypatch, error):
     manager = RunManager(RunStore(tmp_path / "runs"))
     client = ExecutionClient(DirectBackend)
-    spec = ExecutionSpec(argv=("unused",), directory=str(tmp_path))
-    part_job, part_files = client.create_run_parts(spec)
-    part_job = runner
-    record = manager.new_record(
-        directory=tmp_path, target=client.target, backend=client.backend_config,
-        metadata={"test": {"task": "SCF"}}, processing_required=True,
-    )
-    return manager, Run(part_job, part_files, client=client, manager=manager, record=record)
+    spec = ExecutionSpec(argv=("unused",), file_plan=FilePlan(directory=str(tmp_path)))
+    runner = client.create_run(spec, tracked=manager)
+
+    def rejected(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(runner._binding, "submit", rejected)
+    return manager, runner
 
 
-def test_definite_pre_submit_failure_becomes_submission_failure(tmp_path):
-    manager, runner = _project_wrapper(tmp_path, _NotStartedRunner())
-    with pytest.raises(SubmissionNotStarted, match="input staging failed"):
+def test_definite_pre_submit_failure_becomes_submission_failure(tmp_path, monkeypatch):
+    manager, runner = _project_wrapper(tmp_path, monkeypatch, SubmissionNotStarted("submission rejected"))
+    with pytest.raises(SubmissionNotStarted, match="submission rejected"):
         runner.run()
     record = manager.store.get(runner.id)
     assert record.state == RunState.FAILED
     assert record.failure_phase == FailurePhase.SUBMISSION
     assert record.file_state == RunFileState.DONE
     assert record.execution.backend_id is None
-    assert record.message == "input staging failed"
+    assert record.message == "submission rejected"
 
 
-def test_uncertain_submit_without_reference_stays_submitting(tmp_path):
-    manager, runner = _project_wrapper(tmp_path, _UncertainRunner())
+def test_uncertain_submit_without_reference_stays_submitting(tmp_path, monkeypatch):
+    manager, runner = _project_wrapper(tmp_path, monkeypatch, OSError("connection lost during submit"))
     with pytest.raises(OSError, match="connection lost during submit"):
         runner.run()
     record = manager.store.get(runner.id)
@@ -186,17 +158,17 @@ def test_artifact_availability_failure_does_not_change_finished_state(tmp_path):
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = manager.new_record(
         directory=tmp_path,
-        files=FileManifest(stdout=FileEntry(local_path=str(tmp_path / "out"))),
+        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(tmp_path / "out")))),
         metadata={"test": {"task": "SCF"}},
         processing_required=True,
     )
     record = manager.store.save(record)
-    record = manager.transition(record, state=RunState.FINISHED, file_state=RunFileState.DONE)
+    record = save_snapshot(record, state=RunState.FINISHED, file_state=RunFileState.DONE)
     record = manager.update_artifact_availability(
-        record, str(tmp_path / "out"), ArtifactAvailabilityState.FAILED, "ssh disconnected"
+        record, str(tmp_path / "out"), FileAvailabilityState.FAILED, "ssh disconnected"
     )
     assert record.state == RunState.FINISHED
-    assert record.files.availability_state == ArtifactAvailabilityState.FAILED
+    assert record.files.availability_state == FileAvailabilityState.FAILED
     assert record.files.availability_message == "ssh disconnected"
 
 
@@ -253,62 +225,41 @@ def test_remote_session_requires_named_primary_streams(tmp_path, value):
     from kkrunner.client import SshTarget
 
     client = ExecutionClient(DirectBackend, target=SshTarget("example.org"))
-    spec = ExecutionSpec(argv=("prog",), directory=str(tmp_path), input_file=value)
+    spec = ExecutionSpec(argv=("prog",), file_plan=FilePlan(directory=str(tmp_path), input_file=value))
     with pytest.raises(ValueError, match="Remote execution requires named files"):
-        client.file_session(spec)
+        mapped_file_session(client, spec.file_plan)
     with pytest.raises(ValueError, match="named file"):
-        execution_request(ExecutionSpec(argv=("prog",), directory=str(tmp_path), stdin=value))
+        local_execution_request(ExecutionSpec(argv=("prog",), file_plan=FilePlan(directory=str(tmp_path), stdin=value)))
 
 
 
-def test_common_command_request_preserves_mpi_and_launch_contract(tmp_path):
+def test_target_request_preserves_mpi_and_launch_contract(tmp_path):
     from kkrunner import ExecutionSpec
 
     spec = ExecutionSpec(
         argv=("serial", "input.inp"),
         mpi_argv=("parallel", "input.inp"),
         mpi_uses_stdin=False,
-        input_file=None,
-        output_file=None,
-        directory=str(tmp_path),
         mpi=MpiSpec(required=True, autodetect=True, process_count=2),
+        file_plan=FilePlan(input_file=None, output_file=None, directory=str(tmp_path)),
     )
-    request = command_request(spec)
+    request = local_execution_request(spec)
     assert request["argv"] == ["serial", "input.inp"]
     assert request["mpi_argv"] == ["parallel", "input.inp"]
     assert request["mpi_uses_stdin"] is False
-    transformed = command_request(spec, lambda command: [arg.upper() for arg in command])
+    transformed = target_request(
+        spec, str(tmp_path), FileManifest.from_plan(spec.file_plan),
+        path=lambda entry: entry.local_path,
+        transform=lambda command: [arg.upper() for arg in command],
+    )
     assert transformed["argv"] == ["SERIAL", "INPUT.INP"]
     assert transformed["mpi_argv"] == ["PARALLEL", "INPUT.INP"]
     assert transformed["mpi"] == request["mpi"]
     assert transformed["mpi_uses_stdin"] is False
     assert spec.argv == ("serial", "input.inp")
 
-def test_partial_spec_distinguishes_unknown_from_empty_argv(tmp_path):
-    from dataclasses import replace
-    from kkrunner import ExecutionSpec
 
-    empty = ExecutionSpec(argv=(), directory=str(tmp_path))
-    partial = replace(empty, argv=None)
-    assert empty.argv == ()
-    assert not empty.is_partial
-    assert partial.argv is None
-    assert partial.is_partial
-    assert partial.directory == empty.directory
-    with pytest.raises(ValueError, match="partial ExecutionSpec"):
-        command_request(partial)
-    with pytest.raises(ValueError, match="partial ExecutionSpec"):
-        partial.require_complete()
-    assert command_request(empty)["argv"] == []
-
-
-def test_partial_spec_cannot_be_submitted_to_public_backend_apis(tmp_path):
-    spec = ExecutionSpec(argv=None, directory=str(tmp_path))
-    client = ExecutionClient(DirectBackend)
-    with pytest.raises(ValueError, match="partial ExecutionSpec"):
-        client.create_run(spec, tracked=False)
-    with pytest.raises(ValueError, match="partial ExecutionSpec"):
-        client.create_run_parts(spec)
-    manager = RunManager(RunStore(tmp_path / "store"))
-    with pytest.raises(ValueError, match="partial ExecutionSpec"):
-        client.create_run(spec, tracked=manager)
+def test_execution_spec_requires_command_but_allows_empty_argv(tmp_path):
+    with pytest.raises(ValueError, match="requires a command"):
+        ExecutionSpec(argv=None, file_plan=FilePlan(directory=tmp_path))
+    assert local_execution_request(ExecutionSpec(argv=(), file_plan=FilePlan(directory=tmp_path)))["argv"] == []

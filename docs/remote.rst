@@ -2,17 +2,18 @@ Remote execution
 ==================
 
 ``ExecutionClient`` uses its transport to select the execution location. The backend independently
-selects direct execution, a KKRunner supervisor or PSI/J. Direct execution
-needs Python on the target. Supervisor and PSI/J helpers import the installed
-KKRunner library there; PSI/J also needs its optional dependency and scheduler.
+selects direct execution, a KKRunner supervisor, native Slurm or PSI/J. Direct execution
+needs Python on the target. Managed helpers import the installed KKRunner library there; native Slurm needs
+Slurm command-line tools, while PSI/J needs its optional dependency and scheduler.
 No separate agent endpoint or persistent agent service is required.
 
 .. code-block:: python
 
    from pathlib import Path
-   from kkrunner import ExecutionSpec, RunManager, RunStore
+   from kkrunner import ExecutionSpec, FilePlan, RunManager, RunStore
    from kkrunner.backends import SupervisedBackend
-   from kkrunner.client import ExecutionClient, StagingSpec
+   from kkrunner.client import ExecutionClient
+   from kkrunner import FileMapping
    from kkrunner.targets import SshTarget
 
    directory = Path("remote-example").absolute()
@@ -20,14 +21,17 @@ No separate agent endpoint or persistent agent service is required.
    manager = RunManager(RunStore(directory / "runs"))
    client = ExecutionClient(SupervisedBackend, target=SshTarget("user@cluster"))
    spec = ExecutionSpec(
-       ["python3", "-c", "print(42)"], directory=directory, output_file="stdout.txt",
-       staging=StagingSpec(local_root=directory, remote_root="/absolute/remote/work"),
+       ["python3", "-c", "print(42)"],
+       file_plan=FilePlan(
+           directory=directory, output_file="stdout.txt",
+           mapping=FileMapping(local_root=directory, remote_root="/absolute/remote/work"),
+       ),
    )
    run = client.create_run(spec, tracked=manager)
    run.run()
 
 For a one-shot command use ``ExecutionClient(DirectBackend, target=transport)``.
-For a scheduler use ``ExecutionClient(PsijBackend(executor_name="slurm"), target=transport)``.
+For a scheduler use ``ExecutionClient("slurm", target=transport)``.
 The client and file session stay the same. Direct execution can reconnect to
 saved output by polling files, but cannot recover the original exit status
 once the submitting observer is lost. Declare separate stdout and stderr
@@ -47,16 +51,16 @@ connection:
 
 .. code-block:: python
 
-   staging = StagingSpec(
+   mapping = FileMapping(
        local_root=directory,
        remote_root="/absolute/remote/work",
        filesystem_id="cluster-home",
    )
-   # Pass staging=staging when constructing ExecutionSpec.
+   # Pass mapping=mapping when constructing FilePlan.
 
-A consistent ``StagingSpec.filesystem_id`` declares that aliases or shared mounts name the
+A consistent ``FileMapping.filesystem_id`` declares that aliases or shared mounts name the
 same target filesystem, independently of backend and SSH options. Workspace
-mapping belongs to each run's ``StagingSpec``. The target directory and complete
+mapping belongs to each run's ``FilePlan.mapping``. The target directory and complete
 file footprint are resolved before reservation; uploads, output opening and
 submission start after reservation. Declare every read, write and cache;
 undeclared executable side effects cannot be protected by file reservations.
@@ -83,7 +87,7 @@ reloading code. Closing the client or transport closes its shared pool.
 The SSH transport selects native portable direct methods or generates an
 import-only wrapper for managed backend methods, then transfers the
 ``@portable``-marked source and its declared dependencies.
-Direct uses its own method. Supervisor and PSI/J use generated, import-only
+Direct uses its own method. Managed backends use generated, import-only
 helpers. Local execution calls the original methods, without another Python
 interpreter. ``DirectOperations`` and ``ManagedOperations`` define static
 namespace interfaces, with JSON request/reply types in
@@ -98,7 +102,7 @@ stdout/stderr use nonblocking descriptor writes so output backpressure cannot
 stall its cancellation reader. Pending output may continue draining after
 calculation termination.
 
-Target operations are asynchronous and transfer exact files. Wildcards are
+File-layer operations are asynchronous and transfer exact files. Wildcards are
 expanded on the source side and paths remain relative to the selected root.
 Durable run completion, synchronization and receipt acknowledgements remain
 client responsibilities. See :doc:`persistent-runs` for recovery requirements.
@@ -106,11 +110,13 @@ client responsibilities. See :doc:`persistent-runs` for recovery requirements.
 Exact batch transfers
 ---------------------
 
-Low-level transport batch methods take exact relative paths, or explicit
+File-layer batch functions take exact relative paths, or explicit
 source/destination pairs, with one directory per filesystem. For example::
 
-    await transport.put_files(
-        ["TAU/a.dat", "TAU/b.dat", ("input.pot", "start.pot")],
+    from kkrunner.files.transport import put_files
+
+    await put_files(
+        target, ["TAU/a.dat", "TAU/b.dat", ("input.pot", "start.pot")],
         source_directory="/home/user/project",
         destination_directory="/scratch/project",
     )

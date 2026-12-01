@@ -1,14 +1,14 @@
 """In-process file-transfer double for tests of remote execution policy."""
 
-import asyncio
 import os
-import shutil
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from kkrunner.targets import LocalTarget
-from kkrunner.files.queries import local_file_signature
-from kkrunner.files.staging import staged_directory, staged_local_file
+from kkrunner.targets.contracts import Operation
+from kkrunner.files.transport import get_files as download_files, put_files as upload_files
 from kkrunner.files.transfer import relative_file_pairs, transfer_path
+from kkrunner.files.queries import checked_files, query_files
 
 
 class LoopbackFileTransfer(LocalTarget):
@@ -17,59 +17,68 @@ class LoopbackFileTransfer(LocalTarget):
     is_local = False
     supports_file_transfer = True
 
-    async def put_file(self, source, destination, *, verify=None, overwrite=True):
-        source = os.fspath(source)
-        signature = local_file_signature(source)
-        if signature is None:
-            raise FileNotFoundError(source)
-        destination = Path(destination)
-        try:
-            if os.path.samefile(source, destination):
-                return
-        except FileNotFoundError:
-            pass  # A new destination will be published by atomic replacement.
-        with staged_local_file(destination, verify=verify, overwrite=overwrite) as temporary:
-            await asyncio.to_thread(shutil.copyfile, source, temporary)
-            if local_file_signature(source) != signature:
-                raise RuntimeError(f"Local file changed while copying: {source}")
-            stat = temporary.stat()
-            os.utime(temporary, ns=(stat.st_atime_ns, signature[1]))
+    compression = None
 
-    # On a local filesystem both directions are the same stable copy.
-    get_file = put_file
+    def call_stream(self, operation, *args, stream_from=None, stream_to=None, **kwargs):
+        """Invoke either stream endpoint in process, without an SSH subprocess.
 
-    async def put_directory(self, source, destination):
-        """Copy a whole tree before replacing the destination."""
-        source, destination = Path(source), Path(destination)
-        if source.is_symlink() or not source.is_dir():
-            raise ValueError(f"Directory source is invalid: {source}")
-        if destination.is_symlink():
-            raise ValueError(f"Cannot replace symbolic link with directory: {destination}")
-        source_path, destination_path = source.resolve(), destination.resolve()
-        if source_path == destination_path:
-            return
-        if source_path in destination_path.parents or destination_path in source_path.parents:
-            raise ValueError("Directory source and destination overlap")
-        with staged_directory(destination) as received:
-            await asyncio.to_thread(shutil.copytree, source, received, dirs_exist_ok=True)
+        These small policy-test transfers use a temporary stream to avoid
+        introducing worker threads or a second transfer implementation.
+        """
+        function = operation.resolve()
+        with TemporaryFile() as stream:
+            if stream_from is not None:
+                stream_from(stream=stream)
+                stream.seek(0)
+                return function(*args, stream=stream, **kwargs)
+            function(*args, stream=stream, **kwargs)
+            stream.seek(0)
+            return stream_to(stream=stream)
 
-    get_directory = put_directory
+    def put_file(self, source, destination, **kwargs):
+        source, destination = Path(source).absolute(), Path(destination).absolute()
+        uploaded = upload_files(
+            LoopbackFileTransfer(), [(source, destination.name)],
+            source.anchor, destination.parent, **kwargs,
+        )
+        digest, = uploaded.values()
+        return digest
 
-    async def _transfer_files(self, files, source_directory, destination_directory, transfer):
+    def get_file(self, source, destination, *, source_directory=None, **kwargs):
+        source, destination = Path(source), Path(destination).absolute()
+        if source_directory is None:
+            source = source.absolute()
+            source_directory = source.anchor
+        downloaded = download_files(
+            LoopbackFileTransfer(), [(source, destination.name)],
+            source_directory, destination.parent, **kwargs,
+        )
+        version, = downloaded.values()
+        return version
+
+    def _transfer_files(self, files, source_directory, destination_directory, transfer, *, published=None):
         source_root = Path(source_directory).expanduser().resolve()
         destination_root = Path(destination_directory).expanduser().resolve()
         pairs = relative_file_pairs(files, source_root, destination_root)
-        result = []
+        result = {}
         for source, destination in pairs:
             source = transfer_path(source_root, source, source=True)
             destination = transfer_path(destination_root, destination, source=False)
-            await transfer(source, destination)
-            result.append((os.fspath(source), os.fspath(destination)))
-        return tuple(result)
+            version = transfer(source, destination)
+            path = os.fspath(destination)
+            result[path] = version
+            if published is not None:
+                published[path] = version
+        return result
 
-    async def put_files(self, files, source_directory, destination_directory):
-        return await self._transfer_files(files, source_directory, destination_directory, self.put_file)
+    def put_files(self, files, source_directory, destination_directory, **kwargs):
+        return upload_files(self, files, source_directory, destination_directory, **kwargs)
 
-    async def get_files(self, files, source_directory, destination_directory):
-        return await self._transfer_files(files, source_directory, destination_directory, self.get_file)
+    def get_files(self, files, source_directory, destination_directory, **kwargs):
+        return download_files(self, files, source_directory, destination_directory, **kwargs)
 
+
+def local_query_files(target, sources, *, root=None, digest=False):
+    return checked_files(LocalTarget().call(
+        Operation.standalone(query_files), sources, root=root, digest=digest,
+    ))

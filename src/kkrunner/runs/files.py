@@ -1,28 +1,24 @@
 """File versions, snapshots and verified retrieval for tracked runs.
 
-RunFiles receives the authoritative RunStore and uses each record's target.
-It updates file availability, while RunManager owns run lifecycle transitions.
+Operations use an explicitly resolved record and its target. RunManager owns
+history lookup and lifecycle transitions.
 """
 
 from __future__ import annotations
 
 import os
-from dataclasses import replace
-from datetime import datetime, timezone
+from pathlib import Path
+import stat
+from itertools import repeat
 from subprocess import SubprocessError
 
 from kkrunner.client.file_access import FileAccess
-from kkrunner.files.availability import file_is_current
-from kkrunner.files.manifest import ArtifactAvailabilityState
-from kkrunner.files.paths import expand_local_candidates
-from kkrunner.files.versions import file_digest
-from kkrunner.runs.stores import resolve_record, store_for
+from kkrunner.files.manifest import FileAvailabilityState, InputFiles
+from kkrunner.files.versions import FileVersion
+from kkrunner.files.transport import requires_file_transfer
+from kkrunner.files import transport
 from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunFileState, RunState
-from kkrunner.support.async_utils import run_coro_sync
-
-
-class HistoricalFileMismatchError(OSError):
-    """Restored contents differ from a run's captured SHA-256 digest."""
+from kkrunner.runs.records import _changed_record
 
 
 def receipt_ready_to_acknowledge(run):
@@ -34,202 +30,196 @@ def receipt_ready_to_acknowledge(run):
         and run.files.captured_at is not None
     ):
         return False
-    return run.file_failure_phase != FailurePhase.DOWNLOAD or run.files.remote_patterns_resolved is False
+    return run.file_failure_phase != FailurePhase.DOWNLOAD
 
 
-def _unique(values):
-    return tuple(dict.fromkeys(value for value in values if value is not None))
-
-
-def _missing_result_files(result_files, *, include_outputs=True):
-    # Submission captures inputs independently of terminal output capture.
-    # Never expand a historical input glob again once its versions are known.
-    captured = result_files.captured_at is not None
-    versions = result_files.input_versions
-    entries = () if captured or versions else result_files.input_entries
-    if include_outputs and result_files.remote_patterns_resolved is not False:
-        if captured:
-            versions += result_files.output_versions
-        else:
-            entries += (
-                result_files.stdout, result_files.stderr,
-                *(entry for entry in result_files.outputs if entry.collect and entry.local_path is not None
-                  and (result_files.remote_patterns_resolved is not True
-                       or not result_files.is_pattern(entry))),
-            )
-
-    # Retrieval needs existence, not content identity. Only verify the
-    # contents of files actually being restored.
-    missing = []
-    for version in versions:
-        if version.kind != "file":
-            continue
-        try:
-            version.path.stat()
-        except FileNotFoundError:
-            missing.append(os.fspath(version.path))
-        except OSError:
-            continue
-    missing.extend(
-        entry.local_path for entry in entries
-        if entry is not None and entry.kind == "file" and entry.local_path is not None
-        and not any(
-            os.path.isfile(path) and not (
-                entry in result_files.outputs and result_files.is_pattern(entry)
-                and result_files.output_excluded(path)
-            )
-            for path in (expand_local_candidates(entry.local_path) if result_files.is_pattern(entry)
-                         else (entry.local_path,))
-        )
+def receipt_acknowledgements(record, *, submission=False, result=False):
+    """Select eligible receipt operations using only recorded facts."""
+    execution = record.execution
+    if execution.backend_id is None or not execution.backend.available:
+        return False, False
+    backend = execution.backend.implementation
+    return (
+        submission and execution.submission_key is not None and hasattr(backend, "acknowledge_submission"),
+        result and hasattr(backend, "acknowledge") and receipt_ready_to_acknowledge(record),
     )
-    return _unique(missing)
 
 
-class RunFiles:
-    """File operations on tracked runs, independent of lifecycle orchestration."""
+def _receipt_client(record, submission, client, client_for):
+    try:
+        return client if client is not None else client_for(record)
+    except (OSError, SubprocessError, RuntimeError):
+        return None
+    except ValueError:
+        if submission:
+            raise
+        return None
 
-    def __init__(self, *, store):
-        self.store = store
 
-    def input_file_is_current(self, run):
-        record = resolve_record(run, self.store)
-        files = record.files
-        return file_is_current(files, files.input_file, files.input_versions)
-
-    def output_file_is_current(self, run):
-        record = resolve_record(run, self.store)
-        if record.state == RunState.NEW or record.failure_phase in NO_EXECUTION_FAILURES:
-            return False
-        files = record.files
-        return file_is_current(files, files.output_file, files.output_versions)
-
-    def update_artifact_availability(self, record, path, state, message=None):
-        """Persist availability of one artifact without changing the run outcome."""
-        return self._update_artifact_availabilities(
-            record, ((path, ArtifactAvailabilityState(state), message),),
-        )
-
-    def _update_artifact_availabilities(self, record, changes):
-        if not changes:
-            return record
-
-        def update(latest):
-            if latest.is_active and latest.files.captured_at is None:
-                raise RuntimeError("Uncaptured file progress belongs to the collection owner")
-            files = latest.files
-            for path, state, message in changes:
-                files = files.with_file_availability(path, state.value, message)
-            if files == latest.files:
-                return latest
-            return replace(latest, updated_at=datetime.now(timezone.utc).isoformat(), files=files)
-
-        return store_for(record, self.store).update(record, update)
-
-    def snapshot_file(self, run, file, *, destination=None):
-        """Read current bytes of a declared output/cache, regardless of run state.
-
-        The calculation may be writing concurrently: this is an observational
-        copy, not a consistent version. Destination copies never replace run
-        files or affect persistent artifact metadata.
-        """
-        record = resolve_record(run, self.store)
-        if record.execution.backend_id is None and record.files.captured_at is None:
-            raise RuntimeError(f"Run {record.id} has not been submitted and has no captured artifacts")
-        return FileAccess(record.execution.target).snapshot_file(record, file, destination=destination)
-
-    def retrieve_result_files(self, record, *, reserve):
-        """Restore files of the current record under its caller's history ownership."""
-        if record.is_active or not record.state.is_terminal:
-            raise RuntimeError(f"Run {record.id} is not finished")
-
-        if not record.execution.target.transfers_files(shared_filesystem=record.files.shared_filesystem):
-            return record  # There is no separate target copy to restore.
-        if not record.execution.target.available:
-            return record
-        if record.execution.backend_id is None and record.files.captured_at is None:
-            return record
-        missing = _missing_result_files(
-            record.files, include_outputs=record.failure_phase not in NO_EXECUTION_FAILURES,
-        )
-        if not missing:
-            return record
-
-        access = FileAccess(record.execution.target)
-
-        versions = {os.path.abspath(os.fspath(version.path)): version
-                    for version in record.files.all_versions}
-        # Input identity is tracked by input_versions, not output availability.
-        artifact_paths = {entry.local_path for entry in record.files.artifacts}
-        artifact_paths.update(os.fspath(version.path) for version in record.files.output_versions)
-
-        expected = {}
-
-        def verify(target, temporary):
-            digest = expected.get(target)
-            if digest is not None and file_digest(temporary) != digest:
-                raise HistoricalFileMismatchError(f"Historical result files have been overwritten: {target}")
-
-        # Resolve all concrete pairs before reserving anything. Expansion is
-        # read-only; the exact same pairs are passed to the transfer below.
-        planned = {}
-        errors = {}
-        by_destination = {}
+def acknowledge_receipts(record, *, submission=False, result=False, client=None, client_for=None):
+    """Reconcile eligible receipts on the calling thread, without a client loop."""
+    submission, result = receipt_acknowledgements(record, submission=submission, result=result)
+    if not (submission or result):
+        return False
+    client = _receipt_client(record, submission, client, client_for)
+    if client is None:
+        return False
+    execution = record.execution
+    if submission:
         try:
-            groups = access.resolve_result_groups(record, missing)
-        except (OSError, SubprocessError) as exc:
-            # A context-level failure affects every requested declaration.
-            groups = dict.fromkeys(missing, exc)
-        for path in missing:
-            try:
-                entries = groups.get(path, ())
-                if isinstance(entries, (OSError, SubprocessError)):
-                    raise entries
-                if not entries:
-                    raise FileNotFoundError(f"Historical artifact was not retrieved: {path}")
-                for entry in entries:
-                    previous = by_destination.setdefault(entry.local_path, entry)
-                    if previous.remote_path != entry.remote_path:
-                        raise ValueError(f"Different historical sources map to {entry.local_path}")
-                    # An exact declaration may retain an alias, whereas a
-                    # wildcard resolves to a canonical transfer destination.
-                    # Every route to that destination must enforce its digest.
-                    for version in (versions.get(path), versions.get(entry.local_path)):
-                        if version is None or version.digest is None:
-                            continue
-                        prior = expected.setdefault(entry.local_path, version.digest)
-                        if prior != version.digest:
-                            raise ValueError(f"Conflicting historical versions map to {entry.local_path}")
-                planned[path] = entries
-            except (OSError, SubprocessError) as exc:
-                errors[path] = str(exc)
+            client.acknowledge_submission(execution)
+        except (OSError, SubprocessError, RuntimeError):
+            pass
+    if result:
+        try:
+            return client.acknowledge(execution)
+        except (OSError, SubprocessError, RuntimeError, ValueError):
+            return False
+    return False
 
-        async def restore():
-            # Transfer each reserved destination once, regardless of how
-            # many declarations refer to it. One failed member must not
-            # prevent the remaining members of a wildcard from being restored.
-            failures = {}
-            for entry in by_destination.values():
-                path = entry.local_path
-                try:
-                    if not await access.download_result_file(entry, verify=verify):
-                        raise FileExistsError(f"Historical artifact was not retrieved: {path} already exists")
-                except (OSError, SubprocessError, RuntimeError) as exc:
-                    failures[path] = str(exc)
-            return failures
 
-        from contextlib import nullcontext
-        scope = reserve(record, tuple(by_destination.values())) if by_destination else nullcontext()
-        with scope:
-            failures = run_coro_sync(restore()) if by_destination else {}
-            for path, entries in planned.items():
-                message = next((failures[entry.local_path] for entry in entries
-                                if entry.local_path in failures), None)
-                if message is not None:
-                    errors[path] = message
-            changes = tuple(
-                (path, ArtifactAvailabilityState.FAILED if path in errors
-                 else ArtifactAvailabilityState.AVAILABLE, errors.get(path))
-                for path in dict.fromkeys((*errors, *planned))
-                if path in artifact_paths
+def _historical_files(files, *, include_outputs=True):
+    """Select literal sources and content evidence without expanding declarations."""
+    captured = files.captured_at is not None
+    paths, versions = {}, {}
+
+    materialized = isinstance(files.inputs, InputFiles)
+    for entry in files.inputs:
+        if (version := entry.version) is not None:
+            paths.setdefault(entry.local_path, (entry.remote_path, False))
+            if materialized:
+                versions.setdefault(entry.local_path, version)
+    if not captured and not paths:
+        paths.update((entry.local_path, (entry.remote_path, True))
+                     for entry in files.inputs if entry.kind == "file" and entry.local_path is not None)
+
+    recorded_outputs = {}
+    result_paths = set()
+    for entry in files.outputs.collected():
+        if entry.kind == "file" and entry.local_path is not None:
+            result_paths.add(entry.local_path)
+            if include_outputs and not captured:
+                paths[entry.local_path] = entry.remote_path, True
+        if (version := entry.version) is not None:
+            # Even excluded outputs can provide the final identity of an input.
+            versions[entry.local_path] = version
+            if include_outputs and captured:
+                recorded_outputs[entry.local_path] = entry.remote_path
+    paths.update((path, (recorded_outputs[path], False))
+                 for path in sorted(recorded_outputs, key=Path))
+
+    missing = {}
+    for path, (remote, declared) in paths.items():
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            missing[path] = remote
+        except OSError:
+            if declared:
+                missing[path] = remote
+        else:
+            if declared and not stat.S_ISREG(info.st_mode):
+                missing[path] = remote
+
+    if missing:
+        result_paths.intersection_update(missing)
+        result_paths.update(entry.local_path for entry in files.outputs.caches
+                            if entry.collect and entry.kind == "file" and entry.local_path in missing)
+    return missing, versions, result_paths
+
+
+def _update_file_availabilities(record, updates):
+    if not updates:
+        return record
+
+    def update(latest):
+        if latest.is_active and latest.files.captured_at is None:
+            raise RuntimeError("Uncaptured file progress belongs to the collection owner")
+        files = latest.files.publish_results(availability=updates)
+        return _changed_record(latest, files=files)
+
+    return record.update(update)
+
+
+def retrieve_result_files(record, *, reserve):
+    """Restore files of the current record under its caller's history ownership."""
+    if record.is_active or not record.state.is_terminal:
+        raise RuntimeError(f"Run {record.id} is not finished")
+
+    if not requires_file_transfer(record.execution.target, shared_filesystem=record.files.shared_filesystem):
+        return record  # There is no separate target copy to restore.
+    if not record.execution.target.available:
+        return record
+    if record.execution.backend_id is None and record.files.captured_at is None:
+        return record
+    missing, versions, result_paths = _historical_files(
+        record.files, include_outputs=(record.failure_phase not in NO_EXECUTION_FAILURES
+                                       and record.file_failure_phase != FailurePhase.DISCOVERY),
+    )
+    if not missing:
+        return record
+
+    access = FileAccess(record.execution.target)
+
+    # Each destination has one transfer, one agreed digest and all its
+    # requested aliases. Reserve all mapped requests before attempting I/O
+    # on their remote sources, including sources that may have disappeared.
+    transfers = {}
+    updates = {}
+    try:
+        source_directory, resolved = access.resolve_result_files(record, missing)
+    except (OSError, SubprocessError) as exc:
+        # A context-level failure affects every requested path.
+        source_directory, resolved = None, zip(missing, repeat(exc))
+    for path, entry in resolved:
+        if isinstance(entry, (OSError, SubprocessError)):
+            if path in result_paths:
+                updates[path] = (FileAvailabilityState.FAILED.value, str(entry))
+            continue
+        previous, expected_digest, aliases = transfers.get(entry.local_path, (entry, None, []))
+        if previous.remote_path != entry.remote_path:
+            raise ValueError(f"Different historical sources map to {entry.local_path}")
+        # Every alias of the canonical destination must enforce its digest.
+        for key in (path, entry.local_path):
+            version = versions.get(key)
+            if version is None or version.digest is None:
+                continue
+            digest = version.digest
+            if expected_digest is not None and expected_digest != digest:
+                raise ValueError(f"Conflicting historical versions map to {entry.local_path}")
+            expected_digest = digest
+        aliases.append(path)
+        transfers[entry.local_path] = (previous, expected_digest, aliases)
+
+    from contextlib import nullcontext
+    scope = reserve(record, tuple(entry for entry, _, _ in transfers.values())) if transfers else nullcontext()
+    with scope:
+        results = {}
+        if transfers:
+            pairs = [(entry.remote_path, entry.local_path)
+                     for entry, _, _ in transfers.values()]
+            conditions = {path: (False, digest)
+                          for path, (_, digest, _) in transfers.items()}
+            destination_directory = os.path.commonpath(
+                [os.path.dirname(path) for path in transfers]
             )
-            return self._update_artifact_availabilities(record, changes)
+            try:
+                transport.get_files(
+                    record.execution.target, pairs,
+                    source_directory=source_directory,
+                    destination_directory=destination_directory,
+                    conditions=conditions, results=results, best_effort=True,
+                )
+            except (OSError, SubprocessError, RuntimeError) as exc:
+                for destination in transfers:
+                    results.setdefault(destination, str(exc))
+        for destination, (_, _, aliases) in transfers.items():
+            result = results[destination]
+            if isinstance(result, FileVersion):
+                outcome = (FileAvailabilityState.AVAILABLE.value, None)
+            else:
+                outcome = (FileAvailabilityState.FAILED.value, result)
+            for path in aliases:
+                if path in result_paths:
+                    updates[path] = outcome
+        return _update_file_availabilities(record, updates)

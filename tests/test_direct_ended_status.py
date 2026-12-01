@@ -1,18 +1,21 @@
 """Direct execution can recover liveness without claiming an exit code."""
 
+from ._helpers import use_test_client
+
 import subprocess
 import sys
 
 import pytest
 
+from ._helpers import save_snapshot
+
+from kkrunner.execution import ExecutionStatus
 from kkrunner import RunFileState
 from kkrunner import ExecutionOutcome, RunState, RunStore
 from kkrunner.backends import DirectBackend
 from kkrunner.backends.config import BackendConfig
-from kkrunner.backends.contracts import BackendCapability
 from kkrunner.client import ExecutionClient, SshTarget
-from kkrunner.client.contracts import JobAttachment
-from kkrunner.files import FileEntry, FileManifest, FileMapping
+from kkrunner.files import FileEntry, FileManifest, FileMapping, OutputDeclarations
 from kkrunner.runs import ExecutionMetadata, WorkingDirectory
 from kkrunner.runs.manager import RunManager
 from kkrunner.runs.base import FailurePhase
@@ -57,13 +60,12 @@ def process():
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux procfs identity")
 def test_direct_status_is_independent_of_live_session(process):
     ref = _linux_ref(process.pid)
-    assert BackendCapability.STATUS in DirectBackend().supports
-    running = DirectBackend.status(ref)
+    running = DirectBackend.status([ref])[0]
     assert running["state"] == "running"
     assert running["return_code"] is None
     process.terminate()
     process.wait(timeout=5)
-    finished = DirectBackend.status(ref)
+    finished = DirectBackend.status([ref])[0]
     assert finished["state"] == "finished"
     assert finished["return_code"] is None
     assert "exit code unavailable" in finished["error"]
@@ -74,25 +76,22 @@ def test_recycled_pid_does_not_make_old_direct_job_run_again(process):
     ref = _linux_ref(process.pid)
     kind, pid, tick, boot = ref.split(":")
     recycled = f"{kind}:{pid}:{int(tick) + 1}:{boot}"
-    assert DirectBackend.status(recycled)["state"] == "finished"
-    assert DirectBackend.status("old-session-uuid")["state"] == "unknown"
+    assert DirectBackend.status([recycled])[0]["state"] == "finished"
+    assert DirectBackend.status(["old-session-uuid"])[0]["state"] == "unknown"
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux procfs identity")
 def test_ssh_status_uses_portable_operation_and_no_supervisor(process, tmp_path, ssh_loopback):
     ref = _linux_ref(process.pid)
     endpoint = ExecutionClient(DirectBackend, target=ssh_loopback)
-    attachment = JobAttachment(
-        ExecutionMetadata(
-            endpoint.target, WorkingDirectory(str(tmp_path), str(tmp_path)),
-            ref, backend=BackendConfig("direct"),
-        ),
-        FileManifest(),
+    execution = ExecutionMetadata(
+        endpoint.target, WorkingDirectory(str(tmp_path), str(tmp_path)),
+        ref, backend=BackendConfig("direct"),
     )
-    assert endpoint.status(attachment)[0].state == RunState.RUNNING
+    assert endpoint.status(execution)[0].state == RunState.RUNNING
     process.terminate()
     process.wait(timeout=5)
-    result = endpoint.status(attachment)[0]
+    result = endpoint.status(execution)[0]
     assert result.state == RunState.FINISHED
     assert result.return_code is None
 
@@ -101,12 +100,12 @@ def test_ssh_status_uses_portable_operation_and_no_supervisor(process, tmp_path,
 def test_refresh_and_reservation_release_ended_unknown_code_job(process, tmp_path):
     manager = RunManager(RunStore(tmp_path / "runs"))
     stdout = tmp_path / "missing.out"
-    manifest = FileManifest(stdout=FileEntry(local_path=str(stdout)))
+    manifest = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(stdout))))
     record = manager.store.save(manager.new_record(
         directory=tmp_path, backend=BackendConfig("direct"),
         files=manifest, processing_required=True,
     ))
-    record = manager.transition(
+    record = save_snapshot(
         record, state=RunState.RUNNING,
         execution=record.execution.submitted(_linux_ref(process.pid)),
     )
@@ -121,7 +120,8 @@ def test_refresh_and_reservation_release_ended_unknown_code_job(process, tmp_pat
     with pytest.raises(DuplicateSubmissionError):
         manager.reserve(competing)
     assert manager.store.get(record.id).state == RunState.RUNNING
-    reserved = manager.reserve(competing, recover_conflicts=True)
+    manager.refresh((record,))
+    reserved = manager.reserve(competing)
     assert reserved.state == RunState.SUBMITTING
     completed = manager.store.get(record.id)
     assert completed.state == RunState.FINISHED
@@ -135,12 +135,11 @@ def test_refresh_and_reservation_release_ended_unknown_code_job(process, tmp_pat
 def test_uncertain_exit_can_be_refined_by_authoritative_outcome(tmp_path):
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = manager.store.save(manager.new_record(directory=tmp_path))
-    record = manager.transition(record, state=RunState.RUNNING)
-    unknown = manager.complete(record, state=RunState.FINISHED, return_code=None)
+    record = save_snapshot(record, state=RunState.RUNNING)
+    unknown = manager.complete(record, ExecutionStatus(RunState.FINISHED, return_code=None))
     assert unknown.state == RunState.FINISHED
     confirmed = manager.complete(
-        unknown, state=RunState.FAILED, return_code=7,
-        failure_phase=FailurePhase.EXECUTION, message="Exited with code 7",
+        unknown, ExecutionStatus(RunState.FAILED, return_code=7, failure_phase=FailurePhase.EXECUTION, message="Exited with code 7"),
     )
     assert confirmed.state == RunState.FAILED
     assert confirmed.return_code == 7
@@ -149,25 +148,25 @@ def test_uncertain_exit_can_be_refined_by_authoritative_outcome(tmp_path):
 def test_unverified_completion_does_not_claim_postprocessing(tmp_path):
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = manager.store.save(manager.new_record(directory=tmp_path, processing_required=True))
-    record = manager.transition(record, state=RunState.RUNNING)
-    from kkrunner.runs.base import RunStatus
-    pending = manager.update(record, RunStatus(RunState.FINISHED, return_code=None))
+    record = save_snapshot(record, state=RunState.RUNNING)
+    from kkrunner.execution import ExecutionStatus
+    pending = record.update_native(ExecutionStatus(RunState.FINISHED, return_code=None))
     assert pending.state == RunState.FINISHED
-    assert pending.file_state == RunFileState.COLLECTING
+    assert pending.file_state == RunFileState.DISCOVERING
     assert pending.return_code is None
-    finished = manager.complete(pending, state=RunState.FINISHED, artifacts_available=True)
+    finished = manager.complete(pending, ExecutionStatus(RunState.FINISHED))
     assert finished.state == RunState.FINISHED
     assert finished.return_code is None
 
 
 @pytest.mark.parametrize("code,expected", ((0, RunState.FINISHED), (7, RunState.FAILED)))
 def test_liveness_observation_preserves_known_exit_outcome(tmp_path, code, expected):
-    from kkrunner.runs.base import RunStatus
+    from kkrunner.execution import ExecutionStatus
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     record = manager.store.save(manager.new_record(directory=tmp_path, processing_required=True))
-    record = manager.transition(record, state=expected, file_state=RunFileState.COLLECTING, return_code=code)
-    observed = manager.update(record, RunStatus(RunState.FINISHED, return_code=None))
+    record = save_snapshot(record, state=expected, file_state=RunFileState.DISCOVERING, return_code=code)
+    observed = record.update_native(ExecutionStatus(RunState.FINISHED, return_code=None))
     assert observed.return_code == code
     assert observed.state == expected
 
@@ -182,22 +181,21 @@ def test_ssh_refresh_collects_available_outputs_without_exit_code(process, tmp_p
     (remote / "result.dat").write_text("partial result")
     endpoint = ExecutionClient(DirectBackend, target=ssh_loopback)
     manager = RunManager(RunStore(tmp_path / "runs"))
-    manager.register_client(endpoint)
+    use_test_client(manager, endpoint)
     manifest = FileManifest(
-        stdout=FileEntry(
-            local_path=str(local / "out.log"), remote_path=str(remote / "out.log"),
-        ),
-        outputs=(
+        outputs=OutputDeclarations((
             FileEntry(local_path=str(local / "result.dat"), remote_path=str(remote / "result.dat")),
             FileEntry(local_path=str(local / "optional.dat"), remote_path=str(remote / "optional.dat")),
-        ),
+        ), stdout=FileEntry(
+            local_path=str(local / "out.log"), remote_path=str(remote / "out.log"),
+        )),
         mapping=FileMapping(local_root=str(local), remote_root=str(remote)),
     )
     record = manager.store.save(manager.new_record(
         directory=local, remote_directory=str(remote), target=endpoint.target,
-        backend=endpoint.backend_config, files=manifest, processing_required=True,
+        backend=endpoint.backend, files=manifest, processing_required=True,
     ))
-    record = manager.transition(
+    record = save_snapshot(
         record, state=RunState.RUNNING,
         execution=record.execution.submitted(_linux_ref(process.pid)),
     )
@@ -205,7 +203,7 @@ def test_ssh_refresh_collects_available_outputs_without_exit_code(process, tmp_p
     process.wait(timeout=5)
     pending = manager.refresh((record,))[0]
     assert pending.state == RunState.FINISHED
-    assert pending.file_state == RunFileState.COLLECTING
+    assert pending.file_state == RunFileState.DISCOVERING
     assert not (local / "out.log").exists()
     assert not (local / "result.dat").exists()
     finished = manager.refresh((pending,), retrieve_ended=True)[0]
@@ -222,14 +220,16 @@ def test_unreachable_status_does_not_claim_completion(tmp_path, monkeypatch, bac
     record = manager.store.save(manager.new_record(
         directory=tmp_path, backend=BackendConfig(backend),
     ))
-    record = manager.transition(
+    record = save_snapshot(
         record, state=RunState.RUNNING,
         execution=record.execution.submitted("direct:123:4:fake-boot"),
     )
-    async def unreachable(self, operation, *args):
-        assert operation == "status"
+    from kkrunner.targets import LocalTarget
+
+    def unreachable(self, operation, *args):
+        assert operation.method == "status"
         raise OSError("Host unreachable")
-    monkeypatch.setattr(ExecutionClient, "_invoke", unreachable)
+    monkeypatch.setattr(LocalTarget, "call", unreachable)
     refreshed = manager.refresh((record,))[0]
     assert refreshed.state == RunState.UNKNOWN
     assert "Host unreachable" in refreshed.message
@@ -240,9 +240,9 @@ def test_live_observer_keeps_reservation_during_postprocess(process, tmp_path):
     from kkrunner.runs import DuplicateSubmissionError
 
     manager = RunManager(RunStore(tmp_path / "runs"))
-    manifest = FileManifest(stdout=FileEntry(local_path=str(tmp_path / "output.txt")))
+    manifest = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(tmp_path / "output.txt"))))
     original = manager.store.save(manager.new_record(directory=tmp_path, backend=BackendConfig("direct"), files=manifest))
-    original = manager.transition(
+    original = save_snapshot(
         original, state=RunState.RUNNING,
         execution=original.execution.submitted(_linux_ref(process.pid)),
     )
@@ -256,25 +256,28 @@ def test_live_observer_keeps_reservation_during_postprocess(process, tmp_path):
         assert pending.return_code is None
         with pytest.raises(DuplicateSubmissionError):
             manager.reserve(replacement)
-    assert manager.reserve(replacement, recover_conflicts=True).state == RunState.SUBMITTING
+    with pytest.raises(DuplicateSubmissionError):
+        manager.reserve(replacement)
+    manager.refresh((pending,))
+    assert manager.reserve(replacement).state == RunState.SUBMITTING
     assert manager.store.get(original.id).state == RunState.FINISHED
 
 
 def test_update_only_persists_supplied_status(tmp_path, monkeypatch):
-    from kkrunner.runs.base import RunStatus
+    from kkrunner.execution import ExecutionStatus
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     local = tmp_path / "local"
     remote = tmp_path / "remote"
-    manifest = FileManifest(stdout=FileEntry(
+    manifest = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(
         local_path=str(local / "stdout"), remote_path=str(remote / "stdout"),
-    ))
+    )))
     record = manager.store.save(manager.new_record(
         directory=local, remote_directory=str(remote),
         target=SshTarget("example"), backend=BackendConfig("direct"),
         files=manifest,
     ))
-    record = manager.transition(
+    record = save_snapshot(
         record, state=RunState.RUNNING,
         execution=record.execution.submitted("direct:123:4:fake-boot"),
     )
@@ -283,10 +286,27 @@ def test_update_only_persists_supplied_status(tmp_path, monkeypatch):
         pytest.fail("Updating status must not use a client or inspect result files")
 
     monkeypatch.setattr(manager, "client_for", unexpected)
-    monkeypatch.setattr("kkrunner.runs.manager.capture_result_files", unexpected)
-    updated = manager.update(record, RunStatus(RunState.FINISHED))
+    monkeypatch.setattr("kkrunner.client.file_session.FileSession.discover", unexpected)
+    updated = record.update_native(ExecutionStatus(RunState.FINISHED))
     assert updated.state == RunState.FINISHED
-    assert updated.file_state == RunFileState.COLLECTING
+    assert updated.file_state == RunFileState.DISCOVERING
     assert updated.files == record.files
     assert manager.store.get(record.id) == updated
     assert not local.exists()
+
+
+@pytest.mark.parametrize("reference, message", [
+    (None, "A verifiable direct process identity is unavailable"),
+    ("direct", "A verifiable direct process identity is unavailable"),
+    ("direct:42:1", "A verifiable direct process identity is unavailable"),
+    ("direct:42:1:invalid:extra", "A verifiable direct process identity is unavailable"),
+    ("direct:42:1:invalid", "Invalid direct process identity"),
+    ("direct:0:1:00000000-0000-0000-0000-000000000000", "Invalid direct process identity"),
+    ("ps:0:time:0", "Invalid direct process identity"),
+    ("unknown:42:1:boot", "A verifiable direct process identity is unavailable"),
+])
+def test_direct_status_preserves_unverifiable_identity_diagnostics(reference, message):
+    assert DirectBackend.status([reference])[0] == {
+        "state": "unknown", "return_code": None,
+        "failure_phase": None, "error": message,
+    }

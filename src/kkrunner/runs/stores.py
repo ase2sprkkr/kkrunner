@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 from typing import Callable, Protocol
 
-from kkrunner.runs.records import RunRecord
+from kkrunner.runs.records import RunRecord, validate_record_identity
 
 
 class RunLock(Protocol):
@@ -18,12 +18,11 @@ class RunStoreProtocol(Protocol):
     @property
     def lock_key(self) -> tuple: ...
     def submission_lock(self) -> AbstractContextManager: ...
-    def observation_lock(self, record: RunRecord) -> RunLock: ...
+    def observation_lock(self, run: RunRecord | str) -> RunLock: ...
     def save(self, record: RunRecord) -> RunRecord: ...
     def get(self, run_id: str) -> RunRecord: ...
     def update(self, record: RunRecord, updater: Callable[[RunRecord], RunRecord]) -> RunRecord: ...
     def runs(self, *, active=None, limit=None, newest=False, on_error=None) -> tuple[RunRecord, ...]: ...
-    def discard(self, record: RunRecord) -> None: ...
     def forget(self, run, *, force=False) -> RunRecord: ...
 
 
@@ -37,9 +36,6 @@ def store_for(run, default):
 def resolve_record(run, default):
     """Read the latest authoritative version of an id or record."""
     store = store_for(run, default)
-    if isinstance(run, str):
-        return store.get(run)
-    current = store.get(run.id)
-    if current.created_at != run.created_at:
-        raise ValueError("Run id already belongs to a different persistent identity")
+    current = store.get(run if isinstance(run, str) else run.id)
+    validate_record_identity(current, run)
     return current

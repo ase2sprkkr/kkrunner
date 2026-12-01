@@ -22,17 +22,17 @@ def stream_protocol():
     import struct
 
     class Protocol:
-        magic = b"A2SSTRM1"
-        header = struct.Struct("!cQ")
+        magic = b"A2SSTRM2"
+        header = struct.Struct("!cQQ")
         codes = {"out": b"O", "err": b"E", "started": b"S", "terminal": b"T"}
 
         @classmethod
-        def encode(cls, kind, data):
+        def encode(cls, kind, data, *, offset=0):
             if kind in ("started", "terminal"):
                 data = json.dumps(data, separators=(",", ":"), allow_nan=False).encode("utf8")
             else:
                 data = bytes(data)
-            return cls.header.pack(cls.codes[kind], len(data)) + data
+            return cls.header.pack(cls.codes[kind], offset, len(data)) + data
 
     return Protocol
 
@@ -41,60 +41,43 @@ _PROTOCOL = stream_protocol()
 STREAM_MAGIC = _PROTOCOL.magic
 _HEADER = _PROTOCOL.header
 _CODE_TO_KIND = {value: key for key, value in _PROTOCOL.codes.items()}
-
-
-class FramedSink:
-    """Synchronous framed stream sink for the installed command-line agent."""
-
-    def __init__(self, stream, kind):
-        self.stream = stream
-        self.kind = kind
-
-    def write(self, data):
-        self.stream.write(encode_stream_frame(self.kind, data))
-
-    def flush(self):
-        self.stream.flush()
+encode_frame = _PROTOCOL.encode
+MAX_CHUNK = 65536
 
 
 class StreamProtocolError(RuntimeError):
     """Malformed or unsupported remote stream protocol data."""
 
 
-def encode_stream_frame(kind, data):
-    if kind not in ("out", "err"):
-        raise ValueError(f"Unknown stream kind: {kind!r}")
-    return _PROTOCOL.encode(kind, data)
-
-
-def encode_terminal_frame(outcome):
-    return _PROTOCOL.encode("terminal", outcome)
-
-
-async def _read_exactly(source, size):
+async def read_frames(source):
+    """Decode common frames; leave I/O errors and stream lifetime to the caller."""
     try:
-        return await source.readexactly(size)
+        magic = await source.readexactly(len(STREAM_MAGIC))
     except asyncio.IncompleteReadError as exc:
-        raise StreamProtocolError("Remote stream ended in the middle of a frame") from exc
-
-
-async def read_stream_frames(source):
-    """Yield ``(kind, data)`` records from a framed remote stream."""
-    magic = await _read_exactly(source, len(STREAM_MAGIC))
+        if not STREAM_MAGIC.startswith(exc.partial):
+            raise StreamProtocolError("Remote stream has an unknown protocol header") from exc
+        raise
     if magic != STREAM_MAGIC:
         raise StreamProtocolError("Remote stream has an unknown protocol header")
 
     while True:
-        first = await source.read(1)
-        if not first:
-            return
-        rest = await _read_exactly(source, _HEADER.size - 1)
-        code, size = _HEADER.unpack(first + rest)
-        if code in (b"T", b"S"):
+        try:
+            header = await source.readexactly(_HEADER.size)
+        except asyncio.IncompleteReadError as exc:
+            if not exc.partial:
+                return
+            raise
+        code, offset, size = _HEADER.unpack(header)
+        kind = _CODE_TO_KIND.get(code)
+        if kind is None:
+            raise StreamProtocolError(f"Remote stream contains an unknown channel code: {code!r}")
+        if kind in ("terminal", "started"):
+            if offset:
+                raise StreamProtocolError("Invalid status frame offset")
             if size > 4096:
                 raise StreamProtocolError("Status frame is too large")
             try:
-                outcome = json.loads(await _read_exactly(source, size))
+                outcome = json.loads(await source.readexactly(size))
             except (ValueError, UnicodeError) as exc:
                 raise StreamProtocolError("Invalid status frame JSON") from exc
             if not isinstance(outcome, dict):
@@ -103,19 +86,29 @@ async def read_stream_frames(source):
                 RunState(outcome.get("state"))
             except (TypeError, ValueError) as exc:
                 raise StreamProtocolError("Invalid terminal frame outcome") from exc
-            yield _CODE_TO_KIND[code], outcome
-            if code == b"S":
-                continue
-            # The terminal receipt ends the framed stream. Reading through
-            # EOF also prevents a misbehaving helper from blocking on a full
-            # pipe after sending the terminal frame.
-            if await source.read(1):
-                raise StreamProtocolError("Remote stream contains data after terminal frame")
-            return
-        if size > 65536:
-            raise StreamProtocolError("Stream frame is too large")
-        try:
-            kind = _CODE_TO_KIND[code]
-        except KeyError as exc:
-            raise StreamProtocolError(f"Remote stream contains an unknown channel code: {code!r}") from exc
-        yield kind, await _read_exactly(source, size)
+            yield kind, offset, outcome
+            if kind == "terminal":
+                return
+        else:
+            if size > MAX_CHUNK:
+                raise StreamProtocolError("Stream frame is too large")
+            yield kind, offset, await source.readexactly(size)
+
+
+async def read_stream_frames(source):
+    """Read invocation frames; SSH carries no source offsets and ends at EOF."""
+    frames = read_frames(source)
+    try:
+        async for kind, offset, data in frames:
+            if offset:
+                raise StreamProtocolError("Unexpected remote stream offset")
+            yield kind, data
+            if kind == "terminal":
+                # The SSH invocation owns the pipe through EOF.
+                if await source.read(1):
+                    raise StreamProtocolError("Remote stream contains data after terminal frame")
+                return
+    except asyncio.IncompleteReadError as exc:
+        raise StreamProtocolError("Remote stream ended in the middle of a frame") from exc
+    finally:
+        await frames.aclose()
