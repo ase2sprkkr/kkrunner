@@ -9,7 +9,7 @@ import asyncio
 from ._helpers import save_snapshot
 
 from kkrunner import RunFileState
-from kkrunner.client import ExecutionClient, FileAccess, LocalTarget, SshTarget
+from kkrunner.client import ExecutionClient, LocalTarget, SshTarget
 from kkrunner.files import FileEntry, FileManifest, FileState, OutputFiles, OutputDeclarations
 from kkrunner.files.transport import requires_file_transfer
 from kkrunner.targets.implementations.unavailable import UnavailableTarget
@@ -23,13 +23,13 @@ def test_result_file_names_use_canonical_public_api():
 
 
 def test_result_file_retrieval_is_target_only():
-    local = FileAccess(LocalTarget())
-    remote = FileAccess(SshTarget("cluster"))
-    assert not local.target.supports_file_transfer
-    assert remote.target.supports_file_transfer
-    assert not requires_file_transfer(local.target)
-    assert requires_file_transfer(remote.target)
-    assert not requires_file_transfer(remote.target, shared_filesystem=True)
+    local = LocalTarget()
+    remote = SshTarget("cluster")
+    assert not local.supports_file_transfer
+    assert remote.supports_file_transfer
+    assert not requires_file_transfer(local)
+    assert requires_file_transfer(remote)
+    assert not requires_file_transfer(remote, shared_filesystem=True)
     assert not requires_file_transfer(UnavailableTarget({"kind": "unsupported"}))
 
 
@@ -112,7 +112,7 @@ def test_local_staging_versions_inputs_before_launch_and_caches_afterwards(tmp_p
     assert result.inputs.versions == before.inputs.versions
     assert all(version.state() is FileState.OVERWRITTEN for version in result.inputs.versions)
     assert tuple(result.outputs.versions_by_path().values())[0].is_current()
-    assert result.caches[0].availability_state == "available"
+    assert result.outputs.caches[0].availability_state == "available"
     assert cache.read_text() == "new cache"
 
 

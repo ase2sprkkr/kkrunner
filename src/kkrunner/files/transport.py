@@ -11,9 +11,10 @@ from kkrunner.targets.contracts import Operation
 from kkrunner.files.queries import _sources, checked_files, query_files
 from kkrunner.files.snapshots import local_snapshot, snapshot_destination, stream_snapshot
 from kkrunner.files.transfer import (
-    archive_compressions, relative_file_pairs, relative_transfer_name, send_archive, receive_archive,
+    archive_compressions, relative_file_map, relative_transfer_name, send_archive, receive_archive,
     publish_archive, discard_archive, receive_and_publish_archive,
 )
+from kkrunner.files.fingerprints import FileFingerprint
 from kkrunner.files.versions import FileVersion
 
 
@@ -45,19 +46,18 @@ def archive_compression(target):
 
 
 def _transfer_files(target, files, source_directory, destination_directory, *, upload,
-                          conditions=None, results=None, best_effort=False, digest=True):
+                          overwrite=True, expected_digests=None, results=None, best_effort=False, digest=True):
     if not target.supports_file_transfer:
         raise NotImplementedError("Target does not transfer files")
     local = Path(source_directory if upload else destination_directory).expanduser().resolve()
     remote = PurePosixPath(posixpath.normpath(os.fspath(destination_directory if upload else source_directory)))
     source_root, destination_root = (local, remote) if upload else (remote, local)
     source_path, destination_path = (Path, PurePosixPath) if upload else (PurePosixPath, Path)
-    pairs = relative_file_pairs(
+    members = relative_file_map(
         files, source_root, destination_root,
         source_path=source_path, destination_path=destination_path,
     )
-    names = tuple(name for _, name in pairs)
-    expected = set(names)
+    expected = members.keys()
     hashed = (expected if digest else set()) if isinstance(digest, bool) else {
         relative_transfer_name(path, destination_root, destination_path)
         for path in _sources(digest)
@@ -65,22 +65,22 @@ def _transfer_files(target, files, source_directory, destination_directory, *, u
     if not hashed <= expected:
         raise ValueError("Digest requested for a file outside the transfer")
     publication = {}
-    for path, condition in (conditions or {}).items():
+    for path, expected_digest in (expected_digests or {}).items():
         name = relative_transfer_name(path, destination_root, destination_path)
         if name not in expected or name in publication:
-            raise ValueError(f"Invalid publication condition: {path}")
-        if condition[1] is not None and name not in hashed:
-            raise ValueError("Expected digest requires content hashing")
-        publication[name] = condition
-    if not pairs:
+            raise ValueError(f"Invalid expected digest destination: {path}")
+        if digest is not True:
+            hashed.add(name)
+        publication[name] = expected_digest
+    if not members:
         return {} if results is None else results
     selection = True if hashed == expected else sorted(hashed)
     compression = archive_compression(target)
     if upload:
         digests = target.call_stream(
             Operation.standalone(receive_and_publish_archive), os.fspath(destination_root), compression,
-            names=names, digest=selection,
-            stream_from=partial(send_archive, source_root, compression=compression, files=pairs),
+            names=tuple(members), digest=selection,
+            stream_from=partial(send_archive, source_root, compression=compression, files=members),
         )
         if not isinstance(digests, dict) or digests.keys() != expected:
             raise OSError("Incomplete file transfer receipt")
@@ -91,8 +91,7 @@ def _transfer_files(target, files, source_directory, destination_directory, *, u
                     raise OSError("Invalid file transfer digest")
             elif value is not None:
                 raise OSError("Unexpected file transfer digest")
-        return {os.fspath(destination_root.joinpath(*PurePosixPath(target).parts)): digests[target]
-                for _, target in pairs}
+        return {os.fspath(destination_root / name): digests[name] for name in members}
 
     if results is None:
         results = {}
@@ -102,20 +101,20 @@ def _transfer_files(target, files, source_directory, destination_directory, *, u
         nonlocal receipts
         # Keep ownership even if the RPC fails after the callback returns.
         receipts = receive_archive(destination_root, compression, stream=stream,
-                                   names=names, digest=selection, best_effort=best_effort)
+                                   names=members, digest=selection, best_effort=best_effort)
 
     try:
         target.call_stream(
             Operation.standalone(send_archive), os.fspath(source_root), compression,
-            files=pairs, allow_member_errors=best_effort, stream_to=receive,
+            files=members, allow_member_errors=best_effort, stream_to=receive,
         )
     except BaseException:
         discard_archive(receipts)
         raise
     try:
-        publish_archive(receipts, conditions=publication, best_effort=best_effort)
+        publish_archive(receipts, overwrite=overwrite, expected_digests=publication, best_effort=best_effort)
     finally:
-        for name in names:
+        for name in members:
             if name not in receipts:
                 continue
             receipt = receipts[name]
@@ -124,7 +123,7 @@ def _transfer_files(target, files, source_directory, destination_directory, *, u
                 results[os.fspath(path)] = receipt
             else:
                 _, _, fingerprint, digest = receipt
-                results[os.fspath(path)] = FileVersion(path, fingerprint, digest)
+                results[os.fspath(path)] = FileVersion(path, FileFingerprint(*fingerprint), digest)
     return results
 
 
@@ -135,19 +134,20 @@ def put_files(target, files, source_directory, destination_directory, *, digest=
 
 
 def get_files(target, files, source_directory, destination_directory, *, results=None, digest=True,
-                    conditions=None, best_effort=False):
+                    overwrite=True, expected_digests=None, best_effort=False):
     """Return one absolute-destination map of FileVersions or error messages.
 
     An optional results mapping is populated and returned, preserving
     committed publications even when a later publication raises. Best-effort
     transfers record independent member errors as strings in the same map.
     Invalid archives and transport failures still raise for the entire batch.
-    With digest=False, versions contain only metadata identity. Conditions
-    map exact destination paths to (overwrite, expected digest).
+    Overwrite applies to the whole batch; expected_digests maps exact destination paths to digests.
+    Expected digests always require hashing; digest selects additional files
+    whose content identity the caller wants to retain.
     """
     return _transfer_files(target, files, source_directory, destination_directory,
                                  upload=False, results=results, digest=digest,
-                                 conditions=conditions, best_effort=best_effort)
+                                 overwrite=overwrite, expected_digests=expected_digests, best_effort=best_effort)
 
 
 def query_target_files(target, sources, *, root=None, digest=False, additional_sources=None):

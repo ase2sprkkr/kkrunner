@@ -2,7 +2,7 @@ import kkrunner.client.file_session as file_session_module
 from kkrunner.files import OutputFiles, OutputDeclarations
 from kkrunner.files import InputFiles
 from kkrunner import FilePlan
-from ._helpers import use_test_client
+from ._helpers import use_test_native
 
 from subprocess import CalledProcessError
 
@@ -51,7 +51,7 @@ def test_refresh_acknowledges_terminal_receipt_after_commit(tmp_path, monkeypatc
         calls.append(execution.backend_id)
 
     monkeypatch.setattr(client, "acknowledge", acknowledge)
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     record = manager.store.save(manager.new_record(
         directory=tmp_path, target=client.target, backend=client.backend,
     ))
@@ -92,8 +92,8 @@ def test_untracked_detached_completion_skips_empty_resource_handoffs(tmp_path, m
     async def observe(*args, **kwargs):
         return ExecutionStatus(RunState.FINISHED, return_code=0), None
 
-    monkeypatch.setattr(run._binding, "submit", submit)
-    monkeypatch.setattr(run._binding, "_observe", observe)
+    monkeypatch.setattr(run, "_submit_native", submit)
+    monkeypatch.setattr(run, "_observe_native", observe)
     def unexpected():
         pytest.fail("An untracked run must not claim or release file ownership")
 
@@ -158,7 +158,7 @@ def test_cancelled_ready_record_finishes_without_processor(tmp_path, monkeypatch
                           files=capture_result_files(record.files))
     cancelled = ready.update_native(ExecutionStatus(RunState.CANCELLED))
     assert cancelled.file_state == file_state
-    run = Run(None, client=ExecutionClient(DirectBackend), manager=manager, record=cancelled,
+    run = Run(manager=manager, record=cancelled,
               process_result=processed.append if processor else None, callback=notified.append)
     run._claim_observation()
 
@@ -203,7 +203,7 @@ def test_cancellation_confirmed_during_processing_claim_skips_callback(tmp_path,
         from kkrunner.runs.run import Run
 
         client = ExecutionClient(DirectBackend)
-        run = Run(None, client=client, manager=manager, record=ready,
+        run = Run(manager=manager, record=ready,
                   process_result=processed.append)
         run._claim_observation()
         try:
@@ -271,15 +271,15 @@ def test_completion_close_failure_prevents_collection_and_keeps_native_outcome(t
     def unexpected_collection(*args, **kwargs):
         pytest.fail("Collection requires successful stream closure")
 
-    monkeypatch.setattr(run._binding, "submit", submit)
-    monkeypatch.setattr(run._binding, "_observe", observe)
+    monkeypatch.setattr(run, "_submit_native", submit)
+    monkeypatch.setattr(run, "_observe_native", observe)
     monkeypatch.setattr(file_session_module, "collect_results", unexpected_collection)
     with pytest.raises(OSError, match="close failed"):
         run.run()
     saved = manager.store.get(run.id)
     assert saved.file_state == RunFileState.FAILED
     assert saved.files.captured_at is None
-    assert saved.files.stdout.availability_state == "failed"
+    assert saved.files.outputs.stdout.availability_state == "failed"
     assert saved.state == RunState.FINISHED
     assert saved.return_code == 0
     assert not hasattr(run, "_file_session")
@@ -294,8 +294,8 @@ def test_live_completion_consumes_committed_record_not_job_status(tmp_path, monk
     async def observe(*args, **kwargs):
         return ExecutionStatus(RunState.FINISHED, return_code=0), None
 
-    monkeypatch.setattr(run._binding, "submit", submit)
-    monkeypatch.setattr(run._binding, "_observe", observe)
+    monkeypatch.setattr(run, "_submit_native", submit)
+    monkeypatch.setattr(run, "_observe_native", observe)
     assert not hasattr(run, "status")
     result = run.run()
     assert result.state is RunState.FINISHED
@@ -318,11 +318,11 @@ def test_failed_collection_never_exposes_unverified_result_paths(tmp_path, monke
 
     def collect(record, **kwargs):
         assert run.result is None
-        return dict(files=record.files, file_state=RunFileState.FAILED,
+        return record, dict(files=record.files, file_state=RunFileState.FAILED,
                     file_failure_phase=FailurePhase.FILES, file_message=str(failure)), failure
 
-    monkeypatch.setattr(run._binding, "submit", submit)
-    monkeypatch.setattr(run._binding, "_observe", observe)
+    monkeypatch.setattr(run, "_submit_native", submit)
+    monkeypatch.setattr(run, "_observe_native", observe)
     from kkrunner.runs import processing as processing_module
     monkeypatch.setattr(processing_module, "collect_result_files", collect)
     with pytest.raises(OSError, match="collection failed"):
@@ -337,7 +337,7 @@ def test_failed_observation_setup_settles_only_after_ownership_is_released(tmp_p
     def submit(*args, **kwargs):
         return "native-1", ExecutionStatus(RunState.RUNNING), None
 
-    monkeypatch.setattr(run._binding, "submit", submit)
+    monkeypatch.setattr(run, "_submit_native", submit)
     run.submit()
 
     failure = OSError("observation setup failed")
@@ -373,8 +373,8 @@ def test_completion_callback_cannot_replace_pending_result(tmp_path, monkeypatch
     async def observe(*args, **kwargs):
         return ExecutionStatus(RunState.FINISHED, return_code=0, output_pending=True), None
 
-    monkeypatch.setattr(run._binding, "submit", submit)
-    monkeypatch.setattr(run._binding, "_observe", observe)
+    monkeypatch.setattr(run, "_submit_native", submit)
+    monkeypatch.setattr(run, "_observe_native", observe)
     with pytest.raises(ProcessingPending, match="still being published") as first:
         run.run()
     assert first.value is run.exception
@@ -396,7 +396,7 @@ def test_failed_ack_is_reconciled_without_changing_terminal_outcome(tmp_path, mo
         return True
 
     monkeypatch.setattr(client, "acknowledge", acknowledge)
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     record = manager.store.save(manager.new_record(
         directory=tmp_path, target=client.target, backend=client.backend,
     ))
@@ -494,7 +494,7 @@ def test_download_retry_retains_backend_receipt_until_success(tmp_path, monkeypa
     acknowledgements = []
     client = ExecutionClient(SupervisedBackend)
     monkeypatch.setattr(client, "acknowledge", lambda execution: acknowledgements.append(execution.backend_id) or True)
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     path = tmp_path / "out"
     record = manager.store.save(manager.new_record(
         directory=tmp_path,
@@ -549,6 +549,7 @@ def _tracked_test_run(tmp_path, monkeypatch, *, process_result=None, output_file
     client = ExecutionClient(SupervisedBackend)
     monkeypatch.setattr(client, "acknowledge_submission", Mock(return_value=None))
     monkeypatch.setattr(client, "acknowledge", lambda execution: None)
+    use_test_native(monkeypatch, client)
     manager = RunManager(RunStore(tmp_path / "runs"))
     run = client.create_run(ExecutionSpec(("instant",), file_plan=FilePlan(directory=tmp_path, output_file=output_file)), tracked=manager,
         process_result=process_result,
@@ -622,8 +623,8 @@ def test_confirmed_identity_is_durable_before_observation(tmp_path, monkeypatch)
         assert run.state == run.record.state == RunState.FINISHED
         return ExecutionStatus(RunState.FINISHED, return_code=0), None
 
-    monkeypatch.setattr(job._binding, "submit", submit)
-    monkeypatch.setattr(job._binding, "_observe", observe)
+    monkeypatch.setattr(job, "_submit_native", submit)
+    monkeypatch.setattr(job, "_observe_native", observe)
     run.run()
     assert len(observed) == 1
     assert observed[0].state == RunState.FINISHED
@@ -647,8 +648,8 @@ def test_observation_interrupted_after_acceptance_is_not_submission_failure(tmp_
         assert manager.store.get(run.id).execution.backend_id == "native-1"
         raise asyncio.CancelledError("observation interrupted")
 
-    monkeypatch.setattr(run._binding, "submit", submit)
-    monkeypatch.setattr(run._binding, "_observe", observe)
+    monkeypatch.setattr(run, "_submit_native", submit)
+    monkeypatch.setattr(run, "_observe_native", observe)
     # Python 3.9 may discard the message when propagating cancellation
     # across a Task boundary. The native identity and outcome must survive.
     with pytest.raises(asyncio.CancelledError):
@@ -674,8 +675,8 @@ def test_missing_submit_identity_does_not_start_observation(tmp_path, monkeypatc
     async def observe(*args, **kwargs):
         pytest.fail("No identity to observe")
 
-    monkeypatch.setattr(run._binding, "submit", submit)
-    monkeypatch.setattr(run._binding, "_observe", observe)
+    monkeypatch.setattr(run, "_submit_native", submit)
+    monkeypatch.setattr(run, "_observe_native", observe)
     with pytest.raises(ObservationUnavailable, match="no execution identity"):
         run.run()
     assert run.backend_id is None
@@ -693,10 +694,9 @@ def test_known_backend_identity_survives_failed_client_submission(tmp_path, monk
         from kkrunner.backends.contracts import ObservationUnavailable
         reserved.append(manager.store.get(run.id).execution)
         # Recovery must use the committed configuration, not a new client config.
-        monkeypatch.setattr(run.client, "backend", None)
         raise ObservationUnavailable("client could not start observer", backend_id="native-1")
 
-    monkeypatch.setattr(run._binding, "submit", accepted_but_reply_lost)
+    monkeypatch.setattr(run, "_submit_native", accepted_but_reply_lost)
     with pytest.raises(OSError, match="could not start observer"):
         run.submit()
     saved = manager.store.get(run.id)
@@ -732,7 +732,7 @@ def test_submission_cleanup_failure_cannot_hide_pre_submit_error_or_skip_persist
         assert not hasattr(run, "_file_session")
         raise original
 
-    monkeypatch.setattr(run._binding, "submit", failed_submit)
+    monkeypatch.setattr(run, "_submit_native", failed_submit)
     with pytest.raises(SubmissionNotStarted) as caught:
         (run.run if operation == "run" else run.submit)()
     assert "cleanup also failed" in caplog.text
@@ -765,8 +765,8 @@ def test_native_close_interrupt_does_not_replace_submission_failure(
         closed.append(True)
         return None, interruption
 
-    monkeypatch.setattr(run._binding, "submit", reject)
-    monkeypatch.setattr(run._binding, "close", close)
+    monkeypatch.setattr(run, "_submit_native", reject)
+    monkeypatch.setattr(run, "_close_call", close)
     with pytest.raises(type(failure)) as caught:
         getattr(run, operation)()
     assert caught.value is failure
@@ -778,12 +778,12 @@ def test_native_close_interrupt_does_not_replace_submission_failure(
         assert saved.state is RunState.FAILED
         assert saved.failure_phase is FailurePhase.SUBMISSION
         assert saved.file_state is RunFileState.DONE
-        assert saved.files.stdout.availability_state == "skipped"
+        assert saved.files.outputs.stdout.availability_state == "skipped"
         assert not saved.is_active
     else:
         assert saved.state is RunState.SUBMITTING
         assert saved.is_active
-        assert saved.files.stdout.availability_state == "pending"
+        assert saved.files.outputs.stdout.availability_state == "pending"
     assert saved.message == str(failure)
     owner = manager.store.observation_lock(saved)
     assert owner.acquire(blocking=False)
@@ -801,7 +801,7 @@ def test_interrupted_rejection_publication_settles_without_resubmitting(
     run, manager = _tracked_test_run(tmp_path, monkeypatch, output_file="out")
     failure = SubmissionNotStarted("confirmed submission rejection")
     submit = Mock(side_effect=failure)
-    monkeypatch.setattr(run._binding, "submit", submit)
+    monkeypatch.setattr(run, "_submit_native", submit)
     update_native = RunRecord.update_native
     attempts = []
 
@@ -829,7 +829,7 @@ def test_interrupted_rejection_publication_settles_without_resubmitting(
     assert saved.message == str(failure)
     assert saved.execution.backend_id is None
     assert saved.file_state is RunFileState.DONE
-    assert saved.files.stdout.availability_state == "skipped"
+    assert saved.files.outputs.stdout.availability_state == "skipped"
     assert not saved.is_active
     assert run._native_scope is None
     owner = manager.store.observation_lock(saved)
@@ -884,7 +884,7 @@ def test_uncertain_submission_preserves_application_files(tmp_path, monkeypatch)
         from kkrunner.backends.contracts import ObservationUnavailable
         raise ObservationUnavailable("lost reply", backend_id="native-1")
 
-    monkeypatch.setattr(run._binding, "submit", accepted_but_reply_lost)
+    monkeypatch.setattr(run, "_submit_native", accepted_but_reply_lost)
     with pytest.raises(OSError, match="lost reply"):
         run.submit()
     assert manager.store.get(run.id).state == RunState.UNKNOWN
@@ -994,7 +994,7 @@ def test_completion_publishes_owned_manifest_once_and_retains_native_progress(tm
         run._set_file_state(files=manifest, file_state=RunFileState.DONE)
     assert run.exception is None
     assert len(calls) == 1 and calls[0] is manifest
-    assert run.files.stdout.local_path == str(path)
+    assert run.files.outputs.stdout.local_path == str(path)
     assert run.return_code == 0
     assert run.file_state == RunFileState.DONE
 
@@ -1027,7 +1027,6 @@ def test_completion_uses_first_failed_file_diagnostic(tmp_path, monkeypatch, mes
     fields = collection_fields(observed)
     if launch_failed:
         assert fields["files"].outputs[2].availability_state == "skipped"
-    monkeypatch.setattr(FileManifest, "failed_files", property(unexpected))
     with manager.store.observation_lock(record):
         from kkrunner.runs.processing import publish_completion
         _, run.result, run._exception = publish_completion(
@@ -1057,7 +1056,7 @@ def test_successful_completion_does_not_reclassify_files(tmp_path, monkeypatch):
     def unexpected(_):
         pytest.fail("Completion must not classify already classified files again")
 
-    monkeypatch.setattr(FileManifest, "failed_files", property(unexpected))
+    monkeypatch.setattr(FileManifest, "first_failed_file", property(unexpected))
     with manager.store.observation_lock(record):
         run._set_file_state(**fields)
     assert run.exception is None
@@ -1081,7 +1080,7 @@ def test_historical_retrieval_cannot_write_into_active_run(tmp_path, monkeypatch
                         lambda *a, **k: pytest.fail("Conflicting or already available files must not be downloaded"))
     client = ExecutionClient(target=SshTarget("loopback"))
     manager = RunManager(RunStore(tmp_path / "runs"))
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     entry = FileEntry(str(path), str(source))
     manifest = FileManifest(
         inputs=(entry,) if historical_input else (),
@@ -1119,7 +1118,7 @@ def test_receipt_reconciliation_does_not_create_client_for_backend_without_recei
     def unexpected(*args, **kwargs):
         pytest.fail("No backend receipt exists to acknowledge")
 
-    monkeypatch.setattr(manager, "client_for", unexpected)
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", unexpected)
     record = manager.store.save(manager.new_record(directory=tmp_path, backend=BackendConfig(backend)))
     record = save_snapshot(record, state=RunState.RUNNING,
                                 execution=record.execution.submitted("native-job"))
@@ -1133,7 +1132,7 @@ def test_receipt_reconciliation_does_not_create_client_for_backend_without_recei
 def test_submission_acknowledgement_is_reconciled_explicitly(tmp_path, monkeypatch):
     manager = RunManager(RunStore(tmp_path / "runs"))
     client = ExecutionClient(SupervisedBackend)
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     record = manager.store.save(manager.new_record(
         directory=tmp_path, target=client.target, backend=client.backend,
         submission_key="b" * 32,
@@ -1162,7 +1161,7 @@ def test_submission_acknowledgement_is_reconciled_explicitly(tmp_path, monkeypat
 def test_refresh_of_old_snapshot_does_not_repeat_result_ack(tmp_path, monkeypatch):
     manager = RunManager(RunStore(tmp_path / "runs"))
     client = ExecutionClient(SupervisedBackend)
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     calls = []
 
     def acknowledge(execution):
@@ -1201,7 +1200,7 @@ def test_complete_waits_for_confirmed_publication(tmp_path, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("No backend status request is needed for supplied terminal facts")
 
-    monkeypatch.setattr(manager, "client_for", unexpected)
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", unexpected)
     pending = manager.complete(record, ExecutionStatus(RunState.FINISHED, return_code=0, output_pending=True))
     assert pending.state == RunState.FINISHED
     assert pending.file_state == RunFileState.WAITING
@@ -1242,7 +1241,7 @@ def test_submission_error_after_terminal_evidence_cannot_rewrite_native_result(t
         run._record_native(ExecutionStatus(RunState.FINISHED, return_code=0), backend_id="native-1")
         raise ConnectionError("reply lost after confirmed exit")
 
-    monkeypatch.setattr(run._binding, "submit", failed_reply)
+    monkeypatch.setattr(run, "_submit_native", failed_reply)
     with pytest.raises(ConnectionError, match="reply lost"):
         run.submit()
     saved = manager.store.get(run.id)
@@ -1257,7 +1256,7 @@ def test_recovered_identity_and_manifest_are_visible_on_existing_run(tmp_path, m
     def lost_reply(*args, **kwargs):
         raise ConnectionError("reply lost")
 
-    monkeypatch.setattr(run._binding, "submit", lost_reply)
+    monkeypatch.setattr(run, "_submit_native", lost_reply)
     with pytest.raises(ConnectionError):
         run.submit()
 
@@ -1270,7 +1269,6 @@ def test_recovered_identity_and_manifest_are_visible_on_existing_run(tmp_path, m
     monkeypatch.setattr(manager, "refresh", refresh)
     assert run.refresh() == RunState.RUNNING
     assert run.backend_id == "recovered"
-    assert not hasattr(run._binding, "backend_id")
     assert run.files is run.record.files
     observed = []
 
@@ -1279,7 +1277,7 @@ def test_recovered_identity_and_manifest_are_visible_on_existing_run(tmp_path, m
         observed.append(identity)
         return ExecutionStatus(RunState.CANCELLED)
 
-    monkeypatch.setattr(run._binding, "cancel", cancel)
+    monkeypatch.setattr(run, "_cancel_native", cancel)
     run.cancel()
     assert observed == ["recovered"]
 
@@ -1309,9 +1307,9 @@ def test_live_tracked_cancel_does_not_reclaim_owned_files(tmp_path, monkeypatch)
     def unexpected(*args, **kwargs):
         pytest.fail("The live Run already owns file completion")
 
-    monkeypatch.setattr(run._binding, "submit", submit)
-    monkeypatch.setattr(run._binding, "cancel", cancel)
-    monkeypatch.setattr(run._binding, "_observe", observe)
+    monkeypatch.setattr(run, "_submit_native", submit)
+    monkeypatch.setattr(run, "_cancel_native", cancel)
+    monkeypatch.setattr(run, "_observe_native", observe)
     monkeypatch.setattr(manager, "_apply_file_observation", unexpected)
 
     assert run.run().state == RunState.CANCELLED
@@ -1332,7 +1330,7 @@ def test_tracked_cancel_shares_result_until_file_observation_is_published(tmp_pa
     def submit(*args, **kwargs):
         return "native-1", ExecutionStatus(RunState.RUNNING), None
 
-    monkeypatch.setattr(run._binding, "submit", submit)
+    monkeypatch.setattr(run, "_submit_native", submit)
     run.submit()
 
     calls = []
@@ -1355,7 +1353,7 @@ def test_tracked_cancel_shares_result_until_file_observation_is_published(tmp_pa
         return ExecutionStatus(RunState.CANCELLED, return_code=-15)
 
     monkeypatch.setattr(manager, "_apply_file_observation", publish)
-    monkeypatch.setattr(run._binding, "cancel", cancel)
+    monkeypatch.setattr(run, "_cancel_native", cancel)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(run.cancel)
         try:
@@ -1462,11 +1460,12 @@ def test_collection_classifies_new_progress_without_replacing_committed_record(t
         directory=tmp_path, processing_required=processing_required,
         files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(tmp_path / "out"), availability_state="pending"))),
     ).update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
-    captured = capture_result_files(record.files.skip_pending_files())
-    fields = collection_fields(record, files=captured, file_state=RunFileState.COLLECTING)
+    record = record.update_files(files=record.files.freeze_outputs(), file_state=RunFileState.COLLECTING)
+    captured = capture_result_files(record.files.settle_pending_files())
+    fields = collection_fields(record, files=captured)
     assert fields["files"] == captured
     assert fields["file_state"] is (RunFileState.READY if processing_required else RunFileState.DONE)
-    assert record.file_state is RunFileState.DISCOVERING
+    assert record.file_state is RunFileState.COLLECTING
     assert record.files.captured_at is None
 
 
@@ -1879,3 +1878,48 @@ def test_collection_outcome_uses_confirmed_native_facts(tmp_path, monkeypatch):
     assert error is None
     assert outcome.state == confirmed.state == RunState.CANCELLED
     assert outcome.return_code == confirmed.return_code == 1
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_collection_consumes_native_facts_from_discovery_checkpoint(tmp_path, monkeypatch, historical):
+    from kkrunner.runs.records import RunRecord
+    from kkrunner.runs.run import Run
+
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    record = manager.store.save(manager.new_record(directory=tmp_path, processing_required=True))
+    record = record.update_native(ExecutionStatus(RunState.FINISHED))
+    assert record.file_state == RunFileState.DISCOVERING
+    writes = []
+    update_files = RunRecord.update_files
+    collect = file_session_module.collect_results
+
+    def publish(record, **fields):
+        state = fields.get("file_state")
+        writes.append(state)
+        if state == RunFileState.COLLECTING:
+            record = record.update_native(ExecutionStatus(RunState.CANCELLED, return_code=1))
+        return update_files(record, **fields)
+
+    def verify(target, files, status, **kwargs):
+        assert status.state == RunState.CANCELLED
+        assert status.return_code == 1
+        return collect(target, files, status, **kwargs)
+
+    monkeypatch.setattr(RunRecord, "update_files", publish)
+    monkeypatch.setattr(file_session_module, "collect_results", verify)
+    if historical:
+        completed = manager.collect_files(record)
+    else:
+        run = Run(manager=manager, record=record,
+                  process_result=lambda _: pytest.fail("Confirmed cancellation forbids processing"))
+        run._claim_observation()
+        run._finish()
+        assert run.exception is None
+        assert run.result.state == RunState.CANCELLED
+        completed = run.record
+
+    assert writes == [RunFileState.COLLECTING, RunFileState.DONE]
+    assert completed == manager.store.get(record.id)
+    assert completed.state == RunState.CANCELLED
+    assert completed.file_state == RunFileState.DONE
+    assert completed.files.captured_at is not None

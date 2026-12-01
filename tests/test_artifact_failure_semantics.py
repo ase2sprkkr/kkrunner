@@ -1,6 +1,6 @@
 """Execution outcome and file availability are independent persisted facts."""
 
-from ._helpers import use_test_client
+from ._helpers import use_test_native
 
 from unittest.mock import AsyncMock, Mock
 
@@ -127,8 +127,8 @@ def test_retry_failed_download_preserves_backend_then_captures_clean_snapshot(tm
         assert resumed.state is RunState.FINISHED
         assert resumed.file_state is RunFileState.COLLECTING
         assert resumed.execution == failed.execution
-        assert resumed.files.stdout.availability_state == "pending"
-        assert resumed.files.stdout.availability_message is None
+        assert resumed.files.outputs.stdout.availability_state == "pending"
+        assert resumed.files.outputs.stdout.availability_message is None
         assert resumed.finished_at is None
         assert resumed.file_failure_phase is None
         assert output.read_bytes() == b"partial"
@@ -142,7 +142,7 @@ def test_retry_failed_download_preserves_backend_then_captures_clean_snapshot(tm
     monkeypatch.setattr(file_session_module, "collect_results", collect)
     complete = manager.collect_files(initial.id)
     assert complete.state is RunState.FINISHED
-    assert complete.files.failed_files == ()
+    assert complete.files.first_failed_file is None
     assert complete.files.captured_at is not None
     assert len(complete.files.outputs.versions_by_path()) == 1
     assert all(version.is_current() for version in complete.files.outputs.versions_by_path().values())
@@ -179,7 +179,7 @@ def test_collect_files_retains_previously_available_artifacts(tmp_path, monkeypa
     def collect(target, manifest, status, **kwargs):
         retried = manager.store.get(record.id)
         assert manifest == retried.files
-        assert retried.files.stdout.availability_state == "available"
+        assert retried.files.outputs.stdout.availability_state == "available"
         assert retried.files.outputs[0].availability_state == "pending"
         assert retried.files.outputs[0].availability_message is None
         output.write_text("already available")
@@ -202,7 +202,7 @@ def test_refresh_captures_local_diagnostics(tmp_path, monkeypatch, state, code, 
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     client = ExecutionClient(SupervisedBackend)
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     path = tmp_path / "run.out"
     path.write_text("diagnostic")
     record = manager.store.save(manager.new_record(directory=tmp_path, backend=client.backend,
@@ -245,7 +245,7 @@ def test_diagnostic_capture_error_preserves_native_outcome(tmp_path, monkeypatch
     assert saved.failure_phase is phase
     assert saved.message == "native outcome"
     assert saved.files.captured_at is None
-    assert saved.files.stdout.availability_state == "available"
+    assert saved.files.outputs.stdout.availability_state == "available"
 
 
 @pytest.mark.parametrize("operation", ("update", "refresh"))
@@ -256,7 +256,7 @@ def test_failed_launch_is_terminal_without_result_collection(tmp_path, monkeypat
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     client = ExecutionClient(SupervisedBackend, target=SshTarget("cluster"))
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     output = tmp_path / "stale.out"
     output.write_text("old output")
     record = manager.store.save(manager.new_record(
@@ -277,7 +277,7 @@ def test_failed_launch_is_terminal_without_result_collection(tmp_path, monkeypat
     saved = manager._apply_file_observation(record.update_native(status)) if operation == "update" else manager.refresh((record,), retrieve_ended=True)[0]
     assert saved.state == RunState.FAILED
     assert saved.failure_phase == FailurePhase.LAUNCH
-    assert saved.files.stdout.availability_state == "skipped"
+    assert saved.files.outputs.stdout.availability_state == "skipped"
     assert saved.files.captured_at is None
     assert not saved.files.outputs.versions_by_path()
     assert output.read_text() == "old output"

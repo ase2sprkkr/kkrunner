@@ -436,12 +436,22 @@ def test_slurm_accounting_absence_is_not_proof_of_no_submission(monkeypatch):
     assert slurm.recover("run", submitted_at="2026-10-13T08:00:00+02:00") is None
 
 
-def test_slurm_recovery_rejects_ambiguous_live_jobs(monkeypatch):
+@pytest.mark.parametrize("accounting", [False, True])
+def test_slurm_recovery_rejects_ambiguous_jobs(monkeypatch, accounting):
     marker = slurm.submission_marker("duplicate")
-    monkeypatch.setattr(slurm, "_scheduler_output", lambda argv:
-                        f"123|{marker}|RUNNING\n124|{marker}|PENDING\n")
+    commands = []
+
+    def output(argv):
+        commands.append(argv[0])
+        if argv[0] == "squeue":
+            return "" if accounting else f"123|{marker}|RUNNING\n124|{marker}|PENDING\n"
+        assert accounting and argv[0] == "sacct"
+        return f"123|{marker}\n124|{marker}\n"
+
+    monkeypatch.setattr(slurm, "_scheduler_output", output)
     with pytest.raises(RuntimeError, match="Multiple Slurm jobs"):
-        slurm.recover("duplicate")
+        slurm.recover("duplicate", submitted_at="2026-10-13T08:00:00")
+    assert commands == (["squeue", "sacct"] if accounting else ["squeue"])
 
 
 def test_slurm_recovery_propagates_accounting_query_error(monkeypatch):
@@ -783,8 +793,13 @@ def test_stopped_slurm_poll_worker_releases_waiters(monkeypatch):
         target = Target()
         waiter = asyncio.create_task(waits.wait_slurm(target, handle()))
         await entered.wait()
+        explicit = asyncio.create_task(waits.status_slurm(target, [handle()]))
+        await asyncio.sleep(0)
         worker = waits._groups[target].task
         worker.cancel()
+        status, = await explicit
+        assert status.state == RunState.UNKNOWN
+        assert "worker stopped" in status.message
         facts = await waiter
         assert facts["state"] == "unknown"
         assert "worker stopped" in facts["error"]
@@ -1035,7 +1050,8 @@ def test_explicit_slurm_status_returns_first_unknown_without_waiting(monkeypatch
     async def exercise():
         waiter = asyncio.create_task(waits.wait_slurm(target, identity))
         explicit = await waits.status_slurm(target, [identity, identity])
-        assert [reply["state"] for reply in explicit] == ["unknown", "unknown"]
+        assert [reply.state for reply in explicit] == [RunState.UNKNOWN, RunState.UNKNOWN]
+        assert explicit[0] is explicit[1]
         assert (await waiter)["state"] == "finished"
 
     run_on_client_loop_sync(asyncio.wait_for, exercise(), 3)
@@ -1070,7 +1086,7 @@ def test_explicit_status_wakes_backoff_without_using_cached_facts(monkeypatch):
         try:
             assert await asyncio.to_thread(paused.wait, 2)
             replies = await waits.status_slurm(target, [identity])
-            assert replies[0]["state"] == "finished"
+            assert replies[0].state == RunState.FINISHED
             assert (await waiter)["state"] == "finished"
         finally:
             waiter.cancel()
@@ -1118,7 +1134,7 @@ def test_explicit_slurm_status_joins_inflight_poll_and_cancellation_is_independe
             assert not waiter.done() and not requests[1].done()
             release.set()
             assert (await waiter)["state"] == "finished"
-            assert (await requests[1])[0]["state"] == "finished"
+            assert (await requests[1])[0].state == RunState.FINISHED
         finally:
             release.set()
             for task in [waiter, *requests]:

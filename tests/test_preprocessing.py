@@ -81,7 +81,7 @@ def test_preprocessing_failure_never_submits_and_releases_reservation(tmp_path, 
         assert record.file_state == RunFileState.FAILED
         assert record.file_failure_phase == FailurePhase.PREPROCESSING
         assert record.files.captured_at is None
-        assert record.files.stdout.availability_state == "skipped"
+        assert record.files.outputs.stdout.availability_state == "skipped"
     assert not (tmp_path / "out").exists()
     replacement = client.create_run(replace(spec, file_plan=replace(spec.file_plan, input_files=())), tracked=manager if tracked else False)
     replacement.run()
@@ -295,12 +295,12 @@ def test_attachment_cannot_open_files_owned_by_another_client(tmp_path, monkeypa
     def open_owned_files(*args, **kwargs):
         pytest.fail("attachment accessed a run owned by another client")
 
-    monkeypatch.setattr(client, "status", open_owned_files)
-    from kkrunner.client.backend_execution import ExecutionBinding
-    monkeypatch.setattr(ExecutionBinding, "__init__", open_owned_files)
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", open_owned_files)
+    from kkrunner import Run
+    monkeypatch.setattr(Run, "__init__", open_owned_files)
     with manager.store.observation_lock(active):
         with pytest.raises(RuntimeError, match="live client"):
-            manager.attach(active, client=client)
+            manager.attach(active)
 
 
 def test_writable_input_aliases_merge_and_stream_flush_is_reserved(tmp_path):
@@ -713,17 +713,17 @@ def test_attach_transfers_file_ownership_only_on_success(tmp_path, monkeypatch, 
     def interrupted(*args):
         raise KeyboardInterrupt("status interrupted")
 
-    monkeypatch.setattr(client, "status", interrupted)
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", interrupted)
     with pytest.raises(KeyboardInterrupt, match="status interrupted"):
-        manager.attach(active, client=client)
+        manager.attach(active)
 
-    monkeypatch.setattr(client, "status", lambda *args: (ExecutionStatus(RunState.RUNNING),))
-    attached = manager.attach(active, client=client)
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", lambda *args: (ExecutionStatus(RunState.RUNNING),))
+    attached = manager.attach(active)
     try:
         with pytest.raises(RuntimeError, match="live client"):
-            manager.attach(active, client=client)
+            manager.attach(active)
     finally:
         attached.close()
 
-    reopened = manager.attach(active, client=client)
+    reopened = manager.attach(active)
     reopened.close()

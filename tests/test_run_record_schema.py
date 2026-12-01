@@ -40,7 +40,13 @@ def test_only_current_run_record_schema_is_supported(tmp_path, schema_version):
 
 
 @pytest.mark.parametrize("backend_id", (None, "backend-42"))
-def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backend_id):
+@pytest.mark.parametrize("backend_name", ("direct", "psij", "slurm", "kkrunner"))
+def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backend_id, backend_name):
+    from kkrunner.backends.config import BackendConfig
+    from kkrunner.targets import SshTarget
+
+    target = LocalTarget() if backend_name == "direct" else SshTarget("cluster")
+    directory = WorkingDirectory(str(tmp_path), None if target.is_local else "/work")
     store = RunStore(tmp_path / "runs")
     created_at = "2026-10-17T12:34:56+00:00"
     record = RunRecord(
@@ -49,7 +55,7 @@ def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backen
         file_state=RunFileState.WAITING,
         created_at=created_at,
         updated_at=created_at,
-        execution=ExecutionMetadata(LocalTarget(), WorkingDirectory(str(tmp_path)), backend_id),
+        execution=ExecutionMetadata(target, directory, backend_id, backend=BackendConfig(backend_name)),
         files=FileManifest(),
         metadata={"test": {"task": "DOS"}},
         processing_required=True,
@@ -181,8 +187,6 @@ def test_history_mutations_reject_invalid_run_ids(tmp_path, run_id):
     with pytest.raises(ValueError, match="filename component"):
         store.reassign_project(run_id, "project", expected_project_id=None)
     with pytest.raises(ValueError, match="filename component"):
-        store.get(run_id)
-    with pytest.raises(ValueError, match="filename component"):
         store.forget(run_id)
     assert store.runs() == ()
 
@@ -245,6 +249,8 @@ def test_noop_mutation_finishes_interrupted_history_move(tmp_path, operation):
                            file_state=RunFileState.DONE)
     destination = store._path(record)
     active = store.directory / "active" / destination.name
+    original = destination.read_bytes()
+    before = destination.stat()
     destination.rename(active)
 
     def mutate():
@@ -253,13 +259,14 @@ def test_noop_mutation_finishes_interrupted_history_move(tmp_path, operation):
         return store.reassign_project(record.id, record.project_id,
                                       expected_project_id=record.project_id)
 
-    assert mutate() == record
-    assert destination.is_file()
-    assert not active.exists()
-    before = destination.stat()
-    assert mutate() == record
-    assert destination.stat().st_ino == before.st_ino
-    assert destination.stat().st_mtime_ns == before.st_mtime_ns
+    # Recover the interrupted rename, then repeat the same no-op mutation.
+    for _ in range(2):
+        assert mutate() == record
+        assert not active.exists()
+        assert destination.read_bytes() == original
+        assert store.get(record.id) == record
+        assert destination.stat().st_ino == before.st_ino
+        assert destination.stat().st_mtime_ns == before.st_mtime_ns
 
 
 def test_failed_declarations_round_trip_as_diagnostics(tmp_path):
@@ -269,7 +276,8 @@ def test_failed_declarations_round_trip_as_diagnostics(tmp_path):
     from dataclasses import asdict
     restored = FileManifest.from_dict(json.loads(json.dumps(asdict(manifest))))
     assert restored == manifest
-    assert restored.failed_files == (declaration,)
+    assert restored.failed_declarations == (declaration,)
+    assert restored.first_failed_file is restored.failed_declarations[0]
     assert not tuple(restored.namespace_entries())
 
 
@@ -380,3 +388,20 @@ def test_history_never_defaults_missing_backend_configuration(tmp_path, missing)
     with pytest.raises(CorruptRunRecord, match="backend"):
         store.get(record.id)
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("name,value", [
+    ("state", "running"), ("file_state", "waiting"),
+    ("failure_phase", "execution"), ("file_failure_phase", "download"),
+])
+def test_record_runtime_requires_typed_lifecycle_values(tmp_path, name, value):
+    record = RunRecord.new(directory=tmp_path)
+    with pytest.raises(TypeError, match="typed"):
+        replace(record, **{name: value})
+    data = json.loads(json.dumps(record.to_dict()))
+    data[name] = value
+    restored = RunRecord.from_dict(data)
+    assert getattr(restored, name).value == value
+    data[name] = "invalid"
+    with pytest.raises(ValueError):
+        RunRecord.from_dict(data)

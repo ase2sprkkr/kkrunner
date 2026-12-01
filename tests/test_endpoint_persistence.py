@@ -15,6 +15,9 @@ def test_endpoint_transport_host():
     remote = ExecutionClient(target=SshTarget("cluster"))
     assert local.target.host is None
     assert remote.target.host == "cluster"
+    assert remote.target == SshTarget("cluster", python_command=("python3",))
+    assert remote.target != SshTarget("cluster.example.org")
+    assert local.target != remote.target
 
 
 def test_run_store_roundtrips_transport_and_backend_independently(tmp_path):
@@ -34,7 +37,7 @@ def test_run_store_roundtrips_transport_and_backend_independently(tmp_path):
     assert isinstance(loaded.execution.target, SshTarget)
 
 
-def test_manager_reconstructs_local_supervised_client_after_restart(tmp_path):
+def test_record_reconstructs_local_supervised_configuration_after_restart(tmp_path):
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
     record = manager.new_record(
@@ -42,14 +45,12 @@ def test_manager_reconstructs_local_supervised_client_after_restart(tmp_path):
         metadata={"example": {"task": "DOS"}}, processing_required=True,
     )
     store.save(record)
-    restarted = RunManager(store)
-    client = restarted.client_for(store.get(record.id))
-    assert isinstance(client, ExecutionClient)
-    assert client.target == LocalTarget()
-    assert client.backend.implementation is SupervisedBackend
+    execution = RunManager(store).store.get(record.id).execution
+    assert execution.target == LocalTarget()
+    assert execution.backend.implementation is SupervisedBackend
 
 
-def test_attach_reconstructs_client_and_passes_persisted_attachment(tmp_path, monkeypatch):
+def test_attach_uses_persisted_configuration_without_client(tmp_path, monkeypatch):
     store = RunStore(tmp_path / "runs")
     transport = SshTarget("cluster")
     backend = BackendConfig("kkrunner")
@@ -66,24 +67,24 @@ def test_attach_reconstructs_client_and_passes_persisted_attachment(tmp_path, mo
 
     openings = []
 
-    def query(client, *executions):
+    def query(*executions):
         execution, = executions
-        openings.append((client, execution))
+        openings.append(execution)
         return (ExecutionStatus(RunState.RUNNING),)
 
-    monkeypatch.setattr(ExecutionClient, "status", query)
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", query)
     restarted = RunManager(store)
     attached = restarted.attach(record.id, process_result=lambda outcome: outcome)
     try:
-        assert attached.client.target == transport
-        assert attached.client.backend == backend
-        assert attached.client is openings[0][0]
-        assert openings[0][1] == record.execution
+        assert attached.execution.target == transport
+        assert attached.execution.backend == backend
+        assert attached.execution.target is openings[0].target
+        assert openings[0] == record.execution
         assert attached.files == record.files
         assert not hasattr(attached, "_file_session")
         assert attached.backend_id == "native-job-42"
         assert attached._native_scope is None
-        assert attached._binding._call is None
+        assert attached._call is None
         assert len(openings) == 1
     finally:
         attached.close()
@@ -111,6 +112,7 @@ def test_default_psij_configuration_survives_client_reconstruction():
     live = ExecutionClient(PsijBackend, target=SshTarget("cluster"))
     restored = ExecutionClient.from_config(live.target.to_dict(), live.backend)
     assert live.backend.name == "psij"
+    assert live.backend == BackendConfig("psij", {"executor_name": "slurm"})
     assert isinstance(restored, ExecutionClient)
     assert restored.backend.implementation is PsijBackend
     assert restored.target == live.target

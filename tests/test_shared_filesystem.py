@@ -87,11 +87,11 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
     (remote / "outdir" / "result").write_text("directory")
     files = discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
     assert files.shared_filesystem
-    assert not files.failed_files
+    assert files.first_failed_file is None
     assert {version.path.name for version in files.outputs.versions_by_path().values()} == {
         "stdout", "stderr", "result.dat", "result",
     }
-    assert any(cache.availability_state == "available" for cache in files.caches)
+    assert any(cache.availability_state == "available" for cache in files.outputs.caches)
     assert all(version.is_current() for version in (*files.inputs.versions, *files.outputs.versions_by_path().values()))
     assert FileManifest.from_dict(asdict(files)).mapping == files.mapping
 
@@ -192,8 +192,8 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     client = ExecutionClient(target=SshTarget("cluster"))
-    from ._helpers import use_test_client
-    use_test_client(manager, client)
+    from ._helpers import use_test_native
+    use_test_native(monkeypatch, client)
     output = tmp_path / "result.out"
     files = FileManifest(
         outputs=OutputDeclarations(stdout=FileEntry(str(output), "/work/result.out")),
@@ -211,7 +211,7 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
     monkeypatch.setattr(client, "status", Mock(return_value=(
         ExecutionStatus(RunState.FINISHED, return_code=0),
     )))
-    from kkrunner.client.file_access import FileAccess
+    from kkrunner.client.file_access import snapshot_file
     from kkrunner.files import transport
     def unexpected_transfer(*args, **kwargs):
         pytest.fail("No transfer of shared files")
@@ -225,7 +225,7 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
     assert finished.state == RunState.FINISHED
     assert finished.files.shared_filesystem
     assert tuple(finished.files.outputs.versions_by_path().values())[0].is_current()
-    assert FileAccess(client.target).snapshot_file(finished, output) == b"shared result"
+    assert snapshot_file(finished, output) == b"shared result"
 
     # No separate copy is available if a shared result is later deleted.
     output.unlink()
@@ -246,7 +246,7 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
     assert failed.state == RunState.FINISHED
     assert failed.file_state == RunFileState.FAILED
     assert failed.file_failure_phase == FailurePhase.DISCOVERY
-    assert failed.files.stdout.availability_state == "failed"
+    assert failed.files.outputs.stdout.availability_state == "failed"
     assert failed.files.captured_at is None
 
 
@@ -319,15 +319,3 @@ def test_mapping_rejects_invalid_shared_fields(tmp_path, field, value, error):
 
     with pytest.raises(error):
         FileMapping(local_root=tmp_path, remote_root="/remote", **{field: value})
-
-
-@pytest.mark.parametrize("field", ["input_sync", "output_sync"])
-@pytest.mark.parametrize("kind", ["plan", "manifest"])
-def test_invalid_sync_policy_is_rejected_by_calculation_declaration(kind, field):
-    from kkrunner.files.manifest import FileManifest
-
-    from kkrunner import FilePlan
-
-    cls = FilePlan if kind == "plan" else FileManifest
-    with pytest.raises(ValueError, match=f"Invalid {field}"):
-        cls(**{field: "invalid"})

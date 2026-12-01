@@ -39,14 +39,6 @@ class FileVersionCaptureError(OSError):
     """A stable content identity could not be captured for an existing file."""
 
 
-def _fingerprint(value) -> FileFingerprint | None:
-    if value is None or isinstance(value, FileFingerprint):
-        return value
-    if isinstance(value, dict):
-        return FileFingerprint(**value)
-    return FileFingerprint(*value)
-
-
 @dataclass(frozen=True, eq=False)
 class FileVersion:
     """A path together with cheap metadata and authoritative content identity.
@@ -64,7 +56,19 @@ class FileVersion:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "path", Path(normalized_local_path(self.path)))
-        object.__setattr__(self, "fingerprint", _fingerprint(self.fingerprint))
+        if self.fingerprint is not None and not isinstance(self.fingerprint, FileFingerprint):
+            raise TypeError("FileVersion.fingerprint must be a FileFingerprint or None")
+
+    @classmethod
+    def from_dict(cls, data):
+        """Decode the recorded fingerprint array before constructing the version."""
+        data = dict(data)
+        fingerprint = data["fingerprint"]
+        if fingerprint is not None:
+            if not isinstance(fingerprint, (tuple, list)):
+                raise TypeError("Recorded fingerprint must be an array or None")
+            data["fingerprint"] = FileFingerprint(*fingerprint)
+        return cls(**data)
 
     @classmethod
     def capture(
@@ -88,44 +92,29 @@ class FileVersion:
 
     @classmethod
     def _capture(cls, resolved, *, digest=True, require_digest=False, previous=None):
+        fingerprint = None
         try:
             fingerprint = file_fingerprint(resolved)
+            if not stat_module.S_ISREG(fingerprint.mode):
+                if require_digest:
+                    raise FileVersionCaptureError(f"Expected file at {resolved}")
+            elif (previous is not None and fingerprint == previous.fingerprint
+                    and (not require_digest or previous.digest is not None)):
+                return previous
+            elif digest:
+                for _ in range(_STABLE_CAPTURE_ATTEMPTS if require_digest else 1):
+                    content_digest = file_digest(resolved)
+                    after = file_fingerprint(resolved)
+                    if after == fingerprint and content_digest is not None:
+                        return cls(path=resolved, fingerprint=fingerprint, digest=content_digest)
+                    fingerprint = after
+                    if content_digest is None or not stat_module.S_ISREG(fingerprint.mode):
+                        break
+                if require_digest:
+                    raise FileVersionCaptureError(f"Cannot capture stable contents of {resolved}")
         except OSError:
             if require_digest:
                 raise
-            return cls(path=resolved, fingerprint=None)
-
-        if not stat_module.S_ISREG(fingerprint.mode):
-            if require_digest:
-                raise FileVersionCaptureError(f"Expected file at {resolved}")
-            return cls(path=resolved, fingerprint=fingerprint)
-        if (previous is not None and fingerprint == previous.fingerprint
-                and (not require_digest or previous.digest is not None)):
-            return previous
-        if not digest:
-            return cls(path=resolved, fingerprint=fingerprint)
-
-        for _ in range(_STABLE_CAPTURE_ATTEMPTS if require_digest else 1):
-            try:
-                content_digest = file_digest(resolved)
-                after = file_fingerprint(resolved)
-            except OSError:
-                if require_digest:
-                    raise
-                return cls(path=resolved, fingerprint=fingerprint)
-
-            if after == fingerprint and content_digest is not None:
-                return cls(
-                    path=resolved,
-                    fingerprint=fingerprint,
-                    digest=content_digest,
-                )
-            fingerprint = after
-            if content_digest is None or not stat_module.S_ISREG(fingerprint.mode):
-                break
-
-        if require_digest:
-            raise FileVersionCaptureError(f"Cannot capture stable contents of {resolved}")
         return cls(path=resolved, fingerprint=fingerprint)
 
     @property

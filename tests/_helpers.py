@@ -2,14 +2,12 @@
 
 import asyncio
 
-from kkrunner.client.backend_execution import ExecutionBinding
+def native_call_run(backend, target):
+    """Use a real Run for native operation tests without staging any files."""
+    from kkrunner import Run
+    from kkrunner.runs.records import RunRecord
 
-
-class NativeBinding(ExecutionBinding):
-    """Use the real observation boundary with injected native operations."""
-
-    def __init__(self):
-        super().__init__(None, None)
+    return Run(record=RunRecord.new(directory=".", target=target, backend=backend))
 
 
 def live_cancel(function):
@@ -37,15 +35,15 @@ def dated_id(name=None, created_at=None):
 
 def file_fixture(target, files):
     from types import SimpleNamespace
-    from kkrunner.client.file_session import _validated_manifest
 
-    return SimpleNamespace(target=target, files=_validated_manifest(files))
+    return SimpleNamespace(target=target, files=files)
 
 
 def attached_file_fixture(target, files):
     from kkrunner.client.file_session import validate_collection
 
-    return file_fixture(target, validate_collection(target, files))
+    validate_collection(target, files)
+    return file_fixture(target, files)
 
 
 def mapped_file_session(client, plan):
@@ -58,9 +56,9 @@ def mapped_file_session(client, plan):
     return directory, file_fixture(client.target, files)
 
 
-def native_run(execution, files=None, *, client=None, record=None, initial_status=None,
+def native_run(operations=None, files=None, *, client=None, record=None, initial_status=None,
                backend_id=None, submission_key=None, detached=False, spec=None, **options):
-    """Construct a test fixture around an injected native execution binding."""
+    """Construct a Run, optionally injecting native operation test doubles."""
     from dataclasses import replace
 
     from kkrunner import ExecutionSpec, Run, RunFileState, RunState
@@ -88,8 +86,21 @@ def native_run(execution, files=None, *, client=None, record=None, initial_statu
             if initial_status is None:
                 initial_status = ExecutionStatus(RunState.UNKNOWN)
     mapping = None if spec is None else spec.file_plan.mapping.canonicalized(client.target)
-    return Run(execution, client=client, record=record, spec=spec,
-               submission_mapping=mapping, initial_status=initial_status, **options)
+    run = Run(record=record, spec=spec, submission_mapping=mapping,
+              initial_status=initial_status, **options)
+    if operations is not None:
+        inject_native_operations(run, operations)
+    return run
+
+
+def inject_native_operations(run, operations):
+    """Replace only the native I/O operations provided by a test double."""
+    for name, method in (("submit", "_submit_native"), ("_observe", "_observe_native"),
+                         ("cancel", "_cancel_native"), ("close", "_close_call")):
+        if hasattr(operations, name):
+            def invoke(*args, _name=name, **kwargs):
+                return getattr(operations, _name)(*args, **kwargs)
+            setattr(run, method, invoke)
 
 
 def create_native_run_parts(client, spec, *, submission_key=None):
@@ -114,14 +125,11 @@ def open_native_run_parts(endpoint, execution, manifest, *, output_listener=None
     from kkrunner import RunFileState
     from kkrunner.runs.records import RunRecord
 
-    from kkrunner.client.backend_execution import ExecutionBinding
-
-    binding = ExecutionBinding(endpoint.backend, endpoint.target)
     status, = endpoint.status(execution)
     record = RunRecord.new(directory=execution.directory, target=execution.target,
                            backend=execution.backend, files=manifest, detached=True)
     record = replace(record, execution=execution, file_state=RunFileState.WAITING)
-    return native_run(binding, initial_status=status, client=endpoint, record=record,
+    return native_run(initial_status=status, client=endpoint, record=record,
                       output_listener=output_listener)
 
 
@@ -145,17 +153,36 @@ def local_execution_request(spec):
     return target_request(spec, directory, files, selected_entries=plan.values())
 
 
-def use_test_client(manager, client):
-    """Inject a test double only for its saved configuration."""
-    original = manager.client_for
+def use_test_native(monkeypatch, client):
+    """Inject native operation fakes for one saved backend/target configuration."""
+    from kkrunner.client import backend_execution as native
 
-    def client_for(record):
-        if (record.execution.target == client.target
-                and record.execution.backend == client.backend):
-            return client
-        return original(record)
+    def matches(execution):
+        return execution.target == client.target and execution.backend == client.backend
 
-    manager.client_for = client_for
+    status, recover, acknowledge = native.status_executions, native.recover_submission, native.acknowledge_native
+
+    def query(*executions):
+        if executions and all(matches(execution) for execution in executions):
+            return client.status(*executions)
+        return status(*executions)
+
+    def recovery(execution, **options):
+        if matches(execution):
+            native.require_submission_recovery(execution.backend, execution.submission_key)
+            return client.recover_submission(execution, **options)
+        return recover(execution, **options)
+
+    def receipt(execution, operation):
+        if matches(execution):
+            if native.receipt_identity(execution, operation) is None or not execution.target.available:
+                return False
+            return getattr(client, operation)(execution)
+        return acknowledge(execution, operation)
+
+    monkeypatch.setattr(native, "status_executions", query)
+    monkeypatch.setattr(native, "recover_submission", recovery)
+    monkeypatch.setattr(native, "acknowledge_native", receipt)
 
 
 def save_snapshot(record, **fields):
@@ -179,8 +206,8 @@ def drive_native(job, *, request=None, submit_only=False):
     from kkrunner.client.execution_request import local_call_io
 
     local_io = (partial(local_call_io, job.spec.file_plan, job.execution.directory)
-                if request is not None and job.spec is not None and job.client.target.is_local
-                and hasattr(job.client.backend.implementation, "stream") else None)
+                if request is not None and job.spec is not None and job.execution.target.is_local
+                and hasattr(job.execution.backend.implementation, "stream") else None)
     job._execute_native(request=request, submit_only=submit_only, local_io=local_io,
                         follow_options=native_observation(job, starting=request is not None))
     return job.record

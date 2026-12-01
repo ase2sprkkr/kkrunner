@@ -14,7 +14,6 @@ from kkrunner.backends import SupervisedBackend
 from kkrunner.execution import ExecutionStatus
 from kkrunner.client import ExecutionClient
 from kkrunner.files import transport as file_transport
-from kkrunner.client.backend_execution import ExecutionBinding
 from kkrunner.client import file_session
 from kkrunner.client.file_session import map_submission
 from kkrunner.targets import LocalTarget
@@ -88,10 +87,7 @@ def _run(tmp_path, state=RunState.FINISHED):
     )
     transport = _Transport(state)
     client, session = _session(tmp_path, transport, spec, files=files)
-    execution = ExecutionBinding(
-        client.backend, transport,
-    )
-    return native_run(execution, session, client=client, backend_id="opaque-handle",
+    return native_run(files=session, client=client, backend_id="opaque-handle",
                initial_status=ExecutionStatus(RunState.RUNNING)), transport, destination
 
 
@@ -144,8 +140,8 @@ def test_diagnostic_transfer_error_preserves_backend_outcome(tmp_path, state, ex
     assert run.file_state == RunFileState.FAILED
     assert run.file_failure_phase == FailurePhase.DOWNLOAD
     assert run.failure_phase == expected_phase
-    assert run.files.stdout.availability_state == "failed"
-    assert run.files.stdout.availability_message == "download unavailable"
+    assert run.files.outputs.stdout.availability_state == "failed"
+    assert run.files.outputs.stdout.availability_message == "download unavailable"
 
 
 def test_file_finalization_owns_pending_file_failures(tmp_path):
@@ -158,7 +154,7 @@ def test_file_finalization_owns_pending_file_failures(tmp_path):
     discover_fixture(session, status)
     with pytest.raises(FileNotFoundError, match="was not created"):
         collect_fixture(session, status)
-    assert session.files.stdout.availability_state == "failed"
+    assert session.files.outputs.stdout.availability_state == "failed"
     assert destination.read_bytes() == b"old local output"
 
 
@@ -205,7 +201,7 @@ def test_untracked_refresh_after_observation_loss_reports_pending_download(tmp_p
         assert run.refresh() == expected
         assert run.state == expected
         assert destination.read_bytes() == b"old local output"
-        assert run.files.stdout.availability_state == "pending"
+        assert run.files.outputs.stdout.availability_state == "pending"
     assert run.return_code == (0 if terminal == RunState.FINISHED else 17 if terminal == RunState.FAILED else None)
     assert run.refresh() == terminal
     assert transport.follow_calls == 1
@@ -250,14 +246,14 @@ def test_no_execution_does_not_finalize_stale_outputs(tmp_path, storage, phase, 
     with pytest.raises(RuntimeError, match="confirmed uncaptured producer output"):
         collect_fixture(session, record.observed_status())
     monkeypatch.setattr(file_session, "validate_collection", unexpected_transfer)
-    fields, error = collect_result_files(record)
+    _, fields, error = collect_result_files(record)
     assert error is None
     assert fields["file_state"] is RunFileState.DONE
     final = fields["files"]
     assert final.captured_at is None
     assert not final.outputs.versions_by_path()
-    assert not final.caches
-    assert all(entry.availability_state == "skipped" for entry in final.result_files)
+    assert not final.outputs.caches
+    assert all(entry.availability_state == "skipped" for _, entries in final.outputs.result_groups() for entry in entries)
     assert (local / "result.dat").read_text() == "not produced by this run"
 
 
@@ -274,9 +270,6 @@ def test_publication_error_never_collects_and_marks_pending_files(tmp_path, monk
     client = ExecutionClient(SupervisedBackend)
     files = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(destination), availability_state="pending")))
     session = WorkingDirectory(spec.file_plan.directory), file_fixture(client.target, files)
-    execution = ExecutionBinding(
-        client.backend, client.target,
-    )
     manager = record = None
     if observer != "untracked":
         manager = RunManager(MemoryRunStore())
@@ -303,14 +296,14 @@ def test_publication_error_never_collects_and_marks_pending_files(tmp_path, monk
             result._record_native(status)
 
         monkeypatch.setattr(job, "_execute_native", wait)
-        monkeypatch.setattr(client, "acknowledge", lambda execution: False)
+        monkeypatch.setattr("kkrunner.client.backend_execution.acknowledge_native", lambda execution, operation: False)
         with pytest.raises(OSError, match="publisher lost"):
             result.wait()
     assert result.state == RunState.FINISHED
     assert result.file_state == RunFileState.FAILED
     assert result.file_failure_phase == FailurePhase.OUTPUT
-    assert result.files.stdout.availability_state == "failed"
-    assert result.files.stdout.availability_message == "publisher lost"
+    assert result.files.outputs.stdout.availability_state == "failed"
+    assert result.files.outputs.stdout.availability_message == "publisher lost"
     assert result.files.captured_at is None
     assert destination.read_bytes() == b"old local output"
     if manager is not None:

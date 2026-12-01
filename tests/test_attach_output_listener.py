@@ -13,7 +13,7 @@ from kkrunner.backends import PsijBackend, SupervisedBackend
 from kkrunner.execution import ExecutionStatus
 from kkrunner.backends.config import BackendConfig
 from kkrunner.client import ExecutionClient
-from kkrunner.client.backend_execution import ExecutionBinding
+from kkrunner import Run
 from kkrunner.files import FileEntry, FileManifest
 from kkrunner.runs.manager import RunManager
 from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
@@ -33,8 +33,8 @@ def _client_and_metadata(tmp_path, monkeypatch, backend_type=SupervisedBackend):
         return [{"state": "running", "return_code": None}]
 
     monkeypatch.setattr(backend_type, "status", staticmethod(status))
-    monkeypatch.setattr(client, "acknowledge", lambda execution: True)
-    monkeypatch.setattr(client, "acknowledge_submission", lambda execution: True)
+    monkeypatch.setattr("kkrunner.client.backend_execution.acknowledge_native",
+                        lambda execution, operation: True)
     return client, execution, files
 
 
@@ -45,7 +45,7 @@ def replay_observer(monkeypatch):
         await asyncio.sleep(0)
         return ExecutionStatus(RunState.FINISHED, return_code=0), None
 
-    monkeypatch.setattr(ExecutionBinding, "_observe", observe)
+    monkeypatch.setattr(Run, "_observe_native", observe)
 
 
 def test_manager_attach_forwards_initial_output_listener(tmp_path, monkeypatch, replay_observer):
@@ -61,13 +61,13 @@ def test_manager_attach_forwards_initial_output_listener(tmp_path, monkeypatch, 
         execution=record.execution.submitted(execution.backend_id),
     ))
     output = []
-    options = dict(client=client, output_listener=lambda text, kind: output.append((text, kind)))
+    options = dict(output_listener=lambda text, kind: output.append((text, kind)))
     def unexpected_loop(*args, **kwargs):
         pytest.fail("Local attachment must not start a client loop")
 
     with monkeypatch.context() as patch:
         patch.setattr("kkrunner.client.backend_execution.run_on_client_loop_sync", unexpected_loop)
-        patch.setattr("kkrunner.client.backend_execution.wait_on_client_loop", unexpected_loop)
+        patch.setattr("kkrunner.runs.run.wait_on_client_loop", unexpected_loop)
         runner = manager.attach(record, **options)
     assert output == []
     result = runner.wait()
@@ -121,11 +121,11 @@ def test_failed_attachment_releases_observation_ownership(tmp_path, monkeypatch,
         raise KeyboardInterrupt("attachment interrupted")
 
     with monkeypatch.context() as patch:
-        patch.setattr(client, "status", failed_status)
+        patch.setattr("kkrunner.client.backend_execution.status_executions", failed_status)
         with pytest.raises(KeyboardInterrupt, match="attachment interrupted"):
-            manager.attach(record, client=client)
+            manager.attach(record)
 
     # A failed status request after claiming ownership must not block a retry.
-    runner = manager.attach(record, client=client)
+    runner = manager.attach(record)
     assert runner.wait().return_code == 0
     assert (tmp_path / "run.out").read_bytes() == b"replayed output\n"

@@ -50,7 +50,7 @@ def test_manifest_roundtrip_includes_streams_and_cache_baseline():
     import json
     restored = FileManifest.from_dict(json.loads(json.dumps(asdict(original))))
     assert restored == original
-    assert restored.caches[0].remote_baseline == (100, 123)
+    assert restored.outputs.caches[0].remote_baseline == (100, 123)
 
 
 def test_empty_backend_identity_and_pathless_file_are_invalid():
@@ -88,10 +88,10 @@ def test_each_artifact_tracks_its_own_transfer_outcome():
     })
     assert manifest.outputs[0].availability_state == "available"
     assert manifest.outputs[1].availability_state == "failed"
-    assert manifest.failed_files == (manifest.outputs[1],)
+    assert manifest.first_failed_file is manifest.outputs[1]
     assert manifest.availability_state == "failed"
     manifest = manifest.publish_results(availability={"/local/cache": ("skipped", None)})
-    assert [entry.availability_state for entry in manifest.result_files] == ["available", "failed", "skipped"]
+    assert [entry.availability_state for _, entries in manifest.outputs.result_groups() for entry in entries] == ["available", "failed", "skipped"]
     assert manifest.availability_message == "connection lost"
     assert FileManifest.from_dict(asdict(manifest)) == manifest
 
@@ -108,14 +108,13 @@ def test_individual_wildcard_matches_are_recorded_separately():
     assert FileManifest.from_dict(asdict(manifest)) == manifest
 
 
-def test_merged_stdout_stderr_has_only_one_file_status():
+def test_merged_stdout_stderr_publishes_both_role_entries():
     manifest = FileManifest(
         outputs=OutputDeclarations(stdout=FileEntry("/local/combined", "/remote/combined", "pending"), stderr=FileEntry("/local/combined", "/remote/combined", "pending")),
     )
     manifest = manifest.publish_results(availability={"/local/combined": ("available", None)})
-    assert len(manifest.result_files) == 1
-    assert manifest.stdout.availability_state == "available"
-    assert manifest.stderr.availability_state == "available"
+    assert manifest.outputs.stdout.availability_state == "available"
+    assert manifest.outputs.stderr.availability_state == "available"
     assert FileManifest.from_dict(asdict(manifest)) == manifest
 
 
@@ -131,7 +130,7 @@ def test_unresolved_pattern_reports_failure_separately_from_concrete_files():
     manifest = replace(manifest, outputs=replace(manifest.outputs, entries=(
         *manifest.outputs, FileEntry("/local/two.dat", "/remote/two.dat", "failed", "transfer failed"),
     )))
-    manifest = manifest.fail_pending_files("transfer failed")
+    manifest = manifest.settle_pending_files("transfer failed")
     assert [entry.availability_state for entry in manifest.outputs] == ["available", "failed"]
     diagnostic, = manifest.failed_declarations
     assert diagnostic.kind == "pattern" and diagnostic.availability_state == "failed"
@@ -164,7 +163,8 @@ def test_unresolved_declarations_cannot_be_available(kind):
 
 @pytest.mark.parametrize(
     "state, message, error",
-    [("invalid", None, "availability state"), ("available", "unexpected error", "availability error")],
+    [("invalid", None, "availability state"), ("available", "unexpected error", "availability error"),
+     (FileAvailabilityState.PENDING, "error", "error belongs")],
 )
 def test_manifest_availability_validation_is_shared_with_file_entry(state, message, error):
     manifest = FileManifest(outputs=OutputDeclarations((FileEntry("/local/result"),)))
@@ -205,15 +205,15 @@ def test_manifest_from_spec_normalizes_stream_overlaps(tmp_path):
     )
     files = FileManifest.from_plan(spec.file_plan)
     assert files.input_files == (str(tmp_path / "input.inp"), str(tmp_path / "other.inp"))
-    assert files.stdout.local_path == str(tmp_path / "stdout.out")
-    assert files.stderr.local_path == str(tmp_path / "stderr.err")
+    assert files.outputs.stdout.local_path == str(tmp_path / "stdout.out")
+    assert files.outputs.stderr.local_path == str(tmp_path / "stderr.err")
     assert tuple((x.local_path for x in files.outputs)) == (str(tmp_path / "result.dat"),)
     assert files.output_files == (
         str(tmp_path / "stdout.out"),
         str(tmp_path / "stderr.err"),
         str(tmp_path / "result.dat"),
     )
-    assert len(files.caches) == 1
+    assert len(files.outputs.caches) == 1
     assert FileManifest.from_dict(asdict(files)) == files
 
 
@@ -221,7 +221,7 @@ def test_legacy_duplicate_stderr_declaration_is_updated_together():
     path = "/local/stderr"
     files = FileManifest( outputs=OutputDeclarations((FileEntry(path, availability_state="pending"),), stderr=FileEntry(path, availability_state="pending")))
     updated = files.publish_results(availability={path: ("available", None)})
-    assert updated.stderr.availability_state == "available"
+    assert updated.outputs.stderr.availability_state == "available"
     assert updated.outputs[0].availability_state == "available"
     assert updated.output_files == (path,)
 
@@ -243,13 +243,6 @@ def test_file_entry_accepts_enum_but_serializes_status_as_string(state):
     assert FileEntry(**asdict(entry)) == entry
 
 
-def test_invalid_artifact_availability_is_rejected():
-    with pytest.raises(ValueError, match="availability"):
-        FileEntry("/local/file", availability_state="new-state")
-    with pytest.raises(ValueError, match="error belongs"):
-        FileEntry("/local/file", availability_state=FileAvailabilityState.PENDING, availability_message="error")
-
-
 def test_file_sync_policy_validation_uses_the_runtime_enum():
     from kkrunner.files.manifest import FileSyncPolicy as RemoteFileSyncPolicy
 
@@ -263,10 +256,6 @@ def test_file_sync_policy_validation_uses_the_runtime_enum():
             assert manifest.input_sync == input_policy.value
             assert manifest.output_sync == output_policy.value
             assert FileManifest.from_dict(asdict(manifest)) == manifest
-    with pytest.raises(ValueError, match="synchronization policy"):
-        FileManifest(input_sync="unsupported")
-    with pytest.raises(ValueError, match="synchronization policy"):
-        FileManifest(output_sync="unsupported")
 
 
 @pytest.mark.parametrize("name", ("input_sync", "output_sync"))
@@ -279,9 +268,10 @@ def test_plan_sync_policies_are_validated_and_serialized(name, policy):
 
 
 @pytest.mark.parametrize("name", ("input_sync", "output_sync"))
-def test_plan_rejects_unknown_sync_policies(name):
-    with pytest.raises(ValueError, match="synchronization policy"):
-        FilePlan(**{name: "unsupported"})
+@pytest.mark.parametrize("model", [FilePlan, FileManifest])
+def test_file_models_reject_unknown_sync_policies(name, model):
+    with pytest.raises(ValueError, match=f"Invalid {name} file synchronization policy"):
+        model(**{name: "unsupported"})
 
 
 @pytest.mark.parametrize(
@@ -353,7 +343,7 @@ def test_manifest_preserves_cache_optionality_and_roundtrips(tmp_path):
     ),
     )
     manifest = FileManifest.from_plan(spec.file_plan)
-    assert tuple((cache.optional for cache in manifest.caches)) == (True, False)
+    assert tuple((cache.optional for cache in manifest.outputs.caches)) == (True, False)
     assert FileManifest.from_dict(asdict(manifest)) == manifest
 
 
@@ -529,7 +519,7 @@ def test_new_run_shares_committed_files_with_lazy_session(tmp_path, monkeypatch)
         assert mapped.local == directory.local
         assert manifest.mapping.local_root == str(first.resolve())
         assert mapped.remote == "/remote/work"
-        assert manifest.stdout.remote_path == "/remote/work/out"
+        assert manifest.outputs.stdout.remote_path == "/remote/work/out"
         opened.append(manifest)
         raise ValueError("stop before submission")
 
@@ -599,10 +589,9 @@ def test_directory_output_conflicts_with_named_stream(tmp_path):
     ("failed", "available", "failed"),
     ("available", "failed", "failed"),
 ])
-def test_availability_uses_all_role_entries_not_the_deduplicated_result_view(first, second, expected):
+def test_availability_uses_all_role_entries(first, second, expected):
     path = "/local/combined"
     files = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(path, availability_state=first), stderr=FileEntry(path, availability_state=second)))
-    assert len(files.result_files) == 1
     assert files.availability_state == expected
 
 

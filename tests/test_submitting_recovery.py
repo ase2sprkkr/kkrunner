@@ -10,7 +10,7 @@ from kkrunner.runs import DuplicateSubmissionError
 from kkrunner.execution import ExecutionStatus
 from kkrunner.runs.manager import RunManager
 
-from ._helpers import use_test_client
+from ._helpers import use_test_native
 
 
 class _RecoveringExecutor(ExecutionClient):
@@ -63,7 +63,8 @@ def test_missing_receipt_is_indeterminate(tmp_path, monkeypatch):
     assert recovery is None
 
 
-@pytest.mark.parametrize("reply", [{}, {"remote_id": ""}, {"remote_id": True}])
+@pytest.mark.parametrize("reply", [{}, {"remote_id": ""}, {"remote_id": True},
+                                  {"remote_id": 42}, [], "invalid"])
 def test_malformed_receipt_does_not_confirm_submission(tmp_path, monkeypatch, reply):
     client = ExecutionClient(SupervisedBackend)
     record = _record(RunManager(), client, tmp_path)
@@ -97,11 +98,10 @@ def test_unsupported_recovery_uses_existing_capability_error(tmp_path, monkeypat
     ],
 )
 def test_unresolved_or_recovered_submission_keeps_duplicate_protection(
-    tmp_path, recovered, expected_state, expected_backend
-):
+    tmp_path, recovered, expected_state, expected_backend, monkeypatch):
     client = _RecoveringExecutor(recovered)
     manager = RunManager(RunStore(tmp_path / "runs"))
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     uncertain = manager.reserve(_record(manager, client, tmp_path))
     replacement = _record(manager, client, tmp_path)
 
@@ -122,11 +122,11 @@ def test_unresolved_or_recovered_submission_keeps_duplicate_protection(
     ]
 
 
-def test_recovery_waits_for_owner_not_elapsed_time(tmp_path):
+def test_recovery_waits_for_owner_not_elapsed_time(tmp_path, monkeypatch):
     client = _RecoveringExecutor(None)
     manager = RunManager(RunStore(tmp_path / "runs"))
     peer = RunManager(RunStore(tmp_path / "runs"))
-    use_test_client(peer, client)
+    use_test_native(monkeypatch, client)
     record = _record(manager, client, tmp_path)
     with manager.store.observation_lock(record):
         reserved = manager.reserve(record)
@@ -144,7 +144,7 @@ def test_recovery_waits_for_owner_not_elapsed_time(tmp_path):
 def test_recovered_identity_survives_failed_status_query(tmp_path, monkeypatch):
     client = _RecoveringExecutor("late-job")
     manager = RunManager(RunStore(tmp_path / "runs"))
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     reserved = manager.reserve(_record(manager, client, tmp_path))
 
     def fail_status(*executions):
@@ -170,7 +170,7 @@ def test_recovered_identity_survives_failed_status_query(tmp_path, monkeypatch):
 def test_unavailable_recovery_is_not_a_missing_receipt(tmp_path, monkeypatch, backend, key, message):
     client = ExecutionClient(backend)
     manager = RunManager(RunStore(tmp_path / "runs"))
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     record = manager.reserve(manager.new_record(
         directory=tmp_path, target=client.target, backend=client.backend,
         submission_key=key,
@@ -197,7 +197,7 @@ def test_unavailable_recovery_is_not_a_missing_receipt(tmp_path, monkeypatch, ba
 def test_invalid_recovered_status_preserves_identity_before_ack(tmp_path, monkeypatch, reply, error):
     client = _RecoveringExecutor("late-job")
     manager = RunManager(RunStore(tmp_path / "runs"))
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     record = manager.reserve(_record(manager, client, tmp_path))
     acknowledged = []
 
@@ -232,7 +232,7 @@ def test_recovery_only_establishes_identity_and_preserves_saved_paths(tmp_path, 
 
     client = ExecutionClient(SlurmBackend, target=SshTarget("cluster"), backend_options={"cluster": "test"})
     manager = RunManager(RunStore(tmp_path / "runs"))
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     files = FileManifest(
         outputs=OutputDeclarations(stdout=FileEntry(str(tmp_path / "out"), remote_path="/scratch/case/out"), stderr=FileEntry(str(tmp_path / "err"), remote_path="/scratch/case/err")),
         mapping=FileMapping(str(tmp_path), "/scratch/case"),
@@ -288,7 +288,7 @@ def test_recovery_only_establishes_identity_and_preserves_saved_paths(tmp_path, 
 def test_unresolved_submission_reads_history_only_in_ownership_scope(tmp_path, monkeypatch, busy):
     client = _RecoveringExecutor(None)
     manager = RunManager(RunStore(tmp_path / "runs"))
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     record = manager.reserve(_record(manager, client, tmp_path))
     reads = []
     get = manager.store.get
@@ -324,7 +324,7 @@ def test_refresh_collects_recovered_remote_completion_according_to_policy(
 
     client = ExecutionClient(SupervisedBackend, target=SshTarget("cluster"))
     manager = RunManager(RunStore(tmp_path / "runs"))
-    use_test_client(manager, client)
+    use_test_native(monkeypatch, client)
     output = tmp_path / "out"
     record = manager.reserve(manager.new_record(
         directory=tmp_path, remote_directory="/remote/job",

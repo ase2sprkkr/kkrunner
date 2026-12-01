@@ -176,9 +176,6 @@ class DirectBackend(Backend):
 
         detached = bool(request.get("detached", False))
         identity = None
-        cancelled = False
-        observation_error = None
-        output_drained = False
         mpi_warning = None
 
         def outcome(facts):
@@ -188,7 +185,8 @@ class DirectBackend(Backend):
             return facts
 
         async def execute():
-            nonlocal identity, cancelled, observation_error, output_drained
+            nonlocal identity
+            cancelled = False
             child = stopping = exited = None
             owns_pipes = False
             tasks = []
@@ -229,20 +227,19 @@ class DirectBackend(Backend):
                     stop()
 
                 async def read_control(stop_requested):
-                    nonlocal cancelled, output
+                    nonlocal output
                     # Only attached Direct owns native pipes and lifetime.
                     try:
                         while line := await control.readline():
                             command = line.strip()
                             if command == b"cancel":
-                                cancelled = True
-                                stop_requested.set_result(None)
+                                stop_requested.set_result(True)
                                 return
                             if command in (b"follow", b"unfollow"):
                                 output = command == b"follow"
                     finally:
                         if child.returncode is None and not stop_requested.done():
-                            stop_requested.set_result(None)
+                            stop_requested.set_result(False)
 
                 async def wait_native():
                     code = await wait_detached_process(child)
@@ -330,17 +327,21 @@ class DirectBackend(Backend):
                             {"out": stdout, "err": stderr}, {"out": 0, "err": 0}, control,
                             output=output, poll_interval=0.2, cancel=cancel,
                         )
+                        facts = process_exit_reply(code, cancelled=cancelled)
+                        facts["output_drained"] = output_drained
+                        if observation_error is not None:
+                            facts["output_error"] = observation_error
                     else:
                         stop_requested = asyncio.get_running_loop().create_future()
                         control_task = asyncio.create_task(read_control(stop_requested))
                         tasks.append(control_task)
                         owns_pipes = True
-                        code = await collect_piped_process(child, exited, stop_requested, emit)
+                        facts = await collect_piped_process(child, exited, stop_requested, emit)
                         if control_task.done():
                             control_task.result()
                     if input_task is not None and input_task.done():
                         input_task.result()
-                    return code
+                    return facts
                 except BaseException:
                     if child is not None and not detached and not owns_pipes:
                         stop()
@@ -371,14 +372,8 @@ class DirectBackend(Backend):
             if not prepared["use_stdin"]:
                 stdin = None
             prepare_target_outputs(request)
-            code = await execute()
+            return outcome(await execute())
         except Exception as exc:
             if identity is not None and detached:
                 return outcome(status_reply("unknown", error=str(exc)))
             return outcome(status_reply("failed", failure_phase="launch" if identity is None else "execution", error=str(exc)))
-        facts = outcome(process_exit_reply(code, cancelled=cancelled))
-        if detached:
-            facts["output_drained"] = output_drained
-            if observation_error is not None:
-                facts["output_error"] = observation_error
-        return facts

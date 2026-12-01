@@ -39,7 +39,7 @@ def test_equal_size_stale_output_is_replaced(tmp_path, channel):
         stderr=b"wrong" if channel == "stderr" else b"error",
     )
     collect_fixture(session, ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert getattr(session.files, channel).availability_state == "available"
+    assert getattr(session.files.outputs, channel).availability_state == "available"
     assert local_out.read_bytes() == b"same"
     assert local_err.read_bytes() == b"error"
 
@@ -50,7 +50,7 @@ def test_missing_authoritative_stream_is_not_accepted(tmp_path, channel):
     (remote_out if channel == "stdout" else remote_err).unlink()
     with pytest.raises(FileNotFoundError, match="was not created"):
         collect_fixture(session, ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert getattr(session.files, channel).availability_state == "failed"
+    assert getattr(session.files.outputs, channel).availability_state == "failed"
 
 
 def test_matching_output_is_not_rewritten(tmp_path, monkeypatch):
@@ -65,4 +65,4 @@ def test_matching_output_is_not_rewritten(tmp_path, monkeypatch):
     collect_fixture(session, ExecutionStatus(RunState.FINISHED, return_code=0))
     assert local_out.stat().st_mtime_ns == before[0].st_mtime_ns
     assert local_err.stat().st_mtime_ns == before[1].st_mtime_ns
-    assert session.files.failed_files == ()
+    assert session.files.first_failed_file is None

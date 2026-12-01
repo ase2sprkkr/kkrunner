@@ -179,7 +179,7 @@ def test_exact_and_wildcard_caches_keep_individual_sync_states(tmp_path):
     )
     runner = _processed_run(executor, spec)
     runner.run()
-    entries = {entry.local_path: entry for entry in runner.files.caches}
+    entries = {entry.local_path: entry for entry in runner.files.outputs.caches}
     assert exact.read_text() == "before"
     assert unchanged.read_text() == "unchanged"
     assert (workdir / "generated-new.dat").read_text() == "new"
@@ -222,7 +222,7 @@ def test_overlapping_exact_and_wildcard_caches_are_transferred_once(tmp_path, tr
     remote_b = remote_root / "calculation" / "restart-b.dat"
     assert sum((src == remote_a for src, _ in transfer_log.downloads)) == 1
     assert sum((src == remote_b for src, _ in transfer_log.downloads)) == 1
-    entries = {item.local_path: item for item in runner.files.caches}
+    entries = {item.local_path: item for item in runner.files.outputs.caches}
     assert entries[str(exact)].availability_state == "available"
     assert str(pattern) not in entries
     assert exact.read_text() == "new"
@@ -345,7 +345,7 @@ def test_remote_collects_exact_cache_created_during_run(tmp_path, transfer_log):
     remote_cache = remote_root / "calculation" / "fresh-cache.dat"
     assert all((source != cache_file for source, _ in transfer_log.uploads))
     assert sum((source == remote_cache for source, _ in transfer_log.downloads)) == 1
-    entries = {entry.local_path: entry for entry in runner.files.caches}
+    entries = {entry.local_path: entry for entry in runner.files.outputs.caches}
     assert entries[str(cache_file)].availability_state == "available"
 
 
@@ -425,7 +425,7 @@ def test_retry_does_not_publish_disappeared_wildcard_child(tmp_path):
         _OperationLoopbackTransport(), files.freeze_outputs())
     files = collect_fixture(session, ExecutionStatus(RunState.FINISHED, return_code=0))
     assert files.captured_at is not None
-    assert not files.failed_files
+    assert files.first_failed_file is None
     assert stale.read_text() == "unrelated old local data"
     assert (local / "result-new.dat").read_text() == "current result"
     assert not (local / "result-late.dat").exists()
@@ -444,7 +444,7 @@ def test_mapped_wildcard_retires_original_declaration(tmp_path, kind):
     )
     run = _processed_run(executor, spec)
     assert run.run().return_code == 0
-    entries = run.files.outputs if kind == "output" else run.files.caches
+    entries = run.files.outputs if kind == "output" else run.files.outputs.caches
     declared = {entry.local_path: entry for entry in entries if entry.local_path is not None}
     assert str(pattern) not in declared
     assert str(workdir / "part-*.dat") not in declared
@@ -531,7 +531,7 @@ def test_remote_named_stream_is_transferred_and_captured_literally(tmp_path, rol
     assert source.read_text() == "literal stream\n"
     assert (workdir / "stdout1.log").read_text() == "unrelated"
     assert run.state.value == "finished", (run.failure_phase, run.failure_message)
-    stream = run.files.stdout if role == "output_file" else run.files.stderr
+    stream = run.files.outputs.stdout if role == "output_file" else run.files.outputs.stderr
     assert stream.local_path == str(source), run.files
     assert stream.availability_state == "available", run.files
     assert run.files.captured_at is not None, run.files
@@ -688,7 +688,7 @@ def test_mapped_output_aliases_share_one_remote_pattern_observation(tmp_path, pr
         with pytest.raises(FileNotFoundError, match="did not match any files"):
             discover_fixture(session, status)
         assert calls == [(pattern,)]
-        assert session.files.failed_files
+        assert session.files.first_failed_file is not None
         assert not session.files.outputs
         assert all(entry.kind == "pattern" for entry in session.files.failed_declarations)
         return
@@ -699,7 +699,7 @@ def test_mapped_output_aliases_share_one_remote_pattern_observation(tmp_path, pr
     assert [entry.local_path for entry in concrete] == [member]
     assert not concrete[0].optional
     assert not any(entry.is_pattern() for entry in session.files.outputs)
-    assert not session.files.failed_files
+    assert session.files.first_failed_file is None
 
 
 @pytest.mark.parametrize("present", (False, True))

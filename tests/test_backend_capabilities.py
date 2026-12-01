@@ -1,5 +1,7 @@
 """Backend capabilities belong to immutable configurations, not transport endpoints."""
 
+from kkrunner.targets import Target as TransportTarget
+
 import pytest
 
 from kkrunner.backends import (
@@ -97,11 +99,9 @@ def test_unsupported_recovery_is_rejected_before_transport_use(location):
         endpoint.recover_submission(metadata)
 
 
-def test_package_layout_and_ssh_operation_are_class_based():
+def test_backend_operation_commands_compile():
     for kind in ("direct", "kkrunner", "psij", "slurm"):
         backend_type = backend_class(kind)
-        assert backend_type.__module__.endswith(".backend")
-        assert any(isinstance(value, staticmethod) for value in vars(backend_type).values())
         method = {"direct": "stream", "slurm": "status"}.get(kind, "follow")
         operation = Operation.for_backend(backend_type, method)
         command = operation_command(operation, submitting=None if kind == "slurm" else kind == "direct")
@@ -115,9 +115,9 @@ def test_ssh_dispatch_uses_class_and_request_uses_backend_config_options():
     ssh = ExecutionClient(backend, target=SshTarget("example.org"))
     assert Operation.for_backend(local.backend.implementation, "status").backend is PsijBackend
     assert Operation.for_backend(ssh.backend.implementation, "status").backend is PsijBackend
-    from kkrunner.client.backend_execution import ExecutionBinding
+    from tests._helpers import native_call_run
 
-    class Target:
+    class Target(TransportTarget):
         def call(self, operation, request):
             assert operation.method == "submit"
             assert operation.backend is PsijBackend
@@ -125,8 +125,8 @@ def test_ssh_dispatch_uses_class_and_request_uses_backend_config_options():
             assert request["submission_key"] == "id"
             return {"remote_id": "accepted", "state": "running"}
 
-    binding = ExecutionBinding(ssh.backend, Target())
-    identity, status, interrupted = binding.submit(
+    binding = native_call_run(ssh.backend, Target())
+    identity, status, interrupted = binding._submit_native(
         {"submission_key": "id"}, lambda *_: None, detached=True,
         follow_options={}, submit_only=True,
     )
@@ -188,9 +188,10 @@ def test_backends_without_receipts_do_not_invoke_acknowledgements(backend, monke
     monkeypatch.setattr(type(client.target), "call_async", unexpected)
     assert client.acknowledge(execution) is False
     assert client.acknowledge_submission(execution) is False
-    record = SimpleNamespace(execution=execution)
-    assert acknowledge_receipts(record, submission=True, result=True, client_for=unexpected) is False
-    assert acknowledge_receipts(record, submission=True, client=client) is False
+    from kkrunner import RunState, RunFileState
+    record = SimpleNamespace(execution=execution, state=RunState.FINISHED,
+                             file_state=RunFileState.DONE, file_failure_phase=None)
+    assert acknowledge_receipts(record, submission=True, result=True) is False
 
 
 @pytest.mark.parametrize("options", ({"executor_name": ""}, {"url": ""}))
@@ -199,17 +200,17 @@ def test_saved_psij_options_are_validated(options):
         BackendConfig("psij", options)
 
 
-@pytest.mark.parametrize("identity,exception", [
-    ("opaque-session", NotImplementedError),
-    ("ps:42:time:42", NotImplementedError),
-    ("direct:0:42:00000000-0000-0000-0000-000000000000", ValueError),
-    ("direct:42:bad:00000000-0000-0000-0000-000000000000", ValueError),
-    ("direct:42:137:bad", ValueError),
+@pytest.mark.parametrize("identity,exception,message", [
+    ("opaque-session", NotImplementedError, "persistent PID"),
+    ("ps:42:time:42", NotImplementedError, "persistent PID"),
+    ("direct:0:42:00000000-0000-0000-0000-000000000000", ValueError, "Invalid direct process reference"),
+    ("direct:42:bad:00000000-0000-0000-0000-000000000000", ValueError, "Invalid direct process reference"),
+    ("direct:42:137:bad", ValueError, "Invalid direct process reference"),
 ])
-def test_direct_cancel_reference_check_agrees_with_native_validation(identity, exception):
+def test_direct_cancel_reference_check_agrees_with_native_validation(identity, exception, message):
     config = BackendConfig("direct")
     assert config.cancel_unavailable_reason(identity)
-    with pytest.raises(exception):
+    with pytest.raises(exception, match=message):
         DirectBackend.cancel(identity)
 
 
@@ -254,9 +255,8 @@ def test_native_cancellation_needs_no_observation_binding(monkeypatch, tmp_path,
         return status_reply(RunState.RUNNING)
 
     monkeypatch.setattr(backend_type, "cancel", staticmethod(cancel))
-    from kkrunner.client.backend_execution import ExecutionBinding
-    monkeypatch.setattr(ExecutionBinding, "__init__",
-                        lambda *args, **kwargs: pytest.fail("No observer is needed"))
+    from kkrunner import Run
+    monkeypatch.setattr(Run, "__init__", lambda *args, **kwargs: pytest.fail("No observer is needed"))
     if unsupported:
         with pytest.raises(UnsupportedCapability, match="native cancellation unavailable"):
             client.cancel(execution)

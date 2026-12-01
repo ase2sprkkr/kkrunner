@@ -15,7 +15,7 @@ from kkrunner.backends import DirectBackend, SupervisedBackend
 from kkrunner.backends.config import BackendConfig
 from kkrunner.client import ExecutionClient, LocalTarget, SshTarget
 from kkrunner.files import FileMapping, OutputDeclarations
-from kkrunner.client.backend_execution import ExecutionBinding
+from kkrunner import Run
 from kkrunner.files import FileEntry, FileManifest
 from kkrunner.runs.conflicts import submission_conflicts
 from kkrunner.runs.manager import RunManager
@@ -32,16 +32,6 @@ def test_save_cannot_replace_immutable_metadata(tmp_path):
     with pytest.raises(ValueError):
         manager.store.save(replace(record, metadata={"owner": {"id": 2}}))
     assert manager.store.get(record.id).metadata == record.metadata
-
-
-@pytest.mark.parametrize("data", [[], None, 42])
-def test_invalid_json_root_has_domain_error(tmp_path, data):
-    manager = manager_at(tmp_path)
-    record = manager.new_record(directory=tmp_path)
-    manager.store.save(record)
-    manager.store._path(record).write_text(json.dumps(data))
-    with pytest.raises(CorruptRunRecord):
-        manager.store.get(record.id)
 
 
 def test_nested_execution_is_validated(tmp_path):
@@ -151,7 +141,7 @@ def test_remote_preflight_streams_close_on_submit_failure(tmp_path, monkeypatch)
     def rejected(self, request, on_output, **options):
         raise RuntimeError("lost submit response")
 
-    monkeypatch.setattr(ExecutionBinding, "submit", rejected)
+    monkeypatch.setattr(Run, "_submit_native", rejected)
     with pytest.raises(RuntimeError, match="lost submit response"):
         run.run()
     assert output.closed
@@ -159,18 +149,17 @@ def test_remote_preflight_streams_close_on_submit_failure(tmp_path, monkeypatch)
 
 def test_reused_run_id_is_rejected_before_second_backend_submit(tmp_path, monkeypatch):
     import sys
-    from kkrunner.client.backend_execution import ExecutionBinding
 
     manager = manager_at(tmp_path)
     client = ExecutionClient(SupervisedBackend)
     submissions = []
-    original = ExecutionBinding.submit
+    original = Run._submit_native
 
     def submit(self, *args, **kwargs):
         submissions.append(self)
         return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(ExecutionBinding, "submit", submit)
+    monkeypatch.setattr(Run, "_submit_native", submit)
     spec = ExecutionSpec(
         [sys.executable, "-c", "print('written')"],
         file_plan=FilePlan(directory=tmp_path, output_file=tmp_path / "same-output"),

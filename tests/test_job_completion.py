@@ -22,7 +22,7 @@ def test_run_retains_submission_failure(tmp_path, monkeypatch):
     def reject(*args, **kwargs):
         raise failure
 
-    monkeypatch.setattr(run._binding, "submit", reject)
+    monkeypatch.setattr(run, "_submit_native", reject)
     try:
         with pytest.raises(SubmissionNotStarted) as original:
             run.run()
@@ -103,7 +103,7 @@ def test_direct_client_accesses_files_only_for_execution(tmp_path, operation, mo
     run = ExecutionClient(DirectBackend).create_run(spec)
     assert operations == []
     assert not hasattr(run, "_file_session")
-    assert run.files.stdout.local_path == str(tmp_path / "out")
+    assert run.files.outputs.stdout.local_path == str(tmp_path / "out")
     result = getattr(run, operation)()
     if operation == "cancel":
         assert result is None  # No native execution existed to cancel.

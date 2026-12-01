@@ -134,14 +134,6 @@ def map_submission(target, files, directory, mapping):
     return replace(directory, remote=mapped_path(directory.local)), files
 
 
-def _validated_manifest(files):
-    if files.mapping is not None:
-        committed = files.mapping.validated()
-        if committed is not files.mapping:
-            return replace(files, mapping=committed)
-    return files
-
-
 def _resolve_inputs(endpoint, manifest):
     """Freeze input and cache members once, after preprocessing.
 
@@ -161,7 +153,7 @@ def _resolve_inputs(endpoint, manifest):
         (role, entry)
         for role, entries in (
             ("input", manifest.inputs),
-            ("cache", () if is_local else manifest.caches),
+            ("cache", () if is_local else manifest.outputs.caches),
         )
         for entry in entries if entry is not None
     ]
@@ -312,7 +304,7 @@ def _stage_regular_inputs(endpoint, manifest, plan, digests):
 
 def _observe_staged_files(endpoint, manifest, plan, observation_paths, digest_paths, digests):
     """Consume input identity and cache baseline evidence in one pass."""
-    caches = manifest.caches
+    caches = manifest.outputs.caches
     capture_caches = bool(caches) and FileSyncPolicy(manifest.output_sync) != FileSyncPolicy.NEVER
     if capture_caches:
         remote_root = manifest.mapping.remote_root
@@ -390,7 +382,7 @@ def _materialize_inputs(endpoint, manifest, plan, input_targets, *, sync, digest
                 endpoint.call(Operation.standalone(ensure_directories), directories, root=remote_root)
             _stage_regular_inputs(endpoint, manifest, plan, digests)
 
-    caches = manifest.caches
+    caches = manifest.outputs.caches
     if local:
         from kkrunner.files.availability import snapshot_paths
 
@@ -447,14 +439,15 @@ def _flush_declared_handles(plan):
 def prepare_submission(endpoint, manifest, directory, *, spec, allow_live_streams=False, sync=True, digest_inputs=True):
     """Stage input files and return the native request and captured manifest."""
     # The caller has reserved the paths and owns the output handles.
-    manifest = _validated_manifest(manifest)
+    if manifest.mapping is not None:
+        manifest.mapping.validate()
     try:
         if not endpoint.is_local and (directory.remote is None or manifest.mapping is None):
             raise ValueError("Submission requires a committed file mapping")
         if endpoint.is_local:
             require_named_files(spec.file_plan, manifest, allow_live_streams=allow_live_streams)
-        elif (manifest.stdout is not None and manifest.stderr is not None
-                and manifest.stdout.local_path == manifest.stderr.local_path):
+        elif (manifest.outputs.stdout is not None and manifest.outputs.stderr is not None
+                and manifest.outputs.stdout.local_path == manifest.outputs.stderr.local_path):
             raise ValueError("Remote stdout and stderr must have distinct output files")
         _flush_declared_handles(spec.file_plan)
         if not endpoint.is_local:
@@ -485,7 +478,8 @@ def validate_collection(target, files):
                 True for _, entries in files.outputs.result_groups() for _ in entries
             )):
         raise ValueError("Remote result collection requires a committed file mapping")
-    return _validated_manifest(files)
+    if files.mapping is not None:
+        files.mapping.validate()
 
 
 def _published_locally(entry):
@@ -530,16 +524,16 @@ def _collect_result_group(target, mapping, entries, *, policy, kind, required,
         local_observe=_local_stat if compare and policy != FileSyncPolicy.ALWAYS else None,
     )
     if required and output:
-        failures = []
+        failure = None
         for entry in regular.values():
             item = observed.get(entry.remote_path)
             if (not entry.optional and item is not None
                     and (item["status"] != "ok" or item["type"] != "file")):
                 message = f"Declared remote output file was not created or disappeared: {entry.remote_path}"
                 mark(entry.local_path, "failed", message)
-                failures.append(message)
-        if failures:
-            raise FileNotFoundError(failures[0])
+                failure = failure or message
+        if failure is not None:
+            raise FileNotFoundError(failure)
 
     root = Path(mapping.local_root)
     synchronize = policy != FileSyncPolicy.NEVER
@@ -663,7 +657,7 @@ def discover_results(target, files, status):
         if failure := files.first_failed_file:
             raise FileNotFoundError(failure.availability_message or "File discovery failed")
     except Exception as exc:
-        return files.fail_pending_files(str(exc)), exc
+        return files.settle_pending_files(str(exc)), exc
     return files, None
 
 
@@ -682,9 +676,9 @@ def collect_results(target, files, status, *, sync=True, digest_regular_files=Tr
             )
             if error is not None:
                 if isinstance(error, Exception):
-                    files = files.fail_pending_files(str(error))
+                    files = files.settle_pending_files(str(error))
                 return files, error
-            files = files.skip_pending_files()
+            files = files.settle_pending_files()
         if failure := files.first_failed_file:
             error = FileNotFoundError if local else OSError
             raise error(failure.availability_message or "File collection failed")
@@ -695,6 +689,6 @@ def collect_results(target, files, status, *, sync=True, digest_regular_files=Tr
         )
         return files, None
     except Exception as exc:
-        return files.fail_pending_files(str(exc)), exc
+        return files.settle_pending_files(str(exc)), exc
     except BaseException as exc:
         return files, exc

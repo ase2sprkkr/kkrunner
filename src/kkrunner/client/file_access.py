@@ -17,7 +17,7 @@ def plan_result_downloads(mapping, files, versions, *, overwrite=False):
     """Resolve and group literal destinations before any transfer or reservation."""
     if mapping is None:
         raise ValueError("Remote file access requires a committed file mapping")
-    mapping = mapping.validated()
+    mapping.validate()
     remote_root = mapping.remote_root
     transfers, errors = {}, {}
     for path, recorded in files.items():
@@ -58,18 +58,16 @@ def download_result_files(target, transfers, *, source_directory, destination_di
     if not transfers:
         return
     received = {}
-    conditions = {path: (overwrite, expected)
-                  for path, (_, expected, _) in transfers.items()
-                  if not overwrite or expected is not None}
+    expected_digests = {path: expected for path, (_, expected, _) in transfers.items()
+                        if expected is not None}
     options = dict(results=received, digest=digest)
-    if conditions:
-        options["conditions"] = conditions
-        if not digest:
-            options["digest"] = tuple(path for path, (_, expected) in conditions.items()
-                                      if expected is not None)
+    if not overwrite:
+        options["overwrite"] = False
+    if expected_digests:
+        options["expected_digests"] = expected_digests
     if best_effort:
         options["best_effort"] = True
-    error = None
+    error = batch_error = None
     try:
         transport.get_files(
             target, [(remote, path) for path, (remote, _, _) in transfers.items()],
@@ -79,99 +77,96 @@ def download_result_files(target, transfers, *, source_directory, destination_di
     except (OSError, SubprocessError, RuntimeError) as exc:
         if not best_effort:
             raise
-        for path in transfers:
-            received.setdefault(path, str(exc))
+        batch_error = str(exc)
     finally:
         for destination, (_, _, aliases) in transfers.items():
-            if destination not in received:
+            if destination not in received and batch_error is None:
                 continue
-            result = received[destination]
+            result = received.get(destination, batch_error)
             for path in aliases:
                 try:
                     if isinstance(result, FileVersion):
                         mark(path, "available", version=result)
                     else:
                         mark(path, "failed", result)
-                        error = error or OSError(result)
+                        if not best_effort and error is None:
+                            error = OSError(result)
                 except FileVersionCaptureError as exc:
                     mark(path, "failed", str(exc))
-                    error = error or exc
+                    if not best_effort and error is None:
+                        error = exc
     if error is not None and not best_effort:
         raise error
 
 
-class FileAccess:
-    """File operations requiring only a target and a manifest, never a backend."""
+def snapshot_file(run, file, *, destination=None):
+    """Read or copy a declared file using the recorded filesystem target."""
+    execution, files = run.execution, run.files
+    if execution is None or (execution.backend_id is None and files.captured_at is None):
+        raise RuntimeError("Run has not been submitted and has no captured artifacts")
+    target = execution.target
+    local = target.is_local or files.shared_filesystem
+    if not local and not target.available:
+        raise ValueError("Unsupported transport; only local history is available")
+    path, entry, destination = snapshot_request(files, execution.directory.local, file, destination)
+    if local:
+        if files.mapping is not None:
+            files.mapping.validate()
+            root = Path(files.mapping.local_root)
+            path = root / relative_local_path(path, root)
+        return local_snapshot(path, destination=destination)
+    if files.mapping is None:
+        raise ValueError("Remote file access requires a committed file mapping")
+    mapping = files.mapping
+    mapping.validate()
+    remote = entry.remote_path if entry.local_path == path else None
+    root = mapping.remote_root
+    remote = mapping.map_local(path, recorded=remote)
+    normalized = posixpath.normpath(remote)
+    if not posixpath.isabs(normalized):
+        raise ValueError(f"Remote snapshot path must be absolute: {remote}")
+    return transport.snapshot_file(
+        target, normalized, destination=destination, source_directory=root,
+    )
 
-    def __init__(self, target):
-        self.target = target
 
-    def _validate_target(self, run):
-        if run.execution.target != self.target:
-            raise ValueError("Run belongs to a different transport")
+def _remote_cleanup(run, paths, *, expected=None):
+    """Operate on declared remote files, including TAUDIR outside the run directory."""
+    target = run.execution.target
+    if not transport.requires_file_transfer(target, shared_filesystem=run.files.shared_filesystem):
+        raise ValueError("Remote-file cleanup requires a separate target filesystem")
+    paths = tuple(paths)
+    if not paths:
+        return ()
+    selected = set(paths)
+    declared = {}
+    for entry in run.files.namespace_entries():
+        if entry.remote_path is None or entry.remote_path not in selected or entry.is_pattern():
+            continue
+        kind = "directory" if entry.kind == "tree" else entry.kind
+        previous = declared.setdefault(entry.remote_path, kind)
+        if previous != kind:
+            raise ValueError(f"Contradictory declared kinds for {entry.remote_path}")
+    if selected != declared.keys() or len(paths) != len(selected):
+        raise ValueError("Only distinct, declared remote manifest paths may be inspected or deleted")
+    # Authorization uses the persisted names. Only the target resolves
+    # those names to filesystem paths; confirmation keys remain unchanged.
+    return tuple(target.call(
+        Operation.standalone(remote_file_cleanup),
+        paths, expected=expected, kinds=declared,
+        rpc_timeout=45 if expected is not None else 15,
+    ))
 
-    def snapshot_file(self, run, file, *, destination=None):
-        execution, files = run.execution, run.files
-        if execution is None or (execution.backend_id is None and files.captured_at is None):
-            raise RuntimeError("Run has not been submitted and has no captured artifacts")
-        self._validate_target(run)
-        local = self.target.is_local or files.shared_filesystem
-        if not local and not self.target.available:
-            raise ValueError("Unsupported transport; only local history is available")
-        path, entry, destination = snapshot_request(files, execution.directory.local, file, destination)
-        if local:
-            if files.mapping is not None:
-                root = Path(files.mapping.validated().local_root)
-                path = root / relative_local_path(path, root)
-            return local_snapshot(path, destination=destination)
-        if files.mapping is None:
-            raise ValueError("Remote file access requires a committed file mapping")
-        mapping = files.mapping.validated()
-        remote = entry.remote_path if entry.local_path == path else None
-        root = mapping.remote_root
-        remote = mapping.map_local(path, recorded=remote)
-        normalized = posixpath.normpath(remote)
-        if not posixpath.isabs(normalized):
-            raise ValueError(f"Remote snapshot path must be absolute: {remote}")
-        return transport.snapshot_file(
-            self.target, normalized, destination=destination, source_directory=root,
-        )
 
-    def _remote_cleanup(self, run, paths, *, expected=None):
-        """Operate on declared remote files, including TAUDIR outside the run directory."""
-        self._validate_target(run)
-        if not transport.requires_file_transfer(self.target, shared_filesystem=run.files.shared_filesystem):
-            raise ValueError("Remote-file cleanup requires a separate target filesystem")
-        paths = tuple(paths)
-        if not paths:
-            return ()
-        selected = set(paths)
-        declared = {}
-        for entry in run.files.namespace_entries():
-            if entry.remote_path is None or entry.remote_path not in selected or entry.is_pattern():
-                continue
-            kind = "directory" if entry.kind == "tree" else entry.kind
-            previous = declared.setdefault(entry.remote_path, kind)
-            if previous != kind:
-                raise ValueError(f"Contradictory declared kinds for {entry.remote_path}")
-        if selected != declared.keys() or len(paths) != len(selected):
-            raise ValueError("Only distinct, declared remote manifest paths may be inspected or deleted")
-        # Authorization uses the persisted names. Only the target resolves
-        # those names to filesystem paths; confirmation keys remain unchanged.
-        return tuple(self.target.call(
-            Operation.standalone(remote_file_cleanup),
-            paths, expected=expected, kinds=declared,
-            rpc_timeout=45 if expected is not None else 15,
-        ))
+def inspect_remote_files(run, paths):
+    """Retrieve exact remote file identities for a deletion confirmation."""
+    return _remote_cleanup(run, paths)
 
-    def inspect_remote_files(self, run, paths):
-        """Retrieve exact remote file identities for a deletion confirmation."""
-        return self._remote_cleanup(run, paths)
 
-    def delete_remote_files(self, run, expected):
-        """Delete approved files, reporting per-file failures.
+def delete_remote_files(run, expected):
+    """Delete approved files, reporting per-file failures.
 
-        A transport timeout does not establish whether the remote deletion
-        occurred. Inspect the paths again before making another request.
-        """
-        return self._remote_cleanup(run, tuple(expected), expected=expected)
+    A transport timeout does not establish whether the remote deletion
+    occurred. Inspect the paths again before making another request.
+    """
+    return _remote_cleanup(run, tuple(expected), expected=expected)

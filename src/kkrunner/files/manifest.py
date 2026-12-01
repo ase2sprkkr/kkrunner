@@ -68,7 +68,8 @@ class FileEntry:
         if self.remote_baseline is not None:
             if self.remote_path is None:
                 raise ValueError("A remote baseline requires a remote path")
-            object.__setattr__(self, "remote_baseline", tuple(self.remote_baseline))
+            if type(self.remote_baseline) is not tuple:
+                raise TypeError("remote_baseline must be a tuple or None")
         if self.version is not None:
             if not isinstance(self.version, FileVersion):
                 raise TypeError("FileEntry.version must be a FileVersion or None")
@@ -163,7 +164,7 @@ class FileMapping:
     """Filesystem namespace, independent of any calculation policy.
 
     Configured roots may be omitted or symbolic. A committed mapping has
-    canonical absolute roots and must pass validated() on historical use.
+    canonical absolute roots and must pass validate() on historical use.
     """
 
     local_root: str | None = None
@@ -198,8 +199,8 @@ class FileMapping:
             raise ValueError(f"Resolved remote root must be absolute: {root}")
         return replace(self, remote_root=posixpath.normpath(root))
 
-    def validated(self):
-        """Check an established namespace without adopting a retargeted root."""
+    def validate(self):
+        """Check an established namespace without changing its recorded roots."""
         if self.local_root is None:
             raise ValueError("Recorded local root must be canonical and absolute")
         local = Path(self.local_root)
@@ -207,8 +208,8 @@ class FileMapping:
             raise ValueError(f"Recorded local root is no longer canonical: {local}")
         if self.remote_root is None or not posixpath.isabs(self.remote_root):
             raise ValueError(f"Recorded remote root must be absolute: {self.remote_root}")
-        remote = posixpath.normpath(self.remote_root)
-        return self if remote == self.remote_root else replace(self, remote_root=remote)
+        if posixpath.normpath(self.remote_root) != self.remote_root:
+            raise ValueError(f"Recorded remote root must be canonical: {self.remote_root}")
 
     def map_local(self, path, *, recorded=None):
         """Validate local containment; preserve an explicitly recorded target name."""
@@ -471,7 +472,11 @@ class FileManifest:
         def entry(value):
             fields = dict(value)
             if fields.get("version") is not None:
-                fields["version"] = FileVersion(**fields["version"])
+                fields["version"] = FileVersion.from_dict(fields["version"])
+            if (baseline := fields.get("remote_baseline")) is not None:
+                if not isinstance(baseline, (list, tuple)):
+                    raise TypeError("Recorded remote baseline must be an array or None")
+                fields["remote_baseline"] = tuple(baseline)
             return FileEntry(**fields)
 
         def entries(values):
@@ -536,7 +541,7 @@ class FileManifest:
 
         exact = set()
         other = []
-        for entry in chain(self.inputs, self.caches,
+        for entry in chain(self.inputs, self.outputs.caches,
                            (entry for entry in self.outputs if not entry.collect)):
             declared = entry.remote_path if remote else entry.local_path
             if declared is None:
@@ -569,45 +574,15 @@ class FileManifest:
                                                  stdout=outputs.stdout, stderr=outputs.stderr))
 
     @property
-    def caches(self):
-        return self.outputs.caches
-
-    @property
     def captured_at(self):
         """Publication timestamp belongs to the materialized output set."""
         return self.outputs.captured_at if isinstance(self.outputs, OutputFiles) else None
 
     @property
-    def stdout(self):
-        return self.outputs.stdout
-
-    @property
-    def stderr(self):
-        return self.outputs.stderr
-
-    @property
-    def result_files(self):
-        """Output streams, outputs and caches, deduplicated by concrete or pattern identity."""
-        unique = {entry._local_identity(): entry
-                  for _, entries in self.outputs.result_groups() for entry in entries}
-        # A failed expression is a diagnostic, not a pathname. In
-        # particular it must not replace a literal result of the same spelling.
-        return (*unique.values(), *self.failed_declarations)
-
-    def _failed_entries(self):
-        return chain(
-            (entry for _, entries in self.outputs.result_groups() for entry in entries
-             if entry.availability_state == "failed"),
-            self.failed_declarations,
-        )
-
-    @property
     def first_failed_file(self):
-        return next(self._failed_entries(), None)
-
-    @property
-    def failed_files(self):
-        return tuple(dict.fromkeys(self._failed_entries()))
+        return next((entry for _, entries in self.outputs.result_groups() for entry in entries
+                     if entry.availability_state == "failed"),
+                    self.failed_declarations[0] if self.failed_declarations else None)
 
     @property
     def availability_state(self):
@@ -631,11 +606,13 @@ class FileManifest:
         failed = self.first_failed_file
         return None if failed is None else failed.availability_message
 
-    def skip_pending_files(self):
-        """Skip unresolved files without retracting already published files."""
+    def settle_pending_files(self, message=None):
+        """Skip unresolved files, or fail them with the supplied error message."""
+        state = "skipped" if message is None else "failed"
         return self._map_results(
-            lambda item, role: replace(item, availability_state="skipped", availability_message=None)
+            lambda item, role: replace(item, availability_state=state, availability_message=message)
             if item.availability_state in (None, "pending") else item,
+            retire_failed=message is not None,
         )
 
     def retry_failed_files(self):
@@ -643,14 +620,6 @@ class FileManifest:
         return self._map_results(
             lambda item, role: replace(item, availability_state="pending", availability_message=None)
             if item.availability_state == "failed" else item,
-        )
-
-    def fail_pending_files(self, message):
-        """Mark unresolved files failed without retracting published files."""
-        return self._map_results(
-            lambda item, role: replace(item, availability_state="failed", availability_message=message)
-            if item.availability_state in (None, "pending") else item,
-            retire_failed=True,
         )
 
     def _map_results(self, transform, *, captured_at=None, retire_failed=False):
@@ -685,16 +654,17 @@ class FileManifest:
                     transformed.append(member)
             return tuple(transformed) if changed else entries
 
-        stdout, stderr = mapped(self.stdout, "output"), mapped(self.stderr, "output")
-        entries = mapped_collection(self.outputs.entries, "output")
-        caches = mapped_collection(self.outputs.caches, "cache")
-        if (captured_at is None and not diagnostics and entries is self.outputs.entries
-                and caches is self.outputs.caches and stdout is self.stdout and stderr is self.stderr):
+        outputs = self.outputs
+        stdout, stderr = mapped(outputs.stdout, "output"), mapped(outputs.stderr, "output")
+        entries = mapped_collection(outputs.entries, "output")
+        caches = mapped_collection(outputs.caches, "cache")
+        if (captured_at is None and not diagnostics and entries is outputs.entries
+                and caches is outputs.caches and stdout is outputs.stdout and stderr is outputs.stderr):
             return self
         changes = dict(entries=entries, caches=caches, stdout=stdout, stderr=stderr)
         if captured_at is not None:
             changes["captured_at"] = captured_at
-        return replace(self, outputs=replace(self.outputs, **changes),
+        return replace(self, outputs=replace(outputs, **changes),
                        failed_declarations=(*self.failed_declarations, *diagnostics)
                        if diagnostics else self.failed_declarations)
 
@@ -755,13 +725,13 @@ class FileManifest:
 
     @property
     def output_file(self):
-        return self.stdout.local_path if self.stdout is not None else None
+        return self.outputs.stdout.local_path if self.outputs.stdout is not None else None
 
     def stream_paths(self, *, remote=False):
         """Named stdout/stderr paths on the filesystem of the observer."""
         return tuple(
             None if entry is None else (entry.remote_path if remote else entry.local_path)
-            for entry in (self.stdout, self.stderr)
+            for entry in (self.outputs.stdout, self.outputs.stderr)
         )
 
     def namespace_entries(self):

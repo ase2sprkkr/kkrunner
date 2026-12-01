@@ -55,7 +55,7 @@ def test_prepared_manifest_is_durable_before_remote_backend_submit(tmp_path, mon
         snapshots.append(manager.store.get(run.id))
         raise SubmissionNotStarted("test stopped before launching backend")
 
-    monkeypatch.setattr(run._binding, "submit", stop_at_submission)
+    monkeypatch.setattr(run, "_submit_native", stop_at_submission)
     with pytest.raises(SubmissionNotStarted, match="test stopped"):
         run.submit()
 
@@ -101,11 +101,11 @@ def test_remote_manifest_uses_same_declarations_as_local(tmp_path):
     assert tuple(e.local_path for e in manifest.outputs) == (
         str(directory / "one.dat"), str(directory / "two.dat"),
     )
-    assert manifest.stdout.remote_path == str(remote / "local" / "main.out")
-    assert manifest.stderr.remote_path == str(remote / "local" / "main.err")
+    assert manifest.outputs.stdout.remote_path == str(remote / "local" / "main.out")
+    assert manifest.outputs.stderr.remote_path == str(remote / "local" / "main.err")
     assert manifest.outputs[0].remote_path == str(remote / "local" / "one.dat")
-    assert manifest.caches[0].remote_path == str(remote / "local" / "restart.pot")
-    assert len(manifest.caches) == 1
+    assert manifest.outputs.caches[0].remote_path == str(remote / "local" / "restart.pot")
+    assert len(manifest.outputs.caches) == 1
     assert manifest.mapping.local_root == str(tmp_path)
     assert manifest.mapping.remote_root == str(remote)
 
@@ -149,7 +149,7 @@ def test_remote_file_preparation_uses_validated_manifest(tmp_path):
     assert request["protected_files"] == [str(remote / "work" / "restart.dat")]
     assert request["protected_patterns"] == [str(remote / "work" / "checkpoint-*.dat")]
     assert [[entry.remote_path, entry.kind] for entry in staged_files.outputs] == request["output_declarations"]
-    assert [cache.remote_path for cache in staged_files.caches] == [
+    assert [cache.remote_path for cache in staged_files.outputs.caches] == [
         *request["protected_files"], *request["protected_patterns"],
     ]
 
@@ -173,7 +173,7 @@ def test_rejected_preflight_preserves_error_without_observation(tmp_path, monkey
         pytest.fail("Preflight failed before the native launch")
 
     monkeypatch.setattr(file_session_module, "prepare_submission", rejected)
-    monkeypatch.setattr(run._binding, "submit", unexpected_submit)
+    monkeypatch.setattr(run, "_submit_native", unexpected_submit)
     monkeypatch.setattr(run, "_execute_native", unexpected_submit)
     with pytest.raises(SubmissionNotStarted, match="preflight refused") as caught:
         getattr(run, method)()
@@ -286,12 +286,12 @@ def test_reserved_manifest_is_the_only_mapping_used_for_staging(tmp_path, monkey
         entry, = record.files.inputs.entries
         assert entry.remote_path == mapped_manifest.input.remote_path
         assert entry.local_path == mapped_manifest.input.local_path
-        assert record.files.stdout == mapped_manifest.stdout == run.files.stdout
+        assert record.files.outputs.stdout == mapped_manifest.outputs.stdout == run.files.outputs.stdout
         assert len(calls) == 1
         assert (target / "input").read_text() == "data"
         raise SubmissionNotStarted("stop before native execution")
 
-    monkeypatch.setattr(run._binding, "submit", stop)
+    monkeypatch.setattr(run, "_submit_native", stop)
     with pytest.raises(SubmissionNotStarted, match="stop before native"):
         run.run()
 
@@ -378,7 +378,7 @@ def test_unstarted_remote_cancel_needs_no_mapped_file_policy(tmp_path, monkeypat
     with pytest.raises(asyncio.CancelledError):
         run.run()
     assert run.record is cancelled
-    assert run.files.stdout.availability_state == "skipped"
+    assert run.files.outputs.stdout.availability_state == "skipped"
     assert run.files.mapping is None
     assert not hasattr(run, "_file_session")
 
@@ -401,7 +401,7 @@ def test_rejected_remote_submission_classifies_existing_failure_from_manifest(tm
     # Supply a prepared diagnostic to exercise rejection after the mapping
     # has been committed and the remote staging session released.
     def prepare(endpoint, manifest, directory, **kwargs):
-        return {"directory": directory.target}, manifest.fail_pending_files("existing file failure")
+        return {"directory": directory.target}, manifest.settle_pending_files("existing file failure")
 
     def reject(*args, **kwargs):
         assert not hasattr(run, "_file_session")
@@ -410,13 +410,13 @@ def test_rejected_remote_submission_classifies_existing_failure_from_manifest(tm
         raise SubmissionNotStarted("native rejection")
 
     monkeypatch.setattr(file_session_module, "prepare_submission", prepare)
-    monkeypatch.setattr(run._binding, "submit", reject)
+    monkeypatch.setattr(run, "_submit_native", reject)
     with pytest.raises(SubmissionNotStarted, match="native rejection"):
         run.submit()
     assert run.state is RunState.FAILED
     assert run.file_state is RunFileState.FAILED
     assert run.file_failure_phase is (FailurePhase.FILES if shared else FailurePhase.DOWNLOAD)
-    assert run.files.stdout.availability_message == "existing file failure"
+    assert run.files.outputs.stdout.availability_message == "existing file failure"
 
 
 def test_submission_keeps_original_canonical_local_root(tmp_path, monkeypatch):
@@ -445,7 +445,7 @@ def test_submission_keeps_original_canonical_local_root(tmp_path, monkeypatch):
         unexpected(*args, **kwargs)
 
     monkeypatch.setattr(SshTarget, "run", unexpected)
-    monkeypatch.setattr(run._binding, "submit", unexpected_submit)
+    monkeypatch.setattr(run, "_submit_native", unexpected_submit)
     with pytest.raises(SubmissionNotStarted, match="outside mapped root"):
         run.submit()
     assert run.spec is spec
@@ -513,3 +513,30 @@ def test_submission_cannot_remap_materialized_files(tmp_path, files, monkeypatch
         file_session_module.map_submission(
             SshTarget("cluster"), files, WorkingDirectory(tmp_path), FileMapping(tmp_path),
         )
+
+
+@pytest.mark.parametrize("configured_root", ["/remote/work/../job", "/remote//job", "/remote/job/"])
+def test_only_submission_resolves_configured_mapping_roots(tmp_path, configured_root):
+    from kkrunner.files.manifest import FileManifest
+    from kkrunner.client.file_session import validate_collection
+
+    target = SshTarget("cluster")
+    configured = FileMapping(tmp_path, configured_root)
+    committed = configured.canonicalized(target).resolve(target)
+    assert committed.remote_root == "/remote/job"
+    committed.validate()
+    with pytest.raises(ValueError, match="Recorded remote root must be canonical"):
+        validate_collection(target, FileManifest(mapping=configured))
+    assert configured.remote_root == configured_root
+
+
+def test_committed_mapping_validation_rejects_retargeted_local_root(tmp_path):
+    root = tmp_path / "work"
+    root.mkdir()
+    target = SshTarget("cluster")
+    committed = FileMapping(root, "/remote/job").canonicalized(target).resolve(target)
+    committed.validate()
+    root.rename(tmp_path / "other")
+    root.symlink_to(tmp_path / "other", target_is_directory=True)
+    with pytest.raises(ValueError, match="Recorded local root is no longer canonical"):
+        committed.validate()

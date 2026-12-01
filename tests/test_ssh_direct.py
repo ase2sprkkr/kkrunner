@@ -331,15 +331,13 @@ def test_direct_local_cancel_after_termination_does_not_relabel_success(tmp_path
 
 def test_direct_ssh_preparation_preserves_spec(tmp_path):
     """Binding a direct backend to SSH never mutates the user's declaration."""
-    from kkrunner.client.backend_execution import ExecutionBinding
 
     spec = ExecutionSpec(argv=("true",), file_plan=FilePlan(directory=tmp_path))
     client = ExecutionClient(DirectBackend, target=LoopbackSshTransport())
     part_job, part_files = create_native_run_parts(client, spec)
-    assert isinstance(part_job._binding, ExecutionBinding)
     assert part_job.spec is spec
     assert not hasattr(part_files, "spec")
-    assert part_job._binding.target is client.target
+    assert part_job.execution.target is client.target
 
 
 def test_remote_staging_keeps_literal_directory_inputs_and_cache(tmp_path):
@@ -366,7 +364,7 @@ def test_remote_staging_keeps_literal_directory_inputs_and_cache(tmp_path):
     request, staged_files = file_session_module.prepare_submission(session.target, session.files, staging_directory, spec=spec)
     for name in ("input[1]", "cache[1]"):
         assert (remote / name / "data.dat").read_text() == name
-    assert {entry.remote_path: entry.remote_baseline for entry in staged_files.caches} == {
+    assert {entry.remote_path: entry.remote_baseline for entry in staged_files.outputs.caches} == {
         str(remote / "cache[1]"): ("directory",),
         str(remote / "cache[1]" / "data.dat"): file_fingerprint(remote / "cache[1]" / "data.dat"),
     }

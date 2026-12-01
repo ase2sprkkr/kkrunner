@@ -105,15 +105,13 @@ class RunRecord:
             raise TypeError("execution must be ExecutionMetadata")
         if not isinstance(self.files, FileManifest):
             raise TypeError("files must describe a FileManifest")
-        if not isinstance(self.state, RunState):
-            object.__setattr__(self, "state", RunState(self.state))
-        object.__setattr__(self, "file_state", RunFileState(self.file_state))
+        if not isinstance(self.state, RunState) or not isinstance(self.file_state, RunFileState):
+            raise TypeError("RunRecord requires typed native and file states")
         if self.file_message is not None and not isinstance(self.file_message, str):
             raise TypeError("file_message must be a string or None")
-        for name in ("failure_phase", "file_failure_phase"):
-            phase = getattr(self, name)
-            if phase is not None:
-                object.__setattr__(self, name, FailurePhase(phase))
+        for phase in (self.failure_phase, self.file_failure_phase):
+            if phase is not None and not isinstance(phase, FailurePhase):
+                raise TypeError("RunRecord requires typed failure phases")
 
 
     @classmethod
@@ -134,6 +132,11 @@ class RunRecord:
         del data["schema_version"]
         data["execution"] = ExecutionMetadata.from_dict(data["execution"])
         data["files"] = FileManifest.from_dict(data["files"])
+        data["state"] = RunState(data["state"])
+        data["file_state"] = RunFileState(data["file_state"])
+        for name in ("failure_phase", "file_failure_phase"):
+            if data.get(name) is not None:
+                data[name] = FailurePhase(data[name])
         return cls(**data, store=store)
 
     @classmethod
@@ -539,12 +542,6 @@ class RunStore:
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError, KeyError) as exc:
             raise CorruptRunRecord(path, str(exc)) from exc
 
-    @staticmethod
-    def _json_default(value):
-        if isinstance(value, os.PathLike):
-            return os.fspath(value)
-        raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
-
     def _write_unlocked(self, record, *, data, previous_path=None):
         destination = self._path(record)
         # Publish terminal state before removing the active entry. On retry,
@@ -554,12 +551,7 @@ class RunStore:
             self._move_record(previous_path, path)
         if record.store is not self:
             record = replace(record, store=self)
-        durable_write_json(
-            path,
-            data,
-            sort_keys=True,
-            default=self._json_default,
-        )
+        durable_write_json(path, data, sort_keys=True)
         self._move_record(path, destination)
         return record
 

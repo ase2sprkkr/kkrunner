@@ -14,7 +14,8 @@ from dataclasses import replace
 from functools import partial
 from threading import Condition, Event, RLock
 
-from kkrunner.backends.contracts import ObservationUnavailable
+from kkrunner.backends.contracts import ObservationUnavailable, decode_job_status
+from kkrunner.client import backend_execution
 from kkrunner.client.contracts import OutputSubscription
 from kkrunner.client.output import OutputObservers
 
@@ -34,7 +35,8 @@ from kkrunner.runs.processing import (
 )
 from kkrunner.runs.records import RunRecord
 from kkrunner.runs.stores import resolve_record
-from kkrunner.support.client_loop import require_sync_caller
+from kkrunner.support.client_loop import require_sync_caller, wait_on_client_loop
+from kkrunner.targets.contracts import Operation
 
 
 _logger = logging.getLogger(__name__)
@@ -48,7 +50,6 @@ class Run:
     The caller serializes run(), submit(), wait() and close() and consumes
     the result once. Use a fresh handle for another observation or retry.
     cancel(), stop_observation() and listener changes may run concurrently.
-    The backend binding supplies backend-specific operations.
 
     preprocess is an optional zero-argument client callback, invoked before
     staging or backend submission. Tracked runs reserve their file footprint
@@ -60,7 +61,7 @@ class Run:
     """
 
     def __init__(
-        self, execution, *, client, record, manager=None, spec=None,
+        self, *, record, manager=None, spec=None,
         process_result=None, callback=None,
         preprocess=None, observation_lock=None,
         initial_status=None, output_listener=None, submission_mapping=None,
@@ -71,7 +72,6 @@ class Run:
             raise ValueError("Result processing was not declared in RunRecord")
         self._submission_mapping = submission_mapping
         self._spec = spec
-        self.client = client
         self.manager = manager
         self._record = record
         if preprocess is not None and not callable(preprocess):
@@ -86,7 +86,8 @@ class Run:
         self._lock = RLock()
         self._control_lock = Condition()
         self._observation_lock = observation_lock
-        self._binding = execution
+        self._call = None
+        self._observer = None
         self._native_scope = None
         self._cancel_future = None
         self._observation_stopped = Event()
@@ -103,15 +104,71 @@ class Run:
         callback=None, output_listener=None, preprocess=None,
         metadata=None, processing_required=None, run_id=None, project_id=None,
     ):
-        """Create an unstarted Run using a new execution client."""
-        from kkrunner.client.execution_client import ExecutionClient
+        """Create an unstarted Run directly from its backend and target configuration."""
+        from uuid import uuid4
 
-        return ExecutionClient(backend, target=target).create_run(
-            spec,
-            tracked=tracked, detached=detached, process_result=process_result,
-            callback=callback, output_listener=output_listener,
-            preprocess=preprocess, metadata=metadata, processing_required=processing_required,
-            run_id=run_id, project_id=project_id,
+        from kkrunner.client.execution_request import require_named_files
+        from kkrunner.files.manifest import FileManifest
+        from kkrunner.runs.base import ExecutionSpec
+        from kkrunner.runs.manager import RunManager
+        from kkrunner.runs.model import WorkingDirectory
+        from kkrunner.backends import configured_backend
+        from kkrunner.targets import configured_target, require_persistable_target
+
+        backend = configured_backend(backend)
+        target = configured_target(target)
+        default_detached = backend.implementation.default_detached
+
+        if not isinstance(spec, ExecutionSpec):
+            spec = ExecutionSpec(spec)
+
+        if isinstance(tracked, RunManager):
+            manager = tracked
+        elif tracked is True:
+            manager = RunManager.get_default()
+        elif tracked is False:
+            manager = None
+        else:
+            raise TypeError("tracked must be bool or a RunManager")
+
+        if detached is None:
+            detached = default_detached
+        if type(detached) is not bool:
+            raise TypeError("detached must be None or bool")
+        if (detached != default_detached
+                and not backend.implementation.flexible_detachment):
+            raise ValueError("Detached policy is fixed by the selected backend")
+
+        if manager is not None:
+            if manager.store is None:
+                raise ValueError("A tracked Run requires a RunManager with a store")
+            require_persistable_target(target)
+        elif project_id is not None:
+            raise ValueError("Project membership requires a tracked Run")
+        if processing_required is False and process_result is not None:
+            raise ValueError("A result callback requires processing_required=True")
+
+        submission_key = uuid4().hex if manager is not None else None
+
+        plan = spec.file_plan
+        directory = WorkingDirectory(plan.directory)
+        files = FileManifest.from_plan(plan, directory=directory.local)
+        if not target.is_local:
+            require_named_files(plan, files, message="Remote execution requires named files")
+        mapping = plan.mapping.canonicalized(target)
+        record = RunRecord.new(
+            files=files, metadata=metadata,
+            processing_required=process_result is not None if processing_required is None else processing_required,
+            directory=directory, target=target, backend=backend,
+            run_id=run_id, project_id=project_id, submission_key=submission_key,
+            detached=detached,
+        )
+        return Run(
+            manager=manager, record=record, spec=spec,
+            submission_mapping=mapping,
+            process_result=process_result, callback=callback,
+            preprocess=preprocess,
+            output_listener=output_listener,
         )
 
     @property
@@ -199,8 +256,8 @@ class Run:
             return self._record
 
     def snapshot_file(self, file, *, destination=None):
-        from kkrunner.client.file_access import FileAccess
-        return FileAccess(self.client.target).snapshot_file(self, file, destination=destination)
+        from kkrunner.client.file_access import snapshot_file
+        return snapshot_file(self.record, file, destination=destination)
 
     def _needs_native_observation(self, record):
         if not record.state.is_terminal or record.file_state in (RunFileState.NEW, RunFileState.WAITING):
@@ -326,7 +383,7 @@ class Run:
         # already captured files for processing.
         if receipt is not None:
             try:
-                acknowledge_receipts(receipt, result=True, client=self.client)
+                acknowledge_receipts(receipt, result=True)
             except BaseException as exc:
                 if self._exception is None:
                     self._exception = exc
@@ -373,7 +430,7 @@ class Run:
             directory = self.execution.directory
             files = self.files
             if manager is not None:
-                directory, files = map_submission(self.client.target, files, directory, mapping)
+                directory, files = map_submission(self.execution.target, files, directory, mapping)
                 record = self._record
                 if record.state == RunState.CANCELLED:
                     raise asyncio.CancelledError("Run was cancelled before reservation")
@@ -399,15 +456,15 @@ class Run:
                 value for value in (self._spec.file_plan.output_file, self._spec.file_plan.error_file)
                 if value is not None and not isinstance(value, (str, bytes, os.PathLike, int))
             )
-            if manager is None and not self.client.target.is_local and directory.remote is None:
+            if manager is None and not self.execution.target.is_local and directory.remote is None:
                 try:
-                    directory, files = map_submission(self.client.target, files, directory, mapping)
+                    directory, files = map_submission(self.execution.target, files, directory, mapping)
                 except Exception as exc:
                     raise SubmissionNotStarted(str(exc)) from exc
             # Only disk-backed history requires a durability barrier.
-            allow_live_streams = self.client.backend.name == "direct"
+            allow_live_streams = self.execution.backend.name == "direct"
             request, files = prepare_submission(
-                self.client.target, files, directory, spec=self._spec,
+                self.execution.target, files, directory, spec=self._spec,
                 allow_live_streams=allow_live_streams,
                 sync=self._record.durable,
                 digest_inputs=self._record.requires_file_digests or validate_inputs is not None,
@@ -424,7 +481,7 @@ class Run:
                 raise asyncio.CancelledError("Run was cancelled before submission")
             try:
                 local_io = None
-                if not self.client.target.is_local:
+                if not self.execution.target.is_local:
                     # Remote producers never borrow client output handles.
                     closing, handles = handles, ()
                     if closing:
@@ -445,7 +502,7 @@ class Run:
 
             def accepted():
                 if manager is not None:
-                    acknowledge_receipts(self._record, submission=True, client=self.client)
+                    acknowledge_receipts(self._record, submission=True)
                 if on_submitted is not None:
                     # Notification is not part of the launch transaction.
                     try:
@@ -505,7 +562,7 @@ class Run:
             if definitely_absent:
                 if not submitted and not cancelled:
                     fields = dict(
-                        files=files.skip_pending_files(),
+                        files=files.settle_pending_files(),
                         file_state=RunFileState.FAILED,
                         file_failure_phase=FailurePhase.PREPROCESSING,
                         file_message=str(exc),
@@ -578,7 +635,7 @@ class Run:
         elif record.execution.backend_id is not None:
             if not (record.state.is_terminal and record.return_code is not None
                     and record.file_state != RunFileState.WAITING):
-                observed, = self.client.status(record.execution)
+                observed, = backend_execution.status_executions(record.execution)
                 self._record_native(observed, before=record)
         return self.state
 
@@ -628,12 +685,122 @@ class Run:
             return interrupted
         return None
 
+    def _submit_native(self, request, on_output, *, detached, follow_options, output_requested=None, submit_only=False, local_io=None):
+        """Submit on the caller; return accepted identity, status and any deferred interruption."""
+        execution = self.execution
+        operation, request, local_io = backend_execution.prepare_native_submission(
+            execution, request, detached=detached, follow_options=follow_options,
+            submit_only=submit_only, local_io=local_io,
+        )
+        interrupted = None
+        if operation.method != "submit":
+            async def open_submission():
+                output = not submit_only and (output_requested is None or output_requested.enabled)
+                self._call = await execution.target.open_call(
+                    operation, request, backend_execution.output_receiver(on_output, follow_options),
+                    observe_only=operation.method != "stream", output=output, local_io=local_io,
+                )
+                return await self._call.submission()
+
+            facts, error, interrupted = wait_on_client_loop(open_submission)
+            if error is not None:
+                if interrupted is not None and not isinstance(error, (SubmissionNotStarted, ObservationUnavailable)):
+                    raise interrupted from error
+                raise error
+        else:
+            facts = execution.target.call(operation, request)
+        identity, status = backend_execution.confirm_submission(facts)
+        return identity, status, interrupted
+
+    def _wait_native(self, backend_id, on_output, *, detached, follow_options, output_requested=None):
+        """Own observation registration and wait for its actual completion."""
+        stop = self._observation_stopped if self._can_stop_observation() else None
+        if stop is not None and stop.is_set():
+            return None, None, None
+
+        async def observe():
+            self._observer = asyncio.current_task()
+            try:
+                # Register first: a concurrent stop either prevents observation
+                # or interrupts the registered task.
+                if stop is None or not stop.is_set():
+                    return await self._observe_native(
+                        backend_id, on_output, detached=detached,
+                        follow_options=follow_options, output_requested=output_requested,
+                    )
+            finally:
+                self._observer = None
+
+        return wait_on_client_loop(observe)
+
+    async def _observe_native(self, backend_id, on_output, *, detached, follow_options, output_requested=None):
+        """Return native facts and a separate, operation-local delivery error."""
+        execution = self.execution
+        receive = backend_execution.output_receiver(on_output, follow_options)
+        if self._call is None:
+            facts = await backend_execution.follow_native(
+                execution.backend.implementation, execution.target, backend_id,
+                receive, **follow_options,
+                subscription=output_requested,
+            )
+        else:
+            facts = await self._call.wait(output_requested)
+        status = decode_job_status(facts)
+        if facts.get("output_error") is not None:
+            return status, OSError(facts["output_error"])
+        # A subscription can cross the terminal frame, including a fast
+        # submission that completes before the live follower starts. Replay
+        # named streams only when their delivery has not been confirmed.
+        # Attached native pipes are live-only even when a file sink is present.
+        if (output_requested is not None and output_requested.enabled
+                and not (self._call is not None and not detached and not self._call.observe_only)
+                and status.state.is_terminal
+                and facts.get("output_drained") is not True
+                and status.failure_phase not in (FailurePhase.LAUNCH, FailurePhase.SUBMISSION)):
+            if follow_options["stdout_path"] or follow_options["stderr_path"]:
+                from kkrunner.support.growing_file_tail import controlled_named_files
+                try:
+                    replay = await execution.target.follow(
+                        Operation.standalone(controlled_named_files), facts, receive,
+                        **follow_options, subscription=output_requested,
+                    )
+                except Exception as exc:
+                    return status, exc
+                if replay.get("output_error") is not None:
+                    return status, OSError(replay["output_error"])
+        return status, None
+
+    def _close_call(self):
+        """Close an owned invocation, preserving native error and caller interruption."""
+        call = self._call
+        if call is None:
+            return None, None
+        _, error, interrupted = wait_on_client_loop(
+            call.close, cancel_on_interrupt=False,
+        )
+        self._call = None
+        return error, interrupted
+
+    def _cancel_native(self, backend_id, *, detached):
+        """Return native status, native error and any deferred caller interruption.
+
+        Only the process-owning live call requires the client loop. An
+        independent request uses the ordinary synchronous transport.
+        """
+        call = self._call
+        if call is None or call.observe_only:
+            execution = self.execution
+            return backend_execution.cancel_native(execution.backend, execution.target, backend_id), None, None
+        return wait_on_client_loop(
+            backend_execution.cancel_live, call, detached=detached, cancel_on_interrupt=False,
+        )
+
     def _monitor_native(self, request, on_submitted=None, *, follow_options, submit_only=False, local_io=None):
         before = self.record
         if request is not None:
             interrupted = None
             try:
-                identity, status, interrupted = self._binding.submit(
+                identity, status, interrupted = self._submit_native(
                     dict(request, submission_key=before.execution.submission_key),
                     self._observed_output, detached=before.detached,
                     output_requested=None if submit_only else self._output_subscription,
@@ -668,11 +835,10 @@ class Run:
         before = self.record
         interrupted = None
         try:
-            reply, error, interrupted = self._binding.observe(
+            reply, error, interrupted = self._wait_native(
                 before.execution.backend_id, self._observed_output,
                 detached=before.detached, follow_options=follow_options,
                 output_requested=self._output_subscription,
-                stop_requested=self._observation_stopped.is_set if self._can_stop_observation() else None,
             )
             if error is not None:
                 raise error
@@ -687,7 +853,7 @@ class Run:
                 if (queried.execution.backend_id is not None
                         and (not observed.state.is_terminal or observed.output_pending)):
                     try:
-                        status, = self.client.status(queried.execution)
+                        status, = backend_execution.status_executions(queried.execution)
                     except Exception:
                         status = None
                     if status is not None and (status.state.is_terminal or status.file_error is not None):
@@ -726,7 +892,7 @@ class Run:
         interrupted = None
         try:
             if cancellation is not None:
-                # The requesting caller owns publication. Keep the binding
+                # The requesting caller owns publication. Keep the live invocation
                 # alive until that caller has settled the shared result.
                 while not cancellation.done():
                     try:
@@ -734,7 +900,7 @@ class Run:
                     except KeyboardInterrupt as exc:
                         interrupted = interrupted or exc
         finally:
-            error, close_interrupt = self._binding.close()
+            error, close_interrupt = self._close_call()
             if error is not None:
                 _logger.warning("Backend observation cleanup failed: %s", error)
         return interrupted or close_interrupt
@@ -851,7 +1017,7 @@ class Run:
                 if not before.state.is_terminal:
                     if before.execution.backend_id is None:
                         raise RuntimeError("No execution reference available for cancellation")
-                    status, error, interrupted = self._binding.cancel(
+                    status, error, interrupted = self._cancel_native(
                         before.execution.backend_id, detached=before.detached,
                     )
                     if error is not None:
@@ -889,7 +1055,9 @@ class Run:
             self._observation_stopped.set()
         self._output_listeners_changed()
         if self._can_stop_observation():
-            self._binding.stop_observation()
+            observer = self._observer
+            if observer is not None:
+                observer.get_loop().call_soon_threadsafe(observer.cancel)
 
 
 __all__ = ["Run"]

@@ -2,7 +2,7 @@
 
 from ._helpers import mapped_file_session
 from kkrunner import FilePlan
-from tests._helpers import native_run, prepare_native_submission, drive_native, native_observation, live_cancel, NativeBinding
+from tests._helpers import native_run, prepare_native_submission, drive_native, native_observation, live_cancel
 from kkrunner.support.client_loop import run_on_client_loop_sync
 
 import asyncio
@@ -50,11 +50,10 @@ def _join_cancel(pool, job, monkeypatch):
     return request
 
 
-class _ControlledExecution(NativeBinding):
-    """Minimal backend binding with a controlled asynchronous submit boundary."""
+class _ControlledExecution:
+    """Minimal native operation fake with a controlled asynchronous submit boundary."""
 
     def __init__(self, *, fail_submit=False, already_running=False):
-        super().__init__()
         self.native_status = ExecutionStatus(RunState.RUNNING if already_running else RunState.NEW)
         self.fail_submit = fail_submit
         self.entered = Event()
@@ -101,29 +100,25 @@ def _controlled_job(*, fail_submit=False, already_running=False, prepare=True, d
     return job, execution, request
 
 
-def test_public_run_latches_cancel_before_submit(tmp_path):
-    job, execution, _ = _controlled_job(prepare=False)
-    run = job
-    run.cancel()
-    assert run.state is RunState.CANCELLED
-    assert run.file_state is RunFileState.DONE
-    assert run.backend_id is None
-    for start in (run.run, run.submit):
-        with pytest.raises(asyncio.CancelledError):
-            start()
-    assert not execution.entered.is_set()
-
-
-def test_prelaunch_cancellation_preserves_application_input(tmp_path):
+@pytest.mark.parametrize("backend, detached", [("direct", False), ("direct", True), ("kkrunner", True)])
+def test_prelaunch_cancellation_preserves_application_input(tmp_path, monkeypatch, backend, detached):
     path = tmp_path / "input"
     path.write_text("data")
-    run = ExecutionClient().create_run(
+    run = ExecutionClient(backend).create_run(
         ExecutionSpec(("true",), file_plan=FilePlan(
             directory=tmp_path, input_file=path, output_files=("missing.out", "*.result"),
         )),
+        detached=detached,
         process_result=lambda outcome: pytest.fail("A cancelled Run cannot process results"),
     )
+    def unexpected(*args, **kwargs):
+        pytest.fail("A cancelled unsubmitted run must not contact the backend")
+
+    monkeypatch.setattr(run, "_submit_native", unexpected)
+    monkeypatch.setattr(run, "_cancel_native", unexpected)
     assert run.cancel() is None
+    assert run.backend_id is None
+    assert run.return_code is None
     assert run.state is RunState.CANCELLED
     assert run.file_state is RunFileState.DONE
     assert not run.record.is_active
@@ -132,9 +127,10 @@ def test_prelaunch_cancellation_preserves_application_input(tmp_path):
     assert run.files.captured_at is None
     assert all(entry.availability_state == "skipped" for entry in run.files.outputs.entries)
     assert run.cancel() is None
-    with pytest.raises(asyncio.CancelledError):
-        run.run()
-    assert run.record is cancelled
+    for start in ((run.run, run.submit) if detached else (run.run,)):
+        with pytest.raises(asyncio.CancelledError):
+            start()
+    assert run.record == cancelled
     run.close()
     assert path.read_text() == "data"
 
@@ -508,7 +504,7 @@ def test_native_scope_closes_binding_even_if_monitor_fails_before_backend(tmp_pa
         raise RuntimeError("native operation failed before backend call")
 
     def close():
-        closed.append((execution._observer, run._output_subscription._waiting, run._native_scope))
+        closed.append((run._observer, run._output_subscription._waiting, run._native_scope))
         return None, None
 
     monkeypatch.setattr(run, "_monitor_native", monitor)
@@ -616,7 +612,7 @@ def test_native_cleanup_waits_for_dispatched_cancellation_even_when_cleanup_is_c
                 cancellation = pool.submit(run.cancel)
             assert draining.wait(5)
             pending = run._cancel_future
-            assert execution._observer is None
+            assert run._observer is None
             assert not observation.done()
             assert not cancellation.done()
             assert not closed
@@ -1077,7 +1073,7 @@ def test_native_observer_retires_before_terminal_publication(monkeypatch):
     seen = []
 
     def record(status, **facts):
-        assert execution._observer is None
+        assert job._observer is None
         job.stop_observation()
         seen.append(status.state)
         return publish(status, **facts)
@@ -1086,21 +1082,21 @@ def test_native_observer_retires_before_terminal_publication(monkeypatch):
     drive_native(job)
     assert seen == [RunState.CANCELLED]
     assert job.state == RunState.CANCELLED
-    assert execution._observer is None
+    assert job._observer is None
 
 
 def test_stop_racing_native_observer_registration_does_not_follow(monkeypatch):
-    from kkrunner.client import backend_execution
+    from kkrunner.runs import run as run_module
 
     job, execution, _ = _controlled_job(already_running=True)
-    wait_for_native = backend_execution.wait_on_client_loop
+    wait_for_native = run_module.wait_on_client_loop
 
     def dispatch(*args, **kwargs):
         job.stop_observation()
         return wait_for_native(*args, **kwargs)
 
-    monkeypatch.setattr(backend_execution, "wait_on_client_loop", dispatch)
+    monkeypatch.setattr(run_module, "wait_on_client_loop", dispatch)
     drive_native(job)
     assert execution.observation_calls == 0
     assert job.state == RunState.UNKNOWN
-    assert execution._observer is None
+    assert job._observer is None

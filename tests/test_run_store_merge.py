@@ -143,7 +143,7 @@ def test_late_progress_cannot_publish_exit_code_before_completion(tmp_path):
     assert completed.return_code == 7
 
 
-def test_record_normalizes_native_and_file_failure_phases(tmp_path):
+def test_record_decodes_native_and_file_failure_phases_at_history_boundary(tmp_path):
     from kkrunner.execution import FailurePhase
 
     manager = RunManager(RunStore(tmp_path / "runs"))
@@ -152,15 +152,18 @@ def test_record_normalizes_native_and_file_failure_phases(tmp_path):
                                  file_state=RunFileState.WAITING)
     failed = waiting.update_native(ExecutionStatus(RunState.FAILED, failure_phase="execution"))
     assert failed.failure_phase is FailurePhase.EXECUTION
-    with pytest.raises(ValueError):
+    with pytest.raises(TypeError, match="typed failure phases"):
         save_snapshot(failed, file_state=RunFileState.FAILED,
-                      file_failure_phase="not-a-phase")
+                      file_failure_phase="download")
     assert manager.store.get(failed.id) == failed
 
     files_failed = save_snapshot(failed, file_state=RunFileState.FAILED,
-                                 file_failure_phase="download")
-    assert files_failed.file_failure_phase is FailurePhase.DOWNLOAD
-    assert files_failed.failure_phase is FailurePhase.EXECUTION
+                                 file_failure_phase=FailurePhase.DOWNLOAD)
+    restored = manager.store.get(files_failed.id)
+    assert restored.file_failure_phase is FailurePhase.DOWNLOAD
+    assert restored.failure_phase is FailurePhase.EXECUTION
+    assert restored.state is RunState.FAILED
+    assert restored.file_state is RunFileState.FAILED
 
 
 def test_file_failure_preserves_recorded_execution_facts(tmp_path):
@@ -658,7 +661,7 @@ def test_producer_decision_survives_owner_exit_without_requery(tmp_path, storage
     def no_native_query(*args, **kwargs):
         pytest.fail("Recorded producer decision needs no backend query")
 
-    monkeypatch.setattr(second, "client_for", no_native_query)
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", no_native_query)
     final = second.collect_files(decided)
     assert final.state == RunState.FINISHED and final.return_code == 0
     assert final.file_state == (RunFileState.DONE if error is None else RunFileState.FAILED)
@@ -700,7 +703,7 @@ def test_restored_availability_timestamps_only_actual_changes(tmp_path, monkeypa
     failed = _update_file_availabilities(completed, updates)
     assert failed.updated_at == stamps[0]
     assert len(stamps) == 1
-    assert failed.files.stdout.availability_state == "failed"
+    assert failed.files.outputs.stdout.availability_state == "failed"
     assert failed.files.outputs.versions_by_path() == completed.files.outputs.versions_by_path()
     assert failed.finished_at == completed.finished_at
     assert failed.state == completed.state
@@ -737,9 +740,9 @@ def test_file_progress_publishes_refreshed_fingerprint(tmp_path, storage, monkey
 
     monkeypatch.setattr(FileVersion, "__eq__", unexpected)
     refreshed = record.update_files(files=requested)
-    assert refreshed.files.stdout.version.fingerprint == updated.fingerprint
+    assert refreshed.files.outputs.stdout.version.fingerprint == updated.fingerprint
     if store is not None:
-        assert store.get(record.id).files.stdout.version.fingerprint == updated.fingerprint
+        assert store.get(record.id).files.outputs.stdout.version.fingerprint == updated.fingerprint
     if storage != "disk":
         assert refreshed.update_files(files=refreshed.files) is refreshed
 
@@ -750,7 +753,7 @@ def test_file_progress_publishes_refreshed_fingerprint(tmp_path, storage, monkey
     ))
     late = captured.update_files(files=files)
     assert late.updated_at == captured.updated_at
-    assert late.files.stdout.version.fingerprint == updated.fingerprint
+    assert late.files.outputs.stdout.version.fingerprint == updated.fingerprint
 
 
 
@@ -758,7 +761,7 @@ def test_file_progress_publishes_refreshed_fingerprint(tmp_path, storage, monkey
 def test_collection_publication_uses_record_change_predicate(tmp_path, memory, monkeypatch):
     from kkrunner import MemoryRunStore
     from kkrunner.files import FileEntry, FileManifest, FileVersion
-    from kkrunner.runs.processing import collection_fields
+    from kkrunner.runs.processing import collection_fields, publish_file_fields
 
     store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
     manager = RunManager(store)
@@ -785,13 +788,13 @@ def test_collection_publication_uses_record_change_predicate(tmp_path, memory, m
 
     monkeypatch.setattr(store, "update", update)
     monkeypatch.setattr(FileVersion, "__eq__", unexpected)
-    assert manager._publish_collection(record, fields) is record
+    assert publish_file_fields(record, fields) is record
     assert writes == []
     fields["files"] = files.publish_results(versions={str(path): updated})
-    refreshed = manager._publish_collection(record, fields)
+    refreshed = publish_file_fields(record, fields)
     assert writes == [True]
-    assert refreshed.files.stdout.version.fingerprint == updated.fingerprint
-    assert store.get(record.id).files.stdout.version.fingerprint == updated.fingerprint
+    assert refreshed.files.outputs.stdout.version.fingerprint == updated.fingerprint
+    assert store.get(record.id).files.outputs.stdout.version.fingerprint == updated.fingerprint
 
 
 @pytest.mark.parametrize("memory", [False, True])

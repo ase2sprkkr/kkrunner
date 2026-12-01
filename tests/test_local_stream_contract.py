@@ -69,14 +69,14 @@ def test_concurrent_cancel_sends_a_single_stop(tmp_path, monkeypatch):
     from tests.test_cancellation import _join_cancel
 
     accepted, cancelling, release = Event(), Event(), Event()
-    original = run._binding.cancel
+    original = run._cancel_native
 
     def cancel(*args, **kwargs):
         cancelling.set()
         assert release.wait(5)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(run._binding, "cancel", cancel)
+    monkeypatch.setattr(run, "_cancel_native", cancel)
     with ThreadPoolExecutor(max_workers=3) as pool:
         future = pool.submit(run.run, on_submitted=lambda _: accepted.set())
         assert accepted.wait(5)
@@ -113,6 +113,7 @@ def test_failed_output_pump_terminates_child_without_wrapper(tmp_path, monkeypat
         argv=(sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)"),
         file_plan=FilePlan(directory=str(tmp_path), input_file=None, output_file=None),
     ))
+    run.add_output_listener(lambda *_: None)
     result = run.run()
     assert run.state is RunState.FAILED
     assert run.failure_phase.value == "execution"
@@ -142,7 +143,7 @@ def test_missing_declared_output_fails_run_but_not_backend_job(tmp_path):
     from kkrunner import RunFileState
     assert run.state is RunState.FINISHED
     assert run.file_state is RunFileState.FAILED
-    assert run.files.failed_files
+    assert run.files.first_failed_file is not None
     assert run.failure_phase is None
     assert run.file_failure_phase is FailurePhase.DISCOVERY
 
@@ -225,5 +226,96 @@ def test_attached_direct_flushes_named_output_before_async_delivery(tmp_path):
         assert facts["state"] == "finished", facts
         assert facts["return_code"] == 0
         assert bytes(delivered) == path.read_bytes() == b"output\n"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_direct_late_cancel_during_output_drain_preserves_native_exit(tmp_path, monkeypatch, exit_code):
+    from io import BytesIO
+    from kkrunner.backends.implementations.direct import backend
+
+    async def check():
+        entered, release, cancel_read = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        native_exit = asyncio.get_running_loop().create_future()
+        original = backend.start_piped_process
+
+        async def launch(*args, **kwargs):
+            process, exited = await original(*args, **kwargs)
+            native_exit.set_result(exited)
+            return process, exited
+
+        monkeypatch.setattr(backend, "start_piped_process", launch)
+
+        class Sink(BytesIO):
+            async def write(self, data):
+                entered.set()
+                await release.wait()
+                return super().write(data)
+
+        class Control(asyncio.StreamReader):
+            async def readline(self):
+                line = await super().readline()
+                if line == b"cancel\n":
+                    cancel_read.set()
+                return line
+
+        sink, control = Sink(), Control()
+        task = asyncio.create_task(DirectBackend.stream(
+            {"directory": str(tmp_path), "argv": [sys.executable, "-c",
+             f"print('output'); raise SystemExit({exit_code})"], "detached": False},
+            stdout=sink, stderr=BytesIO(), control=control,
+        ))
+        try:
+            exited = await asyncio.wait_for(native_exit, 5)
+            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.wait_for(asyncio.shield(exited), 5)
+            control.feed_data(b"cancel\n")
+            await asyncio.wait_for(cancel_read.wait(), 5)
+            release.set()
+            facts = await asyncio.wait_for(task, 5)
+            assert facts["state"] == ("finished" if exit_code == 0 else "failed")
+            assert facts["return_code"] == exit_code
+            assert sink.getvalue() == b"output\n"
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_direct_stop_reason_distinguishes_cancel_from_control_eof(tmp_path, explicit):
+    from io import BytesIO
+
+    async def check():
+        ready = asyncio.Event()
+        control = asyncio.StreamReader()
+
+        class Sink(BytesIO):
+            def write(self, data):
+                ready.set()
+                return super().write(data)
+
+        task = asyncio.create_task(DirectBackend.stream(
+            {"directory": str(tmp_path), "argv": [sys.executable, "-u", "-c",
+             "import time; print('ready'); time.sleep(30)"], "detached": False},
+            stdout=Sink(), stderr=BytesIO(), control=control,
+        ))
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            if explicit:
+                control.feed_data(b"cancel\n")
+            else:
+                control.feed_eof()
+            facts = await asyncio.wait_for(task, 5)
+            assert facts["state"] == ("cancelled" if explicit else "failed")
+            assert facts["return_code"] == -signal.SIGTERM
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(check())

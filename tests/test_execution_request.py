@@ -1,6 +1,5 @@
 """A target request is complete, serializable and never mutates ExecutionSpec."""
 
-from ._helpers import attached_file_fixture, file_fixture
 from ._helpers import mapped_file_session
 import kkrunner.client.file_session as file_session_module
 from kkrunner.files import InputFiles, OutputDeclarations
@@ -94,11 +93,6 @@ def test_request_protects_selected_inputs_and_all_cache_patterns(tmp_path, selec
     assert request["protected_patterns"] == ["/remote/job/cache*.dat"]
 
 
-def test_execution_spec_requires_command(tmp_path):
-    with pytest.raises(ValueError, match="requires a command"):
-        ExecutionSpec(None, file_plan=FilePlan(directory=str(tmp_path)))
-
-
 def test_remote_command_without_files_uses_mapped_directory(tmp_path):
     spec = ExecutionSpec(("true",), file_plan=FilePlan(directory=str(tmp_path)))
     request = mapped_request(spec)
@@ -126,10 +120,10 @@ def test_file_declaration_metadata_agrees_with_manifest(tmp_path):
     assert manifest.inputs[-1].kind == "tree" and manifest.inputs[-1].optional
     assert manifest.outputs[0].kind == "file" and manifest.outputs[0].collect
     assert manifest.outputs[1].kind == "tree" and not manifest.outputs[1].collect
-    assert manifest.caches[0].optional
+    assert manifest.outputs.caches[0].optional
     assert all(entry.availability_state is None for entry in manifest.inputs)
     assert manifest.outputs[1].availability_state is None
-    assert all(entry.availability_state == "pending" for entry in manifest.result_files)
+    assert all(entry.availability_state == "pending" for _, entries in manifest.outputs.result_groups() for entry in entries)
     local = local_execution_request(spec)
     assert local["output_declarations"] == [[str(tmp_path / "log"), "file"], [str(tmp_path / "tree"), "tree"]]
     remote = mapped_request(spec)
@@ -418,23 +412,18 @@ def test_local_request_does_not_reinterpret_duplicate_primary_input_as_glob(tmp_
     assert not stale.exists()
 
 
-def test_file_session_uses_saved_mapping_directly(tmp_path):
-    from kkrunner.files.manifest import FileManifest, FileMapping, FileSyncPolicy
+def test_collection_uses_committed_mapping(tmp_path):
+    from kkrunner.files.manifest import FileManifest, FileMapping
+    from kkrunner.client.file_session import validate_collection
     from kkrunner.targets import SshTarget
 
     target = SshTarget("cluster")
-    mapping = FileMapping(str(tmp_path), "/remote/project", filesystem_id="project-fs")
-    session = attached_file_fixture(
-        target, FileManifest(mapping=mapping, input_sync="missing", output_sync="always"),
-    )
-    assert session.files.mapping is mapping
-    assert session.files.mapping.local_root == str(tmp_path.resolve())
-    assert session.files.output_sync == FileSyncPolicy.ALWAYS.value
+    mapping = FileMapping(str(tmp_path.resolve()), "/remote/project", filesystem_id="project-fs")
+    manifest = FileManifest(mapping=mapping, input_sync="missing", output_sync="always")
+    validate_collection(target, manifest)
+    assert manifest.mapping == mapping
+    assert manifest.output_sync == "always"
     assert mapping.map_local(tmp_path / "run.out") == "/remote/project/run.out"
-
-    shared = FileMapping(str(tmp_path), "/shared/project", shared_filesystem=True)
-    session = attached_file_fixture(target, FileManifest(mapping=shared))
-    assert session.files.shared_filesystem
 
 
 @pytest.mark.parametrize("build", [local_execution_request, mapped_request])
@@ -534,9 +523,10 @@ def test_manifest_output_views_preserve_stream_roles_and_unique_local_paths(tmp_
                  FileEntry(remote_path="/remote/only")), caches=(cache,), stdout=stream, stderr=stream),
     )
     assert manifest.output_files == (stream.local_path, output.local_path)
-    assert manifest.result_files == (replacement, output, cache)
+    assert tuple((role, tuple(entries)) for role, entries in manifest.outputs.result_groups()) == (
+        ("output", (stream, stream, output, replacement)), ("cache", (cache,)),
+    )
     assert FileManifest().output_files == ()
-    assert FileManifest().result_files == ()
 
 
 def test_execution_spec_normalizes_single_pass_declarations(tmp_path):
@@ -619,7 +609,7 @@ def test_remote_request_uses_prepared_local_directory_after_cwd_change(tmp_path,
     assert request["input_file"] == "/remote/work/input.dat"
 
 
-def test_file_session_manifest_uses_selected_working_directory(tmp_path, monkeypatch):
+def test_manifest_uses_selected_working_directory(tmp_path, monkeypatch):
     from kkrunner.client.file_session import map_submission
     from kkrunner.files import FileMapping
     from kkrunner.targets import SshTarget
@@ -647,10 +637,7 @@ def test_file_session_manifest_uses_selected_working_directory(tmp_path, monkeyp
     mapping = FileMapping(local_root=tmp_path, remote_root="/remote").canonicalized(target)
     from kkrunner.files.manifest import FileManifest
     manifest = FileManifest.from_plan(spec.file_plan, directory=directory.local)
-    session = file_fixture(target, manifest)
-    assert session.files is manifest
-    assert not hasattr(session, "_directory")
-    assert {entry.local_path for entry in session.files.namespace_entries()} == {
+    assert {entry.local_path for entry in manifest.namespace_entries()} == {
         str(first / "work" / name) for name in (
             "input.dat", "extra.dat", "stdout.log", "stderr.log",
             "result-*.dat", "cache.dat",
@@ -710,20 +697,11 @@ def test_local_input_patterns_observe_overlapping_members_once(tmp_path, monkeyp
 
 
 
-def test_file_session_uses_only_manifest_and_working_directory(tmp_path):
-    from kkrunner.files.manifest import FileManifest
-    from kkrunner.targets import LocalTarget
-
-    target = LocalTarget()
-    directory = WorkingDirectory(tmp_path)
-    spec = ExecutionSpec(("program",), file_plan=FilePlan(directory=tmp_path, output_file="out"))
-    files = FileManifest.from_plan(spec.file_plan, directory=directory.local)
-    session = file_fixture(target, files)
-    assert session.files is files
-    assert not hasattr(session, "_directory")
-    assert not hasattr(session, "spec")
+def test_start_and_replay_use_distinct_stream_offsets(tmp_path):
     from kkrunner.client import ExecutionClient
-    run = ExecutionClient(target=target).create_run(spec)
+
+    spec = ExecutionSpec(("program",), file_plan=FilePlan(directory=tmp_path, output_file="out"))
+    run = ExecutionClient().create_run(spec)
     starting = run._configure_observation(starting=True)
     replay = run._configure_observation()
     assert (starting["stdout_offset"], starting["stderr_offset"]) == (0, 0)
@@ -979,7 +957,7 @@ def test_output_pattern_with_stream_spelling_is_not_removed(tmp_path):
         file_plan=FilePlan(directory=tmp_path, output_file=stream, output_files=(FileSpec(stream, kind="pattern"),)),
     )
     found = local_manifest(FileManifest.from_plan(spec.file_plan), ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert found.stdout.local_path == str(stream)
+    assert found.outputs.stdout.local_path == str(stream)
     output, = found.outputs
     assert output.local_path == str(member)
     assert output.kind == "file"

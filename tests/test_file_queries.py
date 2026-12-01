@@ -395,18 +395,6 @@ def test_ssh_single_file_transfer_preserves_nanoseconds_and_atomic_publication(t
     check()
 
 
-def test_remote_endpoint_reuses_configured_target_python_command():
-    from kkrunner.client import ExecutionClient, SshTarget
-    from kkrunner.backends.config import BackendConfig
-
-    command = (sys.executable,)
-    transport = SshTarget("host", python_command=command)
-    client = ExecutionClient(target=transport)
-    assert client.target.python_command == command
-    restored = ExecutionClient.from_config(transport.to_dict(), client.backend)
-    assert restored.target.python_command == command
-
-
 def test_special_file_metadata_does_not_open_fifo(tmp_path):
     if not hasattr(os, "mkfifo"):
         pytest.skip("FIFOs unavailable")
@@ -476,7 +464,7 @@ def test_cache_preparation_batches_patterns_and_exact_metadata(tmp_path):
     for name in ("one.pot", "two.pot", "three.cache"):
         (local / name).write_bytes(b"cache")
     _, staged_files = file_session_module.prepare_submission(files.target, files.files, staging_directory, spec=spec)
-    caches = {entry.remote_path: entry.remote_baseline for entry in staged_files.caches
+    caches = {entry.remote_path: entry.remote_baseline for entry in staged_files.outputs.caches
               if entry.remote_baseline is not None}
     assert calls == [
         ((str(remote / "*.pot"), str(remote / "*.cache"), str(remote / "exact"), str(remote / "missing")),
@@ -534,7 +522,7 @@ def test_final_cache_discovery_does_not_hash_contents(tmp_path):
     calls.clear()
     files = discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
     assert set(names) <= {Path(cache.remote_path).name
-                          for cache in files.caches if cache.remote_path is not None}
+                          for cache in files.outputs.caches if cache.remote_path is not None}
     # Discovery freezes membership without historical cache hashing.
     assert [(sources, root, digest) for sources, root, digest in calls if root is not None] == [
         (((str(remote / "*.pot"), "pattern"), (str(remote / "*.cache"), "pattern"),
@@ -600,7 +588,7 @@ def test_missing_cache_policy_preserves_local_copies_without_remote_comparison(t
         assert (local / "tree" / "data").read_text() == "local"
         return
     files = discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert all(entry.availability_state == "skipped" for entry in files.result_files
+    assert all(entry.availability_state == "skipped" for _, entries in files.outputs.result_groups() for entry in entries
                if entry.kind == "file" and not entry.is_pattern())
     assert not [sources for sources, root, digest in calls if root is None and not digest]
     assert not any(digest for _, _, digest in calls)
