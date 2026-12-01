@@ -13,7 +13,7 @@ from kkrunner.support.decorators import depends_on, portable
 
 @portable
 def output_notifications(paths):
-    """Provide an optional inotify event; own only the directory watches."""
+    """Provide a reusable waitable inotify notification, or None for polling."""
     import asyncio
     import ctypes
     import os
@@ -43,8 +43,14 @@ def output_notifications(paths):
         if fd < 0:
             yield None
             return
-        changed = asyncio.Event()
+        changed = loop.create_future()
         registered = False
+
+        def notification(*, consumed=False):
+            nonlocal changed
+            if consumed and changed.done():
+                changed = loop.create_future()
+            return changed
 
         def notify():
             try:
@@ -52,7 +58,8 @@ def output_notifications(paths):
                     pass
             except BlockingIOError:
                 pass
-            changed.set()
+            if not changed.done():
+                changed.set_result(None)
 
         try:
             try:
@@ -70,7 +77,7 @@ def output_notifications(paths):
             if not registered:
                 os.close(fd)
                 fd = None
-            yield changed if registered else None
+            yield notification if registered else None
         finally:
             if fd is not None:
                 try:
@@ -87,23 +94,15 @@ async def wait_for_output_change(poll_interval, *, wakeup=None, stop=None, chang
     """Wait for a new notification without cancelling borrowed futures."""
     import asyncio
 
-    pending = [future for future in (wakeup, stop) if future is not None]
-    file_change = None
-    if changed is not None:
-        file_change = asyncio.create_task(changed.wait())
-        pending.append(file_change)
-    if not pending:
-        await asyncio.sleep(poll_interval)
-        return
-    try:
+    file_change = changed() if changed is not None else None
+    pending = [future for future in (wakeup, stop, file_change) if future is not None]
+    if pending:
         await asyncio.wait(pending, timeout=poll_interval,
                            return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        if file_change is not None:
-            file_change.cancel()
-            await asyncio.gather(file_change, return_exceptions=True)
+    else:
+        await asyncio.sleep(poll_interval)
     if changed is not None:
-        changed.clear()
+        changed(consumed=True)
 
 
 @portable
@@ -176,10 +175,10 @@ def read_output_chunks(paths, offsets, sources, *, max_sizes=None, chunk_size=65
 
 
 @portable
-@depends_on(output_notifications, wait_for_output_change, read_output_chunks, output_sizes, select_stream_paths)
+@depends_on(output_notifications, wait_for_output_change, read_output_chunks, output_sizes)
 async def follow_growing_files(paths, emit, completion, *, offsets, sources, poll_interval,
                                stop=None):
-    """Drain borrowed sources; None means native completion is already known."""
+    """Drain selected named paths and borrowed sources; None means completion is known."""
     import asyncio
     import inspect
     from contextlib import nullcontext
@@ -192,7 +191,6 @@ async def follow_growing_files(paths, emit, completion, *, offsets, sources, pol
 
     if not active():
         return False
-    paths = select_stream_paths(paths)
     completed = completion is None or completion.done()
     with (nullcontext() if completed else output_notifications(paths)) as changed:
         limits = None
@@ -234,9 +232,10 @@ async def follow_growing_files(paths, emit, completion, *, offsets, sources, pol
 
 
 @portable
-@depends_on(follow_growing_files, close_output_sources, deliver_output, validate_offsets)
-async def observe_file_subscription(completion, paths, sinks, offsets, control, *,
-                                    output, poll_interval, cancel=None):
+@depends_on(follow_growing_files, close_output_sources, deliver_output, validate_offsets, select_stream_paths)
+async def controlled_named_files(completion, stdout, stderr, *, stdout_path=None, stderr_path=None,
+                                 stdout_offset=0, stderr_offset=0, poll_interval=0.2,
+                                 output=True, control=None, cancel=None):
     """Wait for native completion independently of an optional file reader.
 
     The reader is created only for an active subscription. It is stopped
@@ -247,6 +246,7 @@ async def observe_file_subscription(completion, paths, sinks, offsets, control, 
     awaitable owns the backend's native wait; a dict supplies already known
     native facts for replay. None selects client-supplied completion through
     the control channel. Only pending completion needs an owned future.
+    Return native facts with invocation-local output delivery information.
     A Direct execution can also provide its native cancellation callback.
     Control EOF ends an incomplete observation, not the detached execution.
     """
@@ -260,37 +260,47 @@ async def observe_file_subscription(completion, paths, sinks, offsets, control, 
         waiting = None
     else:
         waiting = asyncio.ensure_future(completion)
+    paths = {"out": stdout_path, "err": stderr_path}
+    offsets = {"out": stdout_offset, "err": stderr_offset}
     controls = tail = stop = None
     drained = False
     output_error = None
     sources = {}
 
+    def reply(facts):
+        if control is not None or cancel is not None or output_error is not None:
+            facts = dict(facts)
+            if control is not None or cancel is not None:
+                facts["output_drained"] = drained
+            if output_error is not None:
+                facts["output_error"] = output_error
+        return facts
+
     async def emit(kind, data):
-        await deliver_output(sinks[kind], data)
+        await deliver_output(stdout if kind == "out" else stderr, data)
 
     async def read(stop=None):
+        nonlocal output_error
         try:
             return await follow_growing_files(
                 paths, emit, waiting, offsets=offsets, poll_interval=poll_interval,
                 stop=stop, sources=sources,
-            ), None
+            )
         except Exception as exc:
-            return False, str(exc)
+            output_error = str(exc)
+            return False
 
     def start():
         nonlocal tail, stop, drained
-        if not any(paths.values()):
+        if not paths:
             drained = True
             return
         stop = asyncio.get_running_loop().create_future() if control is not None else None
         tail = asyncio.create_task(read(stop))
 
     def retire_tail():
-        nonlocal tail, stop, drained, output_error
-        delivered, error = tail.result()
-        drained = delivered and (stop is None or not stop.done())
-        if error is not None:
-            output_error = error
+        nonlocal tail, stop, drained
+        drained = tail.result() and (stop is None or not stop.done())
         tail = stop = None
 
     def native_pending():
@@ -300,11 +310,12 @@ async def observe_file_subscription(completion, paths, sinks, offsets, control, 
         # Validate before reading or waiting for the native operation. The
         # finally block also retires a supplied completion coroutine on error.
         validate_offsets(paths, offsets)
+        paths = select_stream_paths(paths)
         if waiting is None and control is None:
-            if not output or not any(paths.values()):
-                return completion, output, None
-            drained, output_error = await read()
-            return completion, drained, output_error
+            drained = output
+            if output and paths:
+                drained = await read()
+            return reply(completion)
         if output:
             start()
         while native_pending() or tail is not None:
@@ -346,7 +357,7 @@ async def observe_file_subscription(completion, paths, sinks, offsets, control, 
                         retire_tail()
                 else:
                     raise ValueError("Unknown observation control command")
-        return (completion if waiting is None else await waiting), drained, output_error
+        return reply(completion if waiting is None else await waiting)
     finally:
         tasks = [task for task in (waiting, controls, tail) if task is not None]
         for task in tasks:
@@ -357,24 +368,4 @@ async def observe_file_subscription(completion, paths, sinks, offsets, control, 
                 await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             close_output_sources(sources)
-
-
-@portable
-@depends_on(observe_file_subscription)
-async def controlled_named_files(completion, stdout, stderr, *, stdout_path=None, stderr_path=None,
-                                 stdout_offset=0, stderr_offset=0, poll_interval=0.2,
-                                 output=True, control=None):
-    """Observe named output with pending or already known native completion."""
-    facts, drained, error = await observe_file_subscription(
-        completion, {"out": stdout_path, "err": stderr_path},
-        {"out": stdout, "err": stderr}, {"out": stdout_offset, "err": stderr_offset},
-        control, output=output, poll_interval=poll_interval,
-    )
-    if control is not None or error is not None:
-        facts = dict(facts)
-        if control is not None:
-            facts["output_drained"] = drained
-        if error is not None:
-            facts["output_error"] = error
-    return facts
 

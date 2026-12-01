@@ -25,7 +25,8 @@ from tests._helpers import native_call_run
 ])
 def test_submission_confirmation_preserves_identity_and_certainty(backend, facts):
     class Call:
-        async def submission(self):
+        async def wait(self, *, acceptance=False):
+            assert acceptance
             return facts
 
     class Target(TransportTarget):
@@ -67,7 +68,8 @@ def test_warning_promoted_to_exception_preserves_submission_certainty(accepted):
     from kkrunner.execution import MpiNotFoundWarning
 
     class Call:
-        async def submission(self):
+        async def wait(self, *, acceptance=False):
+            assert acceptance
             if accepted:
                 return {"state": "running", "remote_id": "accepted", "mpi_warning": "without MPI"}
             return {"state": "failed", "failure_phase": "launch", "error": "cannot launch",
@@ -100,7 +102,8 @@ def test_live_submission_transport_errors_do_not_prove_rejection(backend, stage)
     failure = OSError("connection lost")
 
     class Call:
-        async def submission(self):
+        async def wait(self, *, acceptance=False):
+            assert acceptance
             raise failure
 
     call = Call()
@@ -123,49 +126,42 @@ def test_live_submission_transport_errors_do_not_prove_rejection(backend, stage)
 
 
 @pytest.mark.parametrize("valid", [False, True])
-def test_direct_validates_borrowed_streams_before_opening_invocation(valid):
-    calls = []
-    resources = ({}, None)
-    failure = ValueError("invalid local stream")
+def test_direct_validates_borrowed_streams_before_opening_invocation(valid, tmp_path):
+    from io import BytesIO
+    from kkrunner import ExecutionSpec, FilePlan
+    from kkrunner.targets import LocalTarget
 
-    def local_io(detached):
-        assert detached is True
-        calls.append("validate")
-        if not valid:
-            raise failure
-        return resources
+    calls = []
 
     class Call:
-        async def submission(self):
+        async def wait(self, *, acceptance=False):
+            assert acceptance
             return {"remote_id": "accepted", "state": "running"}
 
-    class Target(TransportTarget):
+    class Target(LocalTarget):
         async def open_call(self, operation, request, on_output, **options):
-            assert options["local_io"] is resources
+            assert options["local_io"] == ({"out": stream}, None)
             calls.append("open")
             return Call()
 
-    def exercise():
-        binding = native_call_run(configured_backend("direct"), Target())
-        options = dict(stdout_offset=0, stderr_offset=0, stdout_path=None, stderr_path=None)
+    with ((tmp_path / "output").open("wb") if valid else BytesIO()) as stream:
+        spec = ExecutionSpec(("true",), file_plan=FilePlan(output_file=stream))
+        run = native_call_run(configured_backend("direct"), Target(), spec=spec)
+        options = dict(stdout_offset=0, stderr_offset=None, stdout_path=None, stderr_path=None)
         if valid:
-            identity, _, interrupted = binding._submit_native(
-                {}, lambda *_: None, detached=True, follow_options=options, local_io=local_io,
+            identity, _, interrupted = run._submit_native(
+                {}, lambda *_: None, detached=True, follow_options=options,
             )
             assert identity == "accepted"
             assert interrupted is None
-            assert calls == ["validate", "open"]
+            assert calls == ["open"]
         else:
             with pytest.raises(SubmissionNotStarted) as error:
-                binding._submit_native(
-                    {}, lambda *_: None, detached=True, follow_options=options, local_io=local_io,
-                )
-            assert error.value.__cause__ is failure
+                run._submit_native({}, lambda *_: None, detached=True, follow_options=options)
+            assert isinstance(error.value.__cause__, ValueError)
             assert error.value.status.failure_phase.value == "launch"
-            assert calls == ["validate"]
-            assert binding._call is None
-
-    exercise()
+            assert calls == []
+        assert not stream.closed
 
 
 @pytest.mark.parametrize("backend", ["direct", "kkrunner"])
@@ -182,7 +178,8 @@ def test_interrupted_live_wait_preserves_accepted_native_reply(backend, monkeypa
         return facts, error, interrupt
 
     class Call:
-        async def submission(self):
+        async def wait(self, *, acceptance=False):
+            assert acceptance
             return {"remote_id": "accepted", "state": "running"}
 
     class Target(TransportTarget):
@@ -220,3 +217,37 @@ def test_valid_native_identity_survives_invalid_status():
     assert caught.value.backend_id == "accepted"
     assert isinstance(caught.value.__cause__, ValueError)
 
+
+@pytest.mark.parametrize("outcome", ["accepted", "rejected", "pending"])
+def test_interruption_preserves_only_already_received_submission_facts(outcome):
+    import asyncio
+    from kkrunner.targets.calls import Call
+
+    async def exercise():
+        release = asyncio.Event()
+        facts = ({"state": "running", "remote_id": "accepted"} if outcome == "accepted"
+                 else {"state": "failed", "failure_phase": "launch"})
+
+        async def invoke(started):
+            await release.wait()
+            if outcome == "accepted":
+                started(facts)
+            waiter.cancel()
+            if outcome == "rejected":
+                return facts
+            await asyncio.Future()
+
+        call = Call(invoke, None)
+        waiter = asyncio.create_task(call.wait(acceptance=True))
+        try:
+            await asyncio.sleep(0)
+            release.set()
+            if outcome == "pending":
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+            else:
+                assert await waiter == facts
+        finally:
+            await call.close()
+
+    asyncio.run(exercise())

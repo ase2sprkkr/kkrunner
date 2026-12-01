@@ -9,7 +9,7 @@ from kkrunner.files.paths import directory_entry_path, relative_local_path
 from kkrunner.targets.contracts import Operation
 from kkrunner.files.versions import FileVersion, FileVersionCaptureError
 from kkrunner.files.queries import remote_file_cleanup
-from kkrunner.files.snapshots import local_snapshot, snapshot_request
+from kkrunner.files.snapshots import snapshot_request
 from kkrunner.files import transport
 
 
@@ -60,19 +60,13 @@ def download_result_files(target, transfers, *, source_directory, destination_di
     received = {}
     expected_digests = {path: expected for path, (_, expected, _) in transfers.items()
                         if expected is not None}
-    options = dict(results=received, digest=digest)
-    if not overwrite:
-        options["overwrite"] = False
-    if expected_digests:
-        options["expected_digests"] = expected_digests
-    if best_effort:
-        options["best_effort"] = True
     error = batch_error = None
     try:
         transport.get_files(
             target, [(remote, path) for path, (remote, _, _) in transfers.items()],
             source_directory=source_directory, destination_directory=destination_directory,
-            **options,
+            results=received, digest=digest, overwrite=overwrite,
+            expected_digests=expected_digests, best_effort=best_effort,
         )
     except (OSError, SubprocessError, RuntimeError) as exc:
         if not best_effort:
@@ -102,31 +96,30 @@ def download_result_files(target, transfers, *, source_directory, destination_di
 def snapshot_file(run, file, *, destination=None):
     """Read or copy a declared file using the recorded filesystem target."""
     execution, files = run.execution, run.files
-    if execution is None or (execution.backend_id is None and files.captured_at is None):
+    if execution is None or (execution.backend_id is None and files.outputs.captured_at is None):
         raise RuntimeError("Run has not been submitted and has no captured artifacts")
     target = execution.target
     local = target.is_local or files.shared_filesystem
     if not local and not target.available:
         raise ValueError("Unsupported transport; only local history is available")
     path, entry, destination = snapshot_request(files, execution.directory.local, file, destination)
-    if local:
-        if files.mapping is not None:
-            files.mapping.validate()
-            root = Path(files.mapping.local_root)
-            path = root / relative_local_path(path, root)
-        return local_snapshot(path, destination=destination)
-    if files.mapping is None:
-        raise ValueError("Remote file access requires a committed file mapping")
     mapping = files.mapping
-    mapping.validate()
-    remote = entry.remote_path if entry.local_path == path else None
-    root = mapping.remote_root
-    remote = mapping.map_local(path, recorded=remote)
-    normalized = posixpath.normpath(remote)
-    if not posixpath.isabs(normalized):
-        raise ValueError(f"Remote snapshot path must be absolute: {remote}")
+    source_root = None
+    if mapping is not None:
+        mapping.validate()
+        if local:
+            root = Path(mapping.local_root)
+            path = root / relative_local_path(path, root)
+        else:
+            source_root = mapping.remote_root
+            path = mapping.map_local(path, recorded=entry.remote_path if entry.local_path == path else None)
+            if not posixpath.isabs(path):
+                raise ValueError(f"Remote snapshot path must be absolute: {path}")
+    elif not local:
+        raise ValueError("Remote file access requires a committed file mapping")
     return transport.snapshot_file(
-        target, normalized, destination=destination, source_directory=root,
+        target, path, destination=destination, source_directory=source_root,
+        shared_filesystem=files.shared_filesystem,
     )
 
 
@@ -169,4 +162,4 @@ def delete_remote_files(run, expected):
     A transport timeout does not establish whether the remote deletion
     occurred. Inspect the paths again before making another request.
     """
-    return _remote_cleanup(run, tuple(expected), expected=expected)
+    return _remote_cleanup(run, expected, expected=expected)

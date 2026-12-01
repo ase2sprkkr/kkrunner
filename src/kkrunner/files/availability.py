@@ -16,9 +16,39 @@ from functools import cache
 from kkrunner.files.manifest import OutputFiles
 from kkrunner.files.versions import FileVersion, FileVersionCaptureError
 from kkrunner.support.durability import fsync_directory, sync_file_data
-from kkrunner.files.paths import directory_entry_path
+from kkrunner.files.paths import directory_entry_path, discovered_paths
 from kkrunner.files.queries import discover_members
 from kkrunner.support.decorators import depends_on, portable
+
+
+def output_exclusion(files, *, remote=False):
+    """Resolve protected names once for output discovery or snapshot selection."""
+    from kkrunner.files.paths import declaration_matches, local_path_identities
+
+    exact, other = set(), []
+    for entry in chain(files.inputs, files.outputs.caches,
+                       (entry for entry in files.outputs.entries if not entry.collect)):
+        declared = entry.remote_path if remote else entry.local_path
+        if declared is None:
+            continue
+        identities = (os.path.normpath(declared),) if remote else local_path_identities(declared)
+        pattern = entry.is_pattern()
+        directory = entry.kind in ("tree", "directory")
+        if pattern or directory:
+            other.extend((identity, pattern, directory) for identity in identities)
+        else:
+            exact.update(identities)
+
+    def excluded(path):
+        if not exact and not other:
+            return False
+        candidates = (os.path.normpath(path),) if remote else local_path_identities(path)
+        return not exact.isdisjoint(candidates) or any(
+            declaration_matches(candidate, identity, pattern=pattern, directory=directory)
+            for identity, pattern, directory in other for candidate in candidates
+        )
+
+    return excluded
 
 
 @portable
@@ -185,14 +215,9 @@ def record_result_patterns(files, observations, *, remote_to_local=None, require
     remote = remote_to_local is not None
     # A glob expression is not an identity: another glob can match a literal
     # pathname containing exactly the same characters.
-    known = {}
-    for _, entries in files.outputs.result_groups():
-        for entry in entries:
-            if entry.kind == "pattern":
-                continue
-            known[entry.local_path] = entry
+    known = {entry.local_path: entry for _, entries in files.outputs.result_groups()
+             for entry in entries if entry.kind != "pattern"}
     map_other = cache(remote_to_local) if remote else None
-    excluded = {}
     exclude = None
     members = {"output": [], "cache": []}
     replacements = {}
@@ -213,22 +238,19 @@ def record_result_patterns(files, observations, *, remote_to_local=None, require
             matched = True
             if kind == "output" and (not is_directory or path != (
                     declaration.remote_path if remote else declaration.local_path)):
-                if path not in excluded:
-                    if exclude is None:
-                        exclude = files._output_exclusion(remote=remote)
-                    excluded[path] = exclude(path)
-                if excluded[path]:
+                if exclude is None:
+                    exclude = cache(output_exclusion(files, remote=remote))
+                if exclude(path):
                     continue
             collected = True
-            member = declaration.discovered_member(
-                path, member_kind, remote=remote, map_other=map_other,
-            )
-            local = member.local_path
+            local, target = discovered_paths(declaration, path, remote=remote, map_other=map_other)
             previous = known.get(local)
             if previous is None:
-                previous = replace(member, availability_state="pending" if remote else "available",
-                                 availability_message=None, optional=kind == "cache" or declaration.optional,
-                                 write=False)
+                previous = replace(declaration, local_path=local, remote_path=target,
+                                   kind=member_kind, remote_baseline=None,
+                                   availability_state="pending" if remote else "available",
+                                   availability_message=None, optional=kind == "cache" or declaration.optional,
+                                   write=False)
                 known[local] = previous
                 members[kind].append(previous)
             elif ("directory" if previous.kind == "tree" else previous.kind) != member_kind:
@@ -257,11 +279,14 @@ def record_result_patterns(files, observations, *, remote_to_local=None, require
                                        availability_message=result[1]))
             replacement = None
         else:
-            replacement = replace(declaration, kind="directory") if is_directory else None
-            if is_directory and result is not None:
-                replacement = replace(replacement, availability_state=result[0],
-                                      availability_message=result[1])
-                if not remote:
+            replacement = None
+            if is_directory:
+                state, message = result if result is not None else (
+                    declaration.availability_state, declaration.availability_message,
+                )
+                replacement = replace(declaration, kind="directory",
+                                      availability_state=state, availability_message=message)
+                if result is not None and not remote:
                     known[pattern] = replacement
         replacements[declaration_key(kind, declaration)] = replacement
 
@@ -276,11 +301,11 @@ def record_result_patterns(files, observations, *, remote_to_local=None, require
             yield entry
 
     caches = resolved_entries("cache", files.outputs.caches)
-    outputs = tuple(resolved_entries("output", files.outputs))
+    outputs = tuple(resolved_entries("output", files.outputs.entries))
     return replace(files, outputs=OutputFiles(outputs,
                                               bind_cache_baselines(caches) if remote else tuple(caches),
-                                              stdout=files.outputs.stdout, stderr=files.outputs.stderr),
-                   failed_declarations=(*files.failed_declarations, *diagnostics))
+                                              stdout=files.outputs.stdout, stderr=files.outputs.stderr,
+                                              failed_declarations=(*files.outputs.failed_declarations, *diagnostics)))
 
 
 def result_discovery_plan(outputs, *, remote=False):
@@ -311,22 +336,22 @@ def discover_local_files(files, *, require_outputs=True):
     """Resolve pending local declarations and retain individual wildcard matches."""
     exact, patterns, requests = result_discovery_plan(files.outputs)
     if not requests:
-        return files.freeze_outputs()
+        return files.with_outputs(files.outputs.freeze())
     discovered = dict(zip(requests, discover_members(requests)))
 
     # Explicit paths retain their existing priority over expanded members.
-    files = files.publish_results(availability={
+    files = files.with_outputs(files.outputs.publish_results(availability={
         entry.local_path: _result_availability(
             role, entry, "available" if discovered[request] else "skipped", require_outputs,
         )
         for role, entry, request in exact
-    })
+    }))
     if patterns:
         return record_result_patterns(
             files, ((role, entry, discovered[request]) for role, entry, request in patterns),
             require_outputs=require_outputs,
         )
-    return files.freeze_outputs()
+    return files.with_outputs(files.outputs.freeze())
 
 
 def local_manifest(files, status):
@@ -343,23 +368,21 @@ def local_manifest(files, status):
         decision = "skipped", None
 
     return discover_local_files(
-        files.publish_results(availability={
+        files.with_outputs(files.outputs.publish_results(availability={
             path: decision for path in files.stream_paths() if path is not None
-        }),
+        })),
         require_outputs=required,
     )
 
 
-def snapshot_paths(paths, *, sync, previous=None, digest_regular_files=True):
-    """Synchronize and capture distinct concrete regular-file paths."""
-    versions = {}
+def snapshot_paths(versions, *, sync, digest_regular_files=True):
+    """Replace the selected paths' previous versions with verified versions in place."""
     directories = set()
-    previous = previous or {}
-    for path in sorted(paths):
+    for path in sorted(versions):
         if sync:
             sync_file_data(path)
             directories.add(os.path.dirname(path))
-        version = previous.get(path)
+        version = versions[path]
         if version is None:
             version = FileVersion.capture(path, digest=digest_regular_files,
                                           require_digest=digest_regular_files)
@@ -381,30 +404,32 @@ def snapshot_paths(paths, *, sync, previous=None, digest_regular_files=True):
 
 def capture_result_files(result_files, *, require_outputs=True):
     """Discover and capture existing local files for an explicit import."""
-    if result_files is None or result_files.captured_at is not None:
+    if result_files is None or result_files.outputs.captured_at is not None:
         return result_files
     return snapshot_result_files(discover_local_files(result_files, require_outputs=require_outputs))
 
 
 def snapshot_result_files(result_files, *, sync=True, digest_regular_files=True):
     """Capture resolved files without discovering declarations again."""
-    if result_files.captured_at is not None or result_files.first_failed_file is not None:
+    if result_files.outputs.captured_at is not None or result_files.outputs.first_failed_file is not None:
         return result_files
     if not isinstance(result_files.outputs, OutputFiles):
         raise ValueError("File capture requires materialized output membership")
     # Only the concrete entries selected by discovery or transfer belong to
     # this calculation, regardless of which filesystem they came from.
-    paths, previous = set(), {}
+    versions = {}
     for entry in result_files.outputs.collected():
         path = entry.local_path
-        if entry.version is not None:
-            previous[path] = entry.version
         if path is None or entry.availability_state != "available":
             continue
         if entry.kind == "file":
-            paths.add(path)
+            versions[path] = None
         elif entry.kind == "directory" and not stat.S_ISDIR(os.lstat(path).st_mode):
             raise FileVersionCaptureError(f"Expected directory at {path}")
-    versions = snapshot_paths(paths, sync=sync, previous=previous,
-                              digest_regular_files=digest_regular_files)
-    return result_files.publish_results(versions=versions, captured_at=datetime.now(timezone.utc).isoformat())
+    # The last receipt for a selected lexical path is authoritative, even
+    # when another entry for that path supplied its available state.
+    for entry in result_files.outputs.collected():
+        if entry.version is not None and entry.local_path in versions:
+            versions[entry.local_path] = entry.version
+    snapshot_paths(versions, sync=sync, digest_regular_files=digest_regular_files)
+    return result_files.with_outputs(result_files.outputs.publish_results(versions=versions, captured_at=datetime.now(timezone.utc).isoformat()))

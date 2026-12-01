@@ -6,6 +6,7 @@ from pathlib import Path
 from kkrunner.support.decorators import depends_on, portable
 from kkrunner.files.staging import staged_local_file
 
+from kkrunner.files.availability import output_exclusion
 from kkrunner.files.manifest import FileEntry
 from kkrunner.files.paths import (
     declaration_matches, file_path, has_file_magic, local_path_identities,
@@ -31,7 +32,7 @@ def matching_file(manifest, path):
     # Exact entries in either role win. Only then consult the protected
     # namespace, once for all output patterns; cache patterns are exempt.
     output = patterns.get("output")
-    if output is not None and not manifest.output_excluded(path):
+    if output is not None and not output_exclusion(manifest)(path):
         return output
     return patterns.get("cache")
 
@@ -43,9 +44,9 @@ def snapshot_request(manifest, directory, file, destination):
     if path is None:
         raise ValueError("Snapshot requires one concrete file, not a wildcard")
     entry = matching_file(manifest, path)
-    if has_file_magic(path) and (entry is None or entry.is_pattern()):
-        raise ValueError("Snapshot requires one concrete file, not a wildcard")
     if entry is None:
+        if has_file_magic(path):
+            raise ValueError("Snapshot requires one concrete file, not a wildcard")
         raise ValueError(f"File is not a declared output or cache: {path}")
     if destination is not None:
         destination = check_destination(manifest, path, destination)
@@ -78,23 +79,12 @@ def check_destination(manifest, source, destination):
 
 @portable
 @depends_on(open_regular_file)
-def stream_snapshot(path, source_directory=None, *, stream):
-    """Write an observational snapshot to an arbitrary binary stream."""
+def stream_snapshot(path, source_directory=None, *, stream=None):
+    """Read observational bytes or copy them to an arbitrary binary stream."""
     import shutil
 
     source, _ = open_regular_file(path, source_directory)
     with source:
-        shutil.copyfileobj(source, stream)
-
-
-def local_snapshot(path, *, destination=None, source_directory=None):
-    """Read existing file bytes or stream an atomic observational copy."""
-    import shutil
-
-    source, _ = open_regular_file(path, source_directory)
-    with source:
-        if destination is None:
+        if stream is None:
             return source.read()
-        with snapshot_destination(destination) as output:
-            shutil.copyfileobj(source, output)
-    return Path(destination)
+        shutil.copyfileobj(source, stream)

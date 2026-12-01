@@ -10,7 +10,7 @@ from kkrunner.backends.support.process import collect_piped_process, finish_owne
 from kkrunner.files.availability import prepare_target_outputs
 from kkrunner.files.streams import deliver_output, open_new_output
 from kkrunner.support.decorators import depends_on, portable
-from kkrunner.support.growing_file_tail import controlled_named_files, observe_file_subscription
+from kkrunner.support.growing_file_tail import controlled_named_files
 
 from kkrunner.support.procfs import read_boot_id, read_proc_stat
 
@@ -142,7 +142,7 @@ class DirectBackend(Backend):
 
     @staticmethod
     @portable
-    @depends_on(observe_file_subscription, open_new_output, wait_detached_process, prepare_target_outputs, prepare_mpi, read_proc_stat, read_boot_id, status_reply, start_piped_process, stop_process_group, deliver_output, process_exit_reply, collect_piped_process, finish_owned_task)
+    @depends_on(controlled_named_files, open_new_output, wait_detached_process, prepare_target_outputs, prepare_mpi, read_proc_stat, read_boot_id, status_reply, start_piped_process, stop_process_group, deliver_output, process_exit_reply, collect_piped_process, finish_owned_task)
     async def stream(
         request: ExecutionRequest, *,
         stdout: Union[ByteSink, AsyncByteSink],
@@ -184,9 +184,14 @@ class DirectBackend(Backend):
                 facts["mpi_warning"] = mpi_warning
             return facts
 
-        async def execute():
-            nonlocal identity
-            cancelled = False
+        try:
+            # Resolve the selected command on its execution host before touching outputs.
+            prepared = prepare_mpi(request)
+            request = prepared["request"]
+            mpi_warning = prepared["warning"]
+            if not prepared["use_stdin"]:
+                stdin = None
+            prepare_target_outputs(request)
             child = stopping = exited = None
             owns_pipes = False
             tasks = []
@@ -204,12 +209,12 @@ class DirectBackend(Backend):
                             raise ValueError("Detached stdin requires a file descriptor")
                         forwarded_input, input_stream = input_stream, asyncio.subprocess.PIPE
                 outputs = dict(files or {})
-                paths = (("out", request.get("output_file")), ("err", request.get("error_file")))
+                paths = {"out": request.get("output_file"), "err": request.get("error_file")}
                 # An explicit borrowed handle already materializes its named
                 # path. Reuse it for the other role rather than replacing its inode.
-                opened = {path: outputs[kind] for kind, path in paths
+                opened = {path: outputs[kind] for kind, path in paths.items()
                           if path is not None and kind in outputs}
-                for kind, path in paths:
+                for kind, path in paths.items():
                     if kind not in outputs and path is not None:
                         if path not in opened:
                             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -220,11 +225,6 @@ class DirectBackend(Backend):
                     nonlocal stopping
                     if stopping is None:
                         stopping = asyncio.create_task(stop_process_group(child.pid, exited))
-
-                def cancel():
-                    nonlocal cancelled
-                    cancelled = True
-                    stop()
 
                 async def read_control(stop_requested):
                     nonlocal output
@@ -245,7 +245,7 @@ class DirectBackend(Backend):
                     code = await wait_detached_process(child)
                     if stopping is not None:
                         await asyncio.shield(stopping)
-                    return code
+                    return process_exit_reply(code, cancelled=stopping is not None)
 
                 async def emit(kind, data):
                     target = outputs.get(kind)
@@ -316,32 +316,22 @@ class DirectBackend(Backend):
                         notification = started(outcome(status_reply("running")))
                         if inspect.isawaitable(notification):
                             await notification
-                    input_task = control_task = None
-                    if forwarded_input is not None:
-                        input_task = asyncio.create_task(feed_input())
-                        tasks.append(input_task)
                     if detached:
-                        code, output_drained, observation_error = await observe_file_subscription(
-                            wait_native(),
-                            {"out": request.get("output_file"), "err": request.get("error_file")},
-                            {"out": stdout, "err": stderr}, {"out": 0, "err": 0}, control,
-                            output=output, poll_interval=0.2, cancel=cancel,
+                        facts = await controlled_named_files(
+                            wait_native(), stdout, stderr,
+                            stdout_path=paths["out"], stderr_path=paths["err"],
+                            control=control, output=output, cancel=stop,
                         )
-                        facts = process_exit_reply(code, cancelled=cancelled)
-                        facts["output_drained"] = output_drained
-                        if observation_error is not None:
-                            facts["output_error"] = observation_error
                     else:
+                        if forwarded_input is not None:
+                            tasks.append(asyncio.create_task(feed_input()))
                         stop_requested = asyncio.get_running_loop().create_future()
-                        control_task = asyncio.create_task(read_control(stop_requested))
-                        tasks.append(control_task)
+                        tasks.append(asyncio.create_task(read_control(stop_requested)))
                         owns_pipes = True
                         facts = await collect_piped_process(child, exited, stop_requested, emit)
-                        if control_task.done():
-                            control_task.result()
-                    if input_task is not None and input_task.done():
-                        input_task.result()
-                    return facts
+                        for task in reversed(tasks):
+                            if task.done():
+                                task.result()
                 except BaseException:
                     if child is not None and not detached and not owns_pipes:
                         stop()
@@ -364,15 +354,7 @@ class DirectBackend(Backend):
                             await finish_owned_task(retirement)
                             raise
 
-        try:
-            # Resolve the selected command on its execution host before touching outputs.
-            prepared = prepare_mpi(request)
-            request = prepared["request"]
-            mpi_warning = prepared["warning"]
-            if not prepared["use_stdin"]:
-                stdin = None
-            prepare_target_outputs(request)
-            return outcome(await execute())
+            return outcome(facts)
         except Exception as exc:
             if identity is not None and detached:
                 return outcome(status_reply("unknown", error=str(exc)))

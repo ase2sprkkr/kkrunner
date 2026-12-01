@@ -1,5 +1,7 @@
 """Durable completion and retry ownership without application result readers."""
 
+from tests._helpers import execution_configuration, configured_run
+
 from kkrunner.files import InputFiles, OutputDeclarations
 from kkrunner import FilePlan
 from threading import Event
@@ -14,7 +16,7 @@ from kkrunner import ProcessingPending, RunFileState
 from kkrunner.execution import ExecutionStatus
 from kkrunner import ExecutionOutcome, RunState, RunStore
 from kkrunner.runs import FailurePhase
-from kkrunner.client import ExecutionClient
+
 from kkrunner.backends import SupervisedBackend
 from kkrunner.execution import ExecutionStatus
 from kkrunner import ExecutionSpec
@@ -58,9 +60,9 @@ class _RawRunner:
     def close(self):
         return None, None
 
-class _Executor(ExecutionClient):
+class _Executor:
     def __init__(self):
-        super().__init__(SupervisedBackend)
+        self.__dict__.update(vars(execution_configuration(SupervisedBackend)))
 
     def acknowledge_submission(self, record):
         pass
@@ -69,7 +71,7 @@ class _Executor(ExecutionClient):
         pass
 
     def create_run(self, spec, **kwargs):
-        run = super().create_run(spec, **kwargs)
+        run = configured_run(self, spec, **kwargs)
         self.runner = _RawRunner()
         self.runner.spec = spec
         inject_native_operations(run, self.runner)
@@ -419,21 +421,40 @@ def test_owned_processing_uses_collected_manifest_and_preserves_project_reassign
         directory=tmp_path, processing_required=True,
         files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(str(output)))),
     ))
-    with store.observation_lock(record):
-        ready = save_snapshot(
-            record, state=RunState.FINISHED, return_code=0,
-            file_state=RunFileState.READY, files=capture_result_files(record.files),
-        )
+    ready = save_snapshot(
+        record, state=RunState.FINISHED, return_code=0,
+        file_state=RunFileState.READY, files=capture_result_files(record.files),
+    )
+    from kkrunner.runs import manager as manager_module
+    verify = manager_module.verify_processing_files
+    get = store.get
+    reads = []
+
+    def read(run_id):
+        reads.append(run_id)
+        return get(run_id)
+
+    def verify_and_reassign(current):
+        assert current.files == ready.files
         # Project assignment can change independently of file ownership.
-        store.reassign_project(ready.id, "new-project", expected_project_id=None)
-        with monkeypatch.context() as patch:
-            patch.setattr(store, "get", lambda *args: pytest.fail("Redundant history lookup"))
-            from kkrunner.runs.processing import processing_claim_fields
-            claimed = ready.update_files(**processing_claim_fields(ready))
+        store.reassign_project(current.id, "new-project", expected_project_id=None)
+        verify(current)
+
+    def process(outcome):
+        claimed = get(ready.id)
         assert claimed.file_state == RunFileState.POSTPROCESSING
         assert claimed.files == ready.files
         assert claimed.project_id == "new-project"
-        assert store.get(ready.id) == claimed
+        assert outcome.output_file == str(output)
+        return output.read_text()
+
+    monkeypatch.setattr(manager_module, "verify_processing_files", verify_and_reassign)
+    monkeypatch.setattr(store, "get", read)
+    assert manager.retry_postprocessing(ready, process) == "result"
+    assert reads == [ready.id]
+    completed = get(ready.id)
+    assert completed.file_state == RunFileState.POSTPROCESSED
+    assert completed.project_id == "new-project"
 
 
 @pytest.mark.parametrize("error_type", [ValueError, ProcessingPending])
@@ -447,11 +468,11 @@ def test_claimed_processor_exception_has_same_completion_on_live_run_and_retry(t
     def fail(outcome):
         current = manager.store.get(run.id)
         assert current.file_state == RunFileState.POSTPROCESSING
-        assert current.files.captured_at is not None
+        assert current.files.outputs.captured_at is not None
         attempts.append(current.files)
         raise error
 
-    run = ExecutionClient(DirectBackend).create_run(
+    run = configured_run(execution_configuration(DirectBackend), 
         ExecutionSpec(("true",), file_plan=FilePlan(directory=tmp_path)),
         tracked=manager, process_result=fail,
     )

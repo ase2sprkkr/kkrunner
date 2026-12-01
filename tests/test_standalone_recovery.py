@@ -1,5 +1,7 @@
 """Behavioral contracts introduced by the extraction, without application imports."""
 
+from tests._helpers import execution_configuration, configured_run
+
 from kkrunner import FilePlan
 from ._helpers import use_test_native
 
@@ -7,9 +9,8 @@ from ._helpers import save_snapshot
 
 from kkrunner.files.availability import capture_result_files
 from kkrunner import RunFileState
-from kkrunner.client import ExecutionClient
+
 from kkrunner.files import FileMapping, OutputDeclarations
-import json
 import subprocess
 import sys
 from dataclasses import replace
@@ -20,7 +21,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from kkrunner.runs import CorruptRunRecord
 from kkrunner import ExecutionOutcome, ExecutionSpec, RunState, RunStore
 from kkrunner.files import FileEntry, FileManifest
 from kkrunner.backends import SupervisedBackend
@@ -92,17 +92,6 @@ def test_opaque_metadata_is_json_and_recursively_immutable(tmp_path):
         manager.new_record(directory=tmp_path, metadata={"example": object()})
     with pytest.raises(ValueError):
         manager.new_record(directory=tmp_path, metadata={"example": float("nan")})
-
-
-def test_corrupt_record_is_not_hidden_during_enumeration(tmp_path):
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    record = pending(manager, tmp_path)
-    path = manager.store._path(record)
-    data = json.loads(path.read_text())
-    data["schema_version"] = 99
-    path.write_text(json.dumps(data))
-    with pytest.raises(CorruptRunRecord):
-        manager.store.runs()
 
 
 @pytest.mark.parametrize("by_id", [False, True])
@@ -182,7 +171,7 @@ def test_modified_artifacts_are_not_reprocessed(tmp_path):
 def test_managed_execution_needs_no_result_processor(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     manager = RunManager(RunStore(tmp_path / "runs"))
-    run = ExecutionClient(SupervisedBackend).create_run(
+    run = configured_run(execution_configuration(SupervisedBackend), 
         ExecutionSpec(
             [sys.executable, "-c", "print(42)"],
             file_plan=FilePlan(directory=tmp_path, output_file=tmp_path / "stdout.txt"),
@@ -191,13 +180,13 @@ def test_managed_execution_needs_no_result_processor(tmp_path, monkeypatch):
     assert isinstance(run.run(), ExecutionOutcome)
     record = manager.store.get(run.id)
     assert record.state == RunState.FINISHED
-    assert record.files.captured_at is not None
+    assert record.files.outputs.captured_at is not None
 
 
 def test_required_processing_can_be_supplied_after_restart(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     manager = RunManager(RunStore(tmp_path / "runs"))
-    run = ExecutionClient(SupervisedBackend).create_run(
+    run = configured_run(execution_configuration(SupervisedBackend), 
         ExecutionSpec(
             [sys.executable, "-c", "print(42)"],
             file_plan=FilePlan(directory=tmp_path, output_file=tmp_path / "stdout.txt"),
@@ -221,7 +210,7 @@ def test_required_processing_can_be_supplied_after_restart(tmp_path, monkeypatch
 def test_local_observation_detaches_without_stopping_backend(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     manager = RunManager(RunStore(tmp_path / "runs"))
-    run = ExecutionClient(SupervisedBackend).create_run(
+    run = configured_run(execution_configuration(SupervisedBackend), 
         ExecutionSpec(
             [sys.executable, "-c", "import time; time.sleep(.4); print(42)"],
             file_plan=FilePlan(directory=tmp_path, output_file=tmp_path / "stdout.txt"),
@@ -250,12 +239,12 @@ import os, sys
 from pathlib import Path
 from kkrunner import ExecutionSpec, FilePlan, RunStore
 from kkrunner.backends import SupervisedBackend
-from kkrunner.client import ExecutionClient
+
 from kkrunner.runs.manager import RunManager
 
 root = Path(sys.argv[1])
 manager = RunManager(RunStore(root / "runs"))
-run = ExecutionClient(SupervisedBackend).create_run(
+run = configured_run(execution_configuration(SupervisedBackend), 
     ExecutionSpec(
         (sys.executable, "-u", "-c", sys.argv[2]),
         file_plan=FilePlan(directory=root, output_file=root / "stdout.txt", output_files=(root / "answer.txt",)),
@@ -298,7 +287,7 @@ run.run()
     completed = other.store.get(run_id)
     assert completed.state == RunState.FINISHED
     assert completed.execution.backend_id == record.execution.backend_id
-    assert completed.files.captured_at is not None
+    assert completed.files.outputs.captured_at is not None
     assert (tmp_path / "stdout.txt").read_text().splitlines() == ["started", "finished"]
     assert (tmp_path / "answer.txt").read_text() == "42"
 
@@ -308,7 +297,7 @@ def test_refresh_captures_artifacts_without_result_processor(tmp_path, monkeypat
     from kkrunner.backends import DirectBackend
 
     manager = RunManager(RunStore(tmp_path / "runs"))
-    client = ExecutionClient(DirectBackend)
+    client = execution_configuration(DirectBackend)
     use_test_native(monkeypatch, client)
     output = tmp_path / "stdout.txt"
     output.write_text("42")
@@ -322,38 +311,14 @@ def test_refresh_captures_artifacts_without_result_processor(tmp_path, monkeypat
     pending = record.update_native(status)
     assert pending.state == RunState.FINISHED
     assert pending.file_state == RunFileState.DISCOVERING
-    assert pending.files.captured_at is None
-    monkeypatch.setattr(client, "status", Mock(side_effect=lambda *runs: (status,)))
+    assert pending.files.outputs.captured_at is None
+    monkeypatch.setattr(client, "status", Mock(side_effect=lambda *runs: (status,)), raising=False)
     (completed,) = manager.refresh((pending,))
     assert completed.state == RunState.FINISHED
-    assert completed.files.captured_at is not None
+    assert completed.files.outputs.captured_at is not None
     assert completed.files.outputs.stdout.version.is_current()
     output.write_text("changed")
     assert not completed.files.outputs.stdout.version.is_current()
-
-
-@pytest.mark.parametrize(
-    "field,value",
-    [
-        ("execution", "not an execution"),
-        ("files", None),
-        ("created_at", "yesterday"),
-        ("id", "../another-record"),
-        ("return_code", "0"),
-        ("message", {}),
-    ],
-)
-def test_current_schema_rejects_invalid_field_types(tmp_path, field, value):
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    record = pending(manager, tmp_path)
-    path = manager.store._path(record)
-    data = json.loads(path.read_text())
-    assert data["schema_version"] == record.to_dict()["schema_version"]
-    data[field] = value
-    path.write_text(json.dumps(data))
-    with pytest.raises(CorruptRunRecord) as error:
-        manager.store.get(record.id)
-    assert str(path) in str(error.value)
 
 
 def test_failed_download_can_resume_without_job(tmp_path, monkeypatch):
@@ -384,9 +349,9 @@ def test_failed_download_can_resume_without_job(tmp_path, monkeypatch):
         return original_get_files(target, files, *args, **kwargs)
 
     monkeypatch.setattr(file_transport, "get_files", get_files)
-    executor = ExecutionClient(SupervisedBackend, target=transport)
+    executor = execution_configuration(SupervisedBackend, target=transport)
     manager = RunManager(RunStore(tmp_path / "runs"))
-    run = executor.create_run(
+    run = configured_run(executor, 
         ExecutionSpec(
             [sys.executable, "-c", "from pathlib import Path; Path('answer.txt').write_text('42'); print('done')"],
             file_plan=FilePlan(

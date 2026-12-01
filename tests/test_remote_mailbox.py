@@ -1,3 +1,4 @@
+import hashlib
 from uuid import uuid4
 
 import pytest
@@ -50,7 +51,8 @@ def test_state_becomes_terminal_receipt_in_the_same_file(tmp_path, monkeypatch):
     assert remote_mailbox.read_state(key) is None
 
 
-def test_state_replacement_syncs_only_receipt_directory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_state_publication_syncs_only_required_directories(tmp_path, monkeypatch, interrupted):
     from kkrunner.support import durability
 
     key = uuid4().hex
@@ -60,38 +62,25 @@ def test_state_replacement_syncs_only_receipt_directory(tmp_path, monkeypatch):
 
     def sync(directory):
         synced.append(directory)
-        real_sync(directory)
-
-    monkeypatch.setattr(durability, "fsync_directory", sync)
-    remote_mailbox.publish_state(key, status_reply(RunState.RUNNING))
-    assert synced == [path.parent.parent, path.parent]
-    synced.clear()
-    remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0, output_pending=True))
-    remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
-    assert synced == [path.parent, path.parent]
-
-
-def test_initial_state_retries_directory_barrier_before_publication(tmp_path, monkeypatch):
-    from kkrunner.support import durability
-
-    key = uuid4().hex
-    path = remote_mailbox._path(key)
-    synced = []
-    real_sync = durability.fsync_directory
-
-    def sync(directory):
-        synced.append(directory)
-        if len(synced) == 1:
+        if interrupted and len(synced) == 1:
             raise OSError("directory preparation failed")
         real_sync(directory)
 
     monkeypatch.setattr(durability, "fsync_directory", sync)
-    with pytest.raises(OSError, match="directory preparation failed"):
+    if interrupted:
+        with pytest.raises(OSError, match="directory preparation failed"):
+            remote_mailbox.publish_state(key, status_reply(RunState.RUNNING))
+        assert path.parent.is_dir()
+        assert not path.exists()
+        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
+        assert synced == [path.parent.parent, path.parent.parent, path.parent]
+    else:
         remote_mailbox.publish_state(key, status_reply(RunState.RUNNING))
-    assert path.parent.is_dir()
-    assert not path.exists()
-    remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
-    assert synced == [path.parent.parent, path.parent.parent, path.parent]
+        assert synced == [path.parent.parent, path.parent]
+        synced.clear()
+        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0, output_pending=True))
+        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
+        assert synced == [path.parent, path.parent]
 
 
 @pytest.mark.parametrize("changes", [
@@ -134,16 +123,33 @@ def test_rejects_invalid_id_and_unpublishable_state(tmp_path):
 
 
 @pytest.mark.parametrize("override", (True, False), ids=("explicit", "xdg"))
-def test_receipt_state_root_respects_override_and_xdg(tmp_path, monkeypatch, override):
-    key = uuid4().hex
+def test_submission_ticket_and_receipt_share_state_root(tmp_path, monkeypatch, override):
+    key, receipt_id = uuid4().hex, uuid4().hex
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
     if override:
-        monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "explicit"))
         root = tmp_path / "explicit"
+        monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(root))
     else:
         monkeypatch.delenv("KKRunner_REMOTE_STATE_DIR", raising=False)
-        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
         root = tmp_path / "xdg" / "kkrunner"
-    assert remote_mailbox._path(key) == root / "remote-outcomes" / f"{key}.json"
+    ticket = root / "remote-submissions" / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+    receipt = root / "remote-outcomes" / f"{receipt_id}.json"
+    handle = _handle(tmp_path, receipt_id)
+    assert not ticket.exists()
+    assert SupervisedBackend.recover(key, {}) is None
+    remote_mailbox.publish_submission(key, handle)
+    assert ticket.is_file()
+    assert SupervisedBackend.recover(key, {}) == {"remote_id": handle}
+    facts = status_reply(RunState.FINISHED, 0)
+    remote_mailbox.publish_state(receipt_id, facts)
+    assert receipt.is_file()
+    assert SupervisedBackend.acknowledge_submission(key) is True
+    assert not ticket.exists()
+    assert SupervisedBackend.recover(key, {}) is None
+    assert SupervisedBackend.acknowledge_submission(key) is False
+    assert remote_mailbox.read_state(receipt_id) == facts
+    assert SupervisedBackend.acknowledge(handle) is True
+    assert not receipt.exists()
 
 
 def test_status_reads_once_after_liveness_probe(tmp_path, monkeypatch):

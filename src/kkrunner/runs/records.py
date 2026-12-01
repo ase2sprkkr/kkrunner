@@ -25,7 +25,7 @@ from kkrunner.support.durability import (
 )
 from kkrunner.support.file_locks import FileLock
 
-_RUN_RECORD_SCHEMA_VERSION = 17
+_RUN_RECORD_SCHEMA_VERSION = 18
 
 
 class ActiveRunDeletionError(RuntimeError):
@@ -199,13 +199,13 @@ class RunRecord:
         return updated
 
     def update_native(self, status, *, before=None, backend_id=None):
-        """Merge native outcome and producer evidence without taking file ownership."""
+        """Merge native facts; None status confirms identity without observing state."""
         observed = self if before is None else before
 
         def update(latest):
             changes = _native_changes(observed, latest, status, backend_id=backend_id)
             if "state" not in changes:
-                # A stale native reply cannot decide producer publication either.
+                # Identity-only or stale replies cannot decide producer publication.
                 return _changed_record(latest, **changes)
             native = changes["state"]
             if (latest.state == RunState.NEW and native == RunState.CANCELLED
@@ -213,14 +213,9 @@ class RunRecord:
                     and latest.execution.backend_id is None and backend_id is None):
                 # No producer or staging owner exists. Settle unused declarations
                 # directly rather than pretending output has been published.
-                from kkrunner.files.transport import requires_file_transfer
                 from kkrunner.runs.processing import skipped_collection_fields
 
-                changes.update(skipped_collection_fields(
-                    latest.files, transfers_files=requires_file_transfer(
-                        latest.execution.target, shared_filesystem=latest.files.shared_filesystem,
-                    ),
-                ))
+                changes.update(skipped_collection_fields(latest.execution.target, latest.files))
                 changes["finished_at"] = _now()
             elif latest.file_state in (RunFileState.NEW, RunFileState.WAITING):
                 # The producer supplied its final decision, not a file plan.
@@ -243,6 +238,15 @@ class RunRecord:
             return _changed_record(latest, **changes)
 
         return self.update(update)
+
+    @property
+    def submission_recovery_pending(self):
+        return self.state == RunState.SUBMITTING and self.execution.backend_id is None
+
+    @property
+    def native_observation_pending(self):
+        """Whether native exit or producer publication is still unconfirmed."""
+        return not self.state.is_terminal or self.file_state in (RunFileState.NEW, RunFileState.WAITING)
 
     def observed_status(self):
         """Project the committed native outcome and producer publication evidence."""
@@ -270,7 +274,7 @@ class RunRecord:
                     file_message=None):
         """Compute the file transition without publishing it."""
         changes = {}
-        if files is not None and self.files.captured_at is None:
+        if files is not None and self.files.outputs.captured_at is None:
             changes["files"] = files
         if file_state is not None:
             changes.update(file_state=file_state, file_failure_phase=file_failure_phase,
@@ -359,6 +363,8 @@ def _native_changes(record, latest, status, *, backend_id=None):
     if backend_id is not None:
         # Acceptance changes only the identity on the authoritative binding.
         changes["execution"] = latest.execution.submitted(backend_id)
+    if status is None:
+        return changes
     requested = status.state
     if not requested.is_terminal and (
         latest.execution.backend_id != record.execution.backend_id

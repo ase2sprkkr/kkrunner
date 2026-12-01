@@ -1,5 +1,8 @@
 """A backend operation has the same contract in both execution locations."""
 
+from tests._helpers import execution_configuration
+from kkrunner.client.backend_execution import recover_submission
+
 import asyncio
 import json
 import os
@@ -61,7 +64,7 @@ def test_standalone_streaming_operation_uses_same_dispatch(endpoint_type, observ
         )
         try:
             assert call.observe_only is observe_only
-            assert await call.submission() == {"remote_id": "test", "state": "running"}
+            assert await call.wait(acceptance=True) == {"remote_id": "test", "state": "running"}
             assert await call.wait() == {"state": "finished", "return_code": 0}
             assert received == [("out", b"output")]
         finally:
@@ -90,7 +93,7 @@ async def portable_controlled_start(request, stdout, stderr, *, started, control
 @pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
 @pytest.mark.parametrize("cancel_waiter", [False, True])
 def test_subscription_waiter_does_not_own_invocation(endpoint_type, cancel_waiter):
-    from kkrunner.client.contracts import OutputSubscription
+    from kkrunner.client.output import OutputObservers
 
     async def verify():
         call = await endpoint_type().open_call(
@@ -98,9 +101,9 @@ def test_subscription_waiter_does_not_own_invocation(endpoint_type, cancel_waite
             lambda *_: None, output=False,
         )
         try:
-            await asyncio.wait_for(call.submission(), 5)
-            enabled = False
-            subscription = OutputSubscription(lambda: enabled)
+            await asyncio.wait_for(call.wait(acceptance=True), 5)
+            subscription = OutputObservers()
+            listener = lambda *_: None
             waiter = asyncio.create_task(call.wait(subscription))
             await asyncio.sleep(0)
             if cancel_waiter:
@@ -110,8 +113,7 @@ def test_subscription_waiter_does_not_own_invocation(endpoint_type, cancel_waite
                 # Cancellation of the waiting coroutine must not cancel the
                 # invocation. Its control channel must still be usable.
                 waiter = call.wait(subscription)
-            enabled = True
-            subscription.notify()
+            subscription.add(listener)
             assert await asyncio.wait_for(waiter, 5) == {
                 "state": "finished", "return_code": 0,
             }
@@ -122,28 +124,25 @@ def test_subscription_waiter_does_not_own_invocation(endpoint_type, cancel_waite
 
 @pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
 def test_subscription_waiter_forwards_follow_and_unfollow(endpoint_type):
-    from kkrunner.client.contracts import OutputSubscription
+    from kkrunner.client.output import OutputObservers
 
     async def verify():
-        enabled = False
-        subscription = OutputSubscription(lambda: enabled)
+        subscription = OutputObservers()
+        listener = lambda *_: None
         received = bytearray()
 
         def output(data, kind):
-            nonlocal enabled
             received.extend(data)
             if received == b"following":
-                enabled = False
-                subscription.notify()
+                subscription.remove(listener)
 
         call = await endpoint_type().open_call(
             Operation.standalone(portable_controlled_start),
             {"id": "test", "roundtrip": True}, output, output=False,
         )
         try:
-            await asyncio.wait_for(call.submission(), 5)
-            enabled = True
-            subscription.notify()
+            await asyncio.wait_for(call.wait(acceptance=True), 5)
+            subscription.add(listener)
             assert await asyncio.wait_for(
                 call.wait(subscription), 5,
             ) == {"state": "finished", "return_code": 0}
@@ -168,17 +167,17 @@ def test_installed_call(endpoint_type):
 def test_unsupported_recovery_is_rejected_before_target_call(endpoint_type, tmp_path, monkeypatch):
     from kkrunner.backends import PsijBackend
     from kkrunner.backends.contracts import UnsupportedCapability
-    from kkrunner.client import ExecutionClient
+
     from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
 
-    client = ExecutionClient(PsijBackend, target=endpoint_type())
+    client = execution_configuration(PsijBackend, target=endpoint_type())
     execution = ExecutionMetadata(
         client.target, WorkingDirectory(str(tmp_path)), backend=client.backend,
         submission_key="run-id",
     )
     monkeypatch.setattr(endpoint_type, "call", lambda *a, **k: pytest.fail("Unexpected RPC"))
     with pytest.raises(UnsupportedCapability, match="no submission recovery"):
-        client.recover_submission(execution)
+        recover_submission(execution)
 
 
 def test_reject_nonportable_operation_before_submission():
@@ -275,23 +274,21 @@ async def portable_controlled_follow(identity, stdout, stderr, *, control, outpu
 
 @pytest.mark.parametrize("endpoint_type", [LocalTarget, LoopbackSshTransport])
 def test_existing_observation_has_no_submission_future(endpoint_type, monkeypatch):
-    from kkrunner.client.contracts import OutputSubscription
+    from kkrunner.client.output import OutputObservers
     seen = []
     open_call = endpoint_type.open_call
-    enabled = False
 
-    subscription = OutputSubscription(lambda: enabled)
+    subscription = OutputObservers()
+    listener = lambda *_: None
 
     async def verify_call(target, *args, **kwargs):
-        nonlocal enabled
         call = await open_call(target, *args, **kwargs)
         assert call.observe_only
         assert call._accepted is None
         with pytest.raises(RuntimeError, match="no submission"):
-            await call.submission()
+            await call.wait(acceptance=True)
         seen.append(True)
-        enabled = True
-        subscription.notify()
+        subscription.add(listener)
         return call
 
     monkeypatch.setattr(endpoint_type, "open_call", verify_call)

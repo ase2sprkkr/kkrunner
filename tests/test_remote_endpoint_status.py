@@ -1,5 +1,8 @@
 """Backend execution status and recovery remain separate from client file transfer."""
 
+from tests._helpers import execution_configuration
+from kkrunner.client.backend_execution import status_executions, recover_submission
+
 import asyncio
 
 import pytest
@@ -8,7 +11,7 @@ from ._helpers import dated_id
 
 from kkrunner import RunFileState
 from kkrunner import RunState
-from kkrunner.client import ExecutionClient, SshTarget
+from kkrunner.client import SshTarget
 from kkrunner.backends.config import BackendConfig
 from kkrunner.files import FileManifest
 from kkrunner.runs import ExecutionMetadata, FailurePhase, RunRecord, WorkingDirectory
@@ -30,7 +33,7 @@ def _run(native_id, *, backend="psij", submission_key=None):
 
 
 def test_remote_endpoint_status_queries_opaque_handles_in_one_batch(monkeypatch):
-    executor = ExecutionClient("psij", target=SshTarget("cluster"))
+    executor = execution_configuration("psij", target=SshTarget("cluster"))
     calls = []
     replies = {
         "job-1": {"state": "running", "return_code": None},
@@ -46,21 +49,15 @@ def test_remote_endpoint_status_queries_opaque_handles_in_one_batch(monkeypatch)
         return [replies[identity] for identity in args[0]]
 
     monkeypatch.setattr(SshTarget, "call", request)
-    statuses = executor.status(*(_run(ref).execution for ref in ("job-1", "job-2")))
+    statuses = status_executions(*(_run(ref).execution for ref in ("job-1", "job-2")))
     assert calls == [("status", (["job-1", "job-2"],), {})]
     assert [status.state for status in statuses] == [RunState.RUNNING, RunState.FAILED]
     assert statuses[1].failure_phase == FailurePhase.LAUNCH
     assert "missing executable" in statuses[1].message
 
 
-def test_remote_endpoint_status_rejects_reference_for_other_backend():
-    executor = ExecutionClient("kkrunner", target=SshTarget("cluster"))
-    with pytest.raises(ValueError, match="different transport or backend"):
-        executor.status(_run("job", backend="psij").execution)
-
-
 def test_recovery_proves_identity_without_claiming_execution_status(monkeypatch):
-    executor = ExecutionClient("kkrunner", target=SshTarget("cluster"))
+    executor = execution_configuration("kkrunner", target=SshTarget("cluster"))
     calls = []
 
     def request(target, operation, *args, **kwargs):
@@ -72,7 +69,7 @@ def test_recovery_proves_identity_without_claiming_execution_status(monkeypatch)
 
     monkeypatch.setattr(type(executor.target), "resolve_path", resolve_path)
     monkeypatch.setattr(type(executor.target), "call", request)
-    result = executor.recover_submission(
+    result = recover_submission(
         _run(None, backend="kkrunner", submission_key="submission-1").execution,
         submitted_at="2026-10-13T08:00:00+02:00",
     )
@@ -97,7 +94,7 @@ def test_recovery_proves_identity_without_claiming_execution_status(monkeypatch)
     ],
 )
 def test_status_reports_backend_facts_without_claiming_client_transfer(facts, expected_state, monkeypatch):
-    executor = ExecutionClient("kkrunner", target=SshTarget("cluster"))
+    executor = execution_configuration("kkrunner", target=SshTarget("cluster"))
 
     def request(self, operation, *args, **kwargs):
         assert operation.method == "status"
@@ -106,7 +103,7 @@ def test_status_reports_backend_facts_without_claiming_client_transfer(facts, ex
         return [dict(facts)]
 
     monkeypatch.setattr(SshTarget, "call", request)
-    (status,) = executor.status(_run("opaque-job", backend="kkrunner").execution)
+    (status,) = status_executions(_run("opaque-job", backend="kkrunner").execution)
     assert status.state == expected_state
     assert status.return_code == facts.get("return_code")
     assert status.failure_phase == (
@@ -161,7 +158,7 @@ def test_slurm_explicit_and_historical_status_join_live_poll(monkeypatch):
     from kkrunner.runs.observation import status_record
 
     monkeypatch.setattr(slurm, "_INITIAL_BATCH_DELAY", 0.1)
-    executor = ExecutionClient("slurm", target=SshTarget("cluster"))
+    executor = execution_configuration("slurm", target=SshTarget("cluster"))
     from tests.test_slurm import handle
 
     first = _run(handle("1"), backend="slurm")
@@ -178,7 +175,7 @@ def test_slurm_explicit_and_historical_status_join_live_poll(monkeypatch):
     async def exercise():
         polled, explicit, historical = await asyncio.gather(
             slurm.wait_slurm(executor.target, first.execution.backend_id),
-            asyncio.to_thread(executor.status, second.execution, first.execution, second.execution),
+            asyncio.to_thread(status_executions, second.execution, first.execution, second.execution),
             asyncio.to_thread(status_record, first),
         )
         assert polled["state"] == historical["state"] == "finished"
@@ -187,3 +184,67 @@ def test_slurm_explicit_and_historical_status_join_live_poll(monkeypatch):
 
     run_on_client_loop_sync(asyncio.wait_for, exercise(), 3)
     assert calls == [{first.execution.backend_id, second.execution.backend_id}]
+
+
+@pytest.mark.parametrize("merged,changed", [(True, False), (False, False), (False, True)])
+def test_historical_replay_pins_distinct_captured_streams_before_delivery(tmp_path, monkeypatch, merged, changed):
+    from dataclasses import replace
+    from kkrunner.files.manifest import FileEntry, OutputFiles
+    from kkrunner.files.versions import FileVersion
+    from kkrunner.runs.observation import follow_record
+
+    out = tmp_path / "out"
+    err = out if merged else tmp_path / "err"
+    out.write_bytes(b"stdout")
+    if not merged:
+        err.write_bytes(b"stderr")
+    stdout = FileEntry(out, version=FileVersion.capture(out), availability_state="available")
+    stderr = stdout if merged else FileEntry(err, version=FileVersion.capture(err), availability_state="available")
+    original = _run("native")
+    record = replace(
+        original, state=RunState.FINISHED, return_code=0,
+        file_state=RunFileState.DONE, finished_at=original.updated_at,
+        files=FileManifest(outputs=OutputFiles(stdout=stdout, stderr=stderr,
+                                               captured_at=original.updated_at)),
+    )
+    if changed:
+        err.write_bytes(b"changed stderr")
+    received = []
+    monkeypatch.setattr(type(record.execution.target), "call",
+                        lambda *args, **kwargs: pytest.fail("Historical replay must not contact the target"))
+
+    if changed:
+        with pytest.raises(ValueError, match="Captured output has changed"):
+            follow_record(record, lambda data, kind: received.append((kind, data)), from_start=True)
+        assert not received
+    else:
+        facts = follow_record(record, lambda data, kind: received.append((kind, data)), from_start=True)
+        assert facts["state"] == "finished"
+        assert received == ([("out", b"stdout")] if merged else
+                            [("out", b"stdout"), ("err", b"stderr")])
+
+
+@pytest.mark.parametrize("backend", ["psij", "slurm"])
+def test_transport_failure_reports_unknown_for_every_requested_identity(monkeypatch, backend):
+    from tests.test_slurm import handle
+
+    ids = [handle("1"), handle("2")] if backend == "slurm" else ["one", "two"]
+    calls = []
+
+    def fail(self, operation, identities):
+        assert operation.method == "status"
+        calls.append(identities)
+        raise OSError("transport unavailable")
+
+    async def fail_async(self, operation, identities):
+        return fail(self, operation, identities)
+
+    monkeypatch.setattr(SshTarget, "call", fail)
+    monkeypatch.setattr(SshTarget, "call_async", fail_async)
+    first, second = (_run(identity, backend=backend).execution for identity in ids)
+    replies = status_executions(first, second, first)
+    assert len(replies) == 3
+    assert all(reply.state == RunState.UNKNOWN and reply.return_code is None for reply in replies)
+    assert all(reply.message == "Cannot query execution status: transport unavailable" for reply in replies)
+    assert calls == [ids]
+

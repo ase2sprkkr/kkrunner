@@ -1,3 +1,5 @@
+from tests._helpers import execution_configuration
+
 from ._helpers import collect_fixture, discover_fixture, file_fixture
 from ._helpers import mapped_file_session
 import kkrunner.client.file_session as file_session_module
@@ -95,7 +97,7 @@ def test_exact_and_wildcard_outputs_share_availability_tracking(tmp_path, transf
     )
     runner = _processed_run(executor, spec)
     runner.run()
-    entries = {entry.local_path: entry for entry in runner.files.outputs}
+    entries = {entry.local_path: entry for entry in runner.files.outputs.entries}
     assert exact.read_text() == "exact"
     assert overlap.read_text() == "a"
     for name, expected in (("part-b.dat", "b"), ("part-c.dat", "c")):
@@ -274,7 +276,7 @@ def test_overlapping_optional_and_required_wildcards_sync_each_file_once(
         skipped = policy == FileSyncPolicy.MISSING and filename == "part-a.dat"
         assert (workdir / filename).read_text() == ("stale local copy" if skipped else expected)
         assert sum((source == remote_root / "calculation" / filename for source, _ in transfer_log.downloads)) == (0 if skipped else 1)
-    entries = {item.local_path: item for item in runner.files.outputs}
+    entries = {item.local_path: item for item in runner.files.outputs.entries}
     assert set(entries) == {str(workdir / "part-a.dat"), str(workdir / "part-b.dat")}
     assert all(entry.kind == "file" for entry in entries.values())
     first, second = (entries[str(workdir / name)] for name in ("part-a.dat", "part-b.dat"))
@@ -282,7 +284,7 @@ def test_overlapping_optional_and_required_wildcards_sync_each_file_once(
     assert second.optional
     assert first.availability_state == ("skipped" if policy == FileSyncPolicy.MISSING else "available")
     assert second.availability_state == "available"
-    assert not runner.files.failed_declarations
+    assert not runner.files.outputs.failed_declarations
 
 
 def test_missing_optional_exact_remote_output_is_not_fatal(tmp_path):
@@ -297,7 +299,7 @@ def test_missing_optional_exact_remote_output_is_not_fatal(tmp_path):
     runner = _processed_run(executor, spec)
     result = runner.run()
     assert result.return_code == 0
-    entries = {entry.local_path: entry for entry in runner.files.outputs}
+    entries = {entry.local_path: entry for entry in runner.files.outputs.entries}
     assert entries[str(optional_file)].availability_state == "skipped"
 
 
@@ -391,7 +393,7 @@ def test_never_policy_does_not_claim_missing_wildcard_copies_are_available(tmp_p
     assert runner.run().return_code == 0
     assert not (workdir / "result-a.dat").exists()
     assert transfer_log.downloads == []
-    states = {entry.local_path: entry.availability_state for entry in runner.files.outputs}
+    states = {entry.local_path: entry.availability_state for entry in runner.files.outputs.entries}
     assert str(pattern) not in states
     assert states[str(workdir / "result-a.dat")] == "skipped"
 
@@ -422,10 +424,10 @@ def test_retry_does_not_publish_disappeared_wildcard_child(tmp_path):
     )
     (remote / "result-late.dat").write_text("not in the frozen set")
     session = file_fixture(
-        _OperationLoopbackTransport(), files.freeze_outputs())
+        _OperationLoopbackTransport(), files.with_outputs(files.outputs.freeze()))
     files = collect_fixture(session, ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert files.captured_at is not None
-    assert files.first_failed_file is None
+    assert files.outputs.captured_at is not None
+    assert files.outputs.first_failed_file is None
     assert stale.read_text() == "unrelated old local data"
     assert (local / "result-new.dat").read_text() == "current result"
     assert not (local / "result-late.dat").exists()
@@ -444,7 +446,7 @@ def test_mapped_wildcard_retires_original_declaration(tmp_path, kind):
     )
     run = _processed_run(executor, spec)
     assert run.run().return_code == 0
-    entries = run.files.outputs if kind == "output" else run.files.outputs.caches
+    entries = run.files.outputs.entries if kind == "output" else run.files.outputs.caches
     declared = {entry.local_path: entry for entry in entries if entry.local_path is not None}
     assert str(pattern) not in declared
     assert str(workdir / "part-*.dat") not in declared
@@ -534,14 +536,13 @@ def test_remote_named_stream_is_transferred_and_captured_literally(tmp_path, rol
     stream = run.files.outputs.stdout if role == "output_file" else run.files.outputs.stderr
     assert stream.local_path == str(source), run.files
     assert stream.availability_state == "available", run.files
-    assert run.files.captured_at is not None, run.files
+    assert run.files.outputs.captured_at is not None, run.files
     assert tuple(version.path for version in run.files.outputs.versions_by_path().values()) == (source,), run.files
 
 
 def test_input_pattern_maps_exact_names_and_rejects_symlink_members(tmp_path):
-    from kkrunner.client import SshTarget
-    from kkrunner.files import FileMapping
-    from kkrunner.files.manifest import FileEntry
+    from kkrunner.files.manifest import FileEntry, FileMapping
+    from kkrunner.files.paths import discovered_paths
     from kkrunner.files.queries import discover_members
 
     root = tmp_path.resolve() / "local"
@@ -549,20 +550,15 @@ def test_input_pattern_maps_exact_names_and_rejects_symlink_members(tmp_path):
     directory.mkdir(parents=True)
     source = directory / "file[1].dat"
     source.write_text("input")
-    from kkrunner.files.manifest import FileMapping
     mapping = FileMapping(root, "/remote")
     pattern = FileEntry(local_path=str(directory / "*.dat"), remote_path="/remote/nested/*.dat", kind="pattern")
     def expand():
         members, = discover_members([(pattern.local_path, "pattern")],
                                     root=root, reject_file_aliases=True)
-        return tuple(pattern.discovered_member(path, kind, map_other=mapping.map_local) for path, kind in members)
+        return [(discovered_paths(pattern, path, map_other=mapping.map_local), kind)
+                for path, kind in members]
 
-    matches = expand()
-    assert matches[0].kind == "file"
-    assert not matches[0].is_pattern()
-    assert [(entry.local_path, entry.remote_path) for entry in matches] == [
-        (str(source), "/remote/nested/file[1].dat"),
-    ]
+    assert expand() == [((str(source), "/remote/nested/file[1].dat"), "file")]
 
     alias = directory / "alias.dat"
     alias.symlink_to(source)
@@ -651,7 +647,7 @@ def test_wildcard_output_hashes_only_members_needing_comparison(tmp_path, policy
     assert first.read_text() == ("x" if preserved else "a")
     second_preserved = local_copy in ("both-present", "during-recheck") and policy == FileSyncPolicy.MISSING
     assert second.read_text() == ("x" if second_preserved else "b")
-    entries = {entry.local_path: entry.availability_state for entry in runner.files.outputs}
+    entries = {entry.local_path: entry.availability_state for entry in runner.files.outputs.entries}
     assert entries[str(first)] == ("skipped" if preserved else "available")
     assert entries[str(second)] == ("skipped" if second_preserved else "available")
 
@@ -688,18 +684,18 @@ def test_mapped_output_aliases_share_one_remote_pattern_observation(tmp_path, pr
         with pytest.raises(FileNotFoundError, match="did not match any files"):
             discover_fixture(session, status)
         assert calls == [(pattern,)]
-        assert session.files.first_failed_file is not None
-        assert not session.files.outputs
-        assert all(entry.kind == "pattern" for entry in session.files.failed_declarations)
+        assert session.files.outputs.first_failed_file is not None
+        assert not session.files.outputs.entries
+        assert all(entry.kind == "pattern" for entry in session.files.outputs.failed_declarations)
         return
     discover_fixture(session, status)
     member = str(local / "part-one.dat")
     assert calls == [(pattern,)]
-    concrete = [entry for entry in session.files.outputs if entry.kind == "file"]
+    concrete = [entry for entry in session.files.outputs.entries if entry.kind == "file"]
     assert [entry.local_path for entry in concrete] == [member]
     assert not concrete[0].optional
-    assert not any(entry.is_pattern() for entry in session.files.outputs)
-    assert session.files.first_failed_file is None
+    assert not any(entry.is_pattern() for entry in session.files.outputs.entries)
+    assert session.files.outputs.first_failed_file is None
 
 
 @pytest.mark.parametrize("present", (False, True))
@@ -764,7 +760,7 @@ def test_remote_result_selection_keeps_only_mapped_collectable_entries(tmp_path)
 @pytest.mark.parametrize("remote", [False, True])
 def test_input_wildcard_members_are_frozen_even_without_content_digests(tmp_path, remote):
     from kkrunner import ExecutionSpec
-    from kkrunner.client import ExecutionClient, LocalTarget
+    from kkrunner.client import LocalTarget
     from kkrunner.files import FileMapping
 
     local = tmp_path / "local"
@@ -781,7 +777,7 @@ def test_input_wildcard_members_are_frozen_even_without_content_digests(tmp_path
         mapping=FileMapping(local_root=local, remote_root=tmp_path / "remote"),
     ),
     )
-    staging_directory, session = mapped_file_session(ExecutionClient(target=target), spec.file_plan)
+    staging_directory, session = mapped_file_session(execution_configuration(target=target), spec.file_plan)
     _, staged_files = file_session_module.prepare_submission(session.target, session.files, staging_directory, spec=spec, sync=False, digest_inputs=False)
     files = staged_files
     member, = files.inputs.entries
@@ -817,7 +813,7 @@ def test_remote_collection_requires_concrete_manifest(tmp_path, tree):
         collect_fixture(session, status, sync=False)
     discover_fixture(session, status)
     assert all(entry.kind in ("file", "directory")
-               for entry in session.files.outputs)
+               for entry in session.files.outputs.entries)
     (parent / "part-later.dat").write_text("later")
     captured = collect_fixture(session, status, sync=False)
     destination = local / "tree" if tree else local

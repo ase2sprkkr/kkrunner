@@ -1,3 +1,5 @@
+from tests._helpers import execution_configuration, configured_run
+
 from kkrunner import FilePlan
 from dataclasses import replace
 """Live snapshots do not disturb run artifacts or historical state."""
@@ -8,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from kkrunner import RunFileState, RunState, RunStore
-from kkrunner.client import ExecutionClient, LocalTarget, SshTarget, snapshot_file
+from kkrunner.client import LocalTarget, SshTarget, snapshot_file
 from kkrunner.backends import SupervisedBackend
 from kkrunner.backends.config import BackendConfig
 from kkrunner.files.manifest import FileEntry, FileManifest, FileMapping
@@ -67,7 +69,7 @@ def test_snapshot_growing_file_does_not_change_record_or_canonical_file(tmp_path
     source = source_root / "result.dat"
     source.write_bytes(b"partial\x00")
     assert snapshot_file(manager.store.get(run.id), "result.dat") == b"partial\x00"
-    assert snapshot_file(run, run.files.outputs[0]) == b"partial\x00"
+    assert snapshot_file(run, run.files.outputs.entries[0]) == b"partial\x00"
     destination = tmp_path / "observed.bin"
     assert snapshot_file(run, "result.dat", destination=destination) == destination
     source.write_bytes(b"partial\x00more")
@@ -141,23 +143,26 @@ def test_snapshot_requires_generic_stream_support(tmp_path):
     assert destination.read_bytes() == b"keep"
 
 
-@pytest.mark.parametrize("factory", [LocalTarget, _LoopbackSshTransport])
-def test_transport_snapshot_replaces_destination_without_stable_transfer_checks(tmp_path, factory, monkeypatch):
+@pytest.mark.parametrize("factory, shared", [(LocalTarget, False), (_LoopbackSshTransport, False), (SshTarget, True)])
+def test_transport_snapshot_replaces_destination_without_stable_transfer_checks(tmp_path, factory, shared, monkeypatch):
     source = tmp_path / "source"
     target = tmp_path / "target"
     source.write_bytes(b"first")
 
-    transport = factory()
-    if transport.is_local:
+    transport = factory("shared") if shared else factory()
+    if transport.is_local or shared:
         def unexpected_call(*args, **kwargs):
-            pytest.fail("Local snapshot must not invoke a transport operation")
+            pytest.fail("Local or shared snapshot must not invoke a transport operation")
 
         monkeypatch.setattr(type(transport), "call", unexpected_call)
         monkeypatch.setattr(type(transport), "call_stream", unexpected_call)
-    assert file_transport.snapshot_file(transport, source) == b"first"
-    assert file_transport.snapshot_file(transport, source, destination=target) == target
+    assert file_transport.snapshot_file(transport, source, shared_filesystem=shared) == b"first"
+    assert file_transport.snapshot_file(transport, source, destination=target, shared_filesystem=shared) == target
     source.write_bytes(b"second")
-    assert file_transport.snapshot_file(transport, source, destination=target) == target
+    assert file_transport.snapshot_file(transport, source, destination=target, shared_filesystem=shared) == target
+    source.unlink()
+    with pytest.raises(OSError):
+        file_transport.snapshot_file(transport, source, destination=target, shared_filesystem=shared)
     assert target.read_bytes() == b"second"
     assert not list(tmp_path.glob(".*.tmp"))
 
@@ -172,12 +177,12 @@ def test_failed_snapshot_does_not_replace_previous_copy(tmp_path):
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-def test_snapshot_runner_convenience(tmp_path, tracked):
+def test_snapshot_live_record_without_history_dependency(tmp_path, tracked):
     import sys
     from kkrunner import ExecutionSpec
 
     manager = RunManager(RunStore(tmp_path / "history"))
-    run = ExecutionClient(SupervisedBackend).create_run(
+    run = configured_run(execution_configuration(SupervisedBackend), 
         ExecutionSpec(
             [sys.executable, "-c", "print('done')"],
             file_plan=FilePlan(directory=tmp_path, output_file="stdout.txt"),
@@ -185,9 +190,9 @@ def test_snapshot_runner_convenience(tmp_path, tracked):
         tracked=manager if tracked else False,
     )
     with pytest.raises(RuntimeError, match="not been submitted"):
-        run.snapshot_file("stdout.txt")
+        snapshot_file(run.record, "stdout.txt")
     run.run()
-    assert run.snapshot_file("stdout.txt") == b"done\n"
+    assert snapshot_file(run.record, "stdout.txt") == b"done\n"
     if not tracked:
         assert manager.store.runs() == ()
 
@@ -212,7 +217,7 @@ def test_file_access_snapshot_respects_manifest_and_preserves_run_files(tmp_path
     (source_root / "input.dat").write_bytes(b"input")
     (source_root / "unknown.dat").write_bytes(b"undeclared")
     assert snapshot_file(run, "result.dat") == b"result"
-    assert snapshot_file(run, run.files.outputs[0]) == b"result"
+    assert snapshot_file(run, run.files.outputs.entries[0]) == b"result"
 
     for forbidden in ("input.dat", "unknown.dat"):
         with pytest.raises(ValueError, match="declared output"):
@@ -250,7 +255,7 @@ def test_snapshot_respects_mapped_root(tmp_path, shared, explicit_remote):
     outside.write_bytes(b"outside")
     source = local / "result.dat"
     source.symlink_to(outside)
-    entry = run.files.outputs[0]
+    entry = run.files.outputs.entries[0]
     if not explicit_remote:
         entry = replace(entry, remote_path=None)
     files = replace(run.files, outputs=OutputDeclarations((entry,)), mapping=replace(run.files.mapping, shared_filesystem=shared))
@@ -264,6 +269,22 @@ def test_snapshot_respects_mapped_root(tmp_path, shared, explicit_remote):
     assert snapshot_file(run, "result.dat") == (b"shared result" if shared else b"remote result")
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_snapshot_recorded_remote_name_is_absolute_and_resolved_on_target(tmp_path, relative):
+    _, record, _, remote = running_run(tmp_path, remote=True)
+    (remote / "result.dat").write_bytes(b"recorded")
+    name = "result.dat" if relative else str(remote / "unused" / ".." / "result.dat")
+    entry = replace(record.files.outputs.entries[0], remote_path=name)
+    record = replace(record, files=replace(record.files, outputs=replace(
+        record.files.outputs, entries=(entry,),
+    )))
+    if relative:
+        with pytest.raises(ValueError, match="Remote snapshot path must be absolute"):
+            snapshot_file(record, "result.dat")
+    else:
+        assert snapshot_file(record, "result.dat") == b"recorded"
+
+
 def test_shared_snapshot_accepts_local_alias_into_recorded_root(tmp_path):
     manager, run, local, _ = running_run(tmp_path, remote=True)
     source = local / "result.dat"
@@ -273,7 +294,7 @@ def test_shared_snapshot_accepts_local_alias_into_recorded_root(tmp_path):
     alias_source = alias / local.name / source.name
     files = replace(
         run.files, outputs=replace(run.files.outputs, entries=(
-            replace(run.files.outputs[0], local_path=str(alias_source)),
+            replace(run.files.outputs.entries[0], local_path=str(alias_source)),
         )),
         mapping=replace(run.files.mapping, shared_filesystem=True),
     )
@@ -306,8 +327,6 @@ def test_snapshot_does_not_depend_on_execution_backend(tmp_path, monkeypatch):
     assert not historical.execution.available
     other = RunManager(RunStore(tmp_path / "other"))
     historical = other.store.save(historical)
-    monkeypatch.setattr(ExecutionClient, "from_config",
-                        lambda *args: pytest.fail("Snapshots must not reconstruct a backend"))
     assert snapshot_file(historical, "result.dat") == b"partial output"
 
 
@@ -318,7 +337,7 @@ def test_snapshot_uses_literal_discovered_member(tmp_path, remote):
     name = "result[1].dat"
     (source_root / name).write_bytes(b"literal")
     (source_root / "result1.dat").write_bytes(b"other")
-    declaration = run.files.outputs[0]
+    declaration = run.files.outputs.entries[0]
     # A glob match alone cannot establish a literal name containing magic.
     with pytest.raises(ValueError, match="concrete file"):
         snapshot_file(run, name)
@@ -422,11 +441,11 @@ def test_snapshot_wildcard_excludes_inputs_but_allows_declared_cache(tmp_path):
     )
     assert matching_file(manifest, tmp_path / "input.dat") is None
     assert matching_file(manifest, tmp_path / "cache-1.dat") == manifest.outputs.caches[0]
-    assert matching_file(manifest, tmp_path / "result.dat") == manifest.outputs[1]
+    assert matching_file(manifest, tmp_path / "result.dat") == manifest.outputs.entries[1]
     # A cache still takes precedence over all matching output patterns when
     # its namespace excludes those outputs, including later output patterns.
     assert matching_file(manifest, tmp_path / "cache-2.dat") is manifest.outputs.caches[0]
-    assert matching_file(manifest, tmp_path / "another.txt") is manifest.outputs[2]
+    assert matching_file(manifest, tmp_path / "another.txt") is manifest.outputs.entries[2]
 
 
 def test_snapshot_destination_rejects_resolved_source_outside_wildcard(tmp_path):
@@ -500,7 +519,7 @@ def test_remote_snapshot_rejects_source_outside_target_root(tmp_path, alias):
         source.symlink_to(outside)
     else:
         source = outside
-    entry = replace(run.files.outputs[0], remote_path=str(source))
+    entry = replace(run.files.outputs.entries[0], remote_path=str(source))
     run = manager.store.update(run, lambda latest: replace(
         latest, files=replace(latest.files, outputs=OutputDeclarations((entry,))),
     ))
@@ -536,7 +555,7 @@ def test_snapshot_and_restore_preserve_recorded_target_name(tmp_path, monkeypatc
     (remote / "result.dat").write_bytes(b"derived")
     recorded = remote / "renamed.dat"
     recorded.write_bytes(b"recorded")
-    entry = replace(run.files.outputs[0], remote_path=str(recorded))
+    entry = replace(run.files.outputs.entries[0], remote_path=str(recorded))
     run = manager.store.update(run, lambda latest: replace(
         latest, files=replace(latest.files, outputs=OutputDeclarations((entry,))),
     ))

@@ -1,3 +1,5 @@
+from tests._helpers import execution_configuration
+
 from kkrunner.targets import Target as TransportTarget
 from ._helpers import mapped_file_session
 import kkrunner.client.file_session as file_session_module
@@ -11,9 +13,10 @@ from dataclasses import asdict
 
 from kkrunner import ExecutionSpec
 from kkrunner.execution import MpiSpec
-from kkrunner.client import ExecutionClient
+
 from kkrunner.files import FileMapping
-from tests._helpers import native_call_run
+from kkrunner import Run
+from kkrunner.runs.records import RunRecord
 from kkrunner.backends import PsijBackend, DirectBackend, SupervisedBackend
 
 import pytest
@@ -22,7 +25,7 @@ from kkrunner.files import FileManifest
 from .test_transport import _LoopbackSshTransport
 
 
-def submitted_request(backend, request, *, detached):
+def submitted_request(backend, request, *, detached, submission_key=None):
     captured = []
     facts = {"remote_id": "accepted", "state": "running"}
 
@@ -41,13 +44,15 @@ def submitted_request(backend, request, *, detached):
             captured.append(request)
             return self
 
-        async def submission(self):
+        async def wait(self, *, acceptance=False):
+            assert acceptance
             return facts
 
         async def close(self):
             pass
 
-    binding = native_call_run(backend, CaptureTarget())
+    binding = Run(record=RunRecord.new(directory=".", target=CaptureTarget(), backend=backend,
+                                       submission_key=submission_key))
     try:
         identity, status, interrupted = binding._submit_native(
             request, lambda *_: None, detached=detached, submit_only=True,
@@ -72,7 +77,7 @@ def test_remote_request_carries_target_backend_options_and_mpi_intent(tmp_path):
     potential = directory / "start.pot"
     potential.write_text("potential")
 
-    client = ExecutionClient(
+    client = execution_configuration(
         BackendConfig("psij", {"executor_name": "slurm"}),
         target=_LoopbackSshTransport(),
     )
@@ -92,7 +97,7 @@ def test_remote_request_carries_target_backend_options_and_mpi_intent(tmp_path):
     staging_directory, part_files = mapped_file_session(client, spec.file_plan)
     request, staged_files = file_session_module.prepare_submission(part_files.target, part_files.files, staging_directory, spec=spec)
     manifest = staged_files
-    request = submitted_request(client.backend, dict(request, submission_key="test-run"), detached=True)
+    request = submitted_request(client.backend, request, detached=True, submission_key="test-run")
     remote_directory = remote_root / "calculation"
     assert request["backend_options"] == {"executor_name": "slurm", "url": None}
     assert request["submission_key"] == "test-run"
@@ -125,7 +130,7 @@ def test_untracked_remote_request_has_no_client_submission_key(tmp_path):
     directory = root / "work"
     directory.mkdir(parents=True)
     remote_root.mkdir()
-    client = ExecutionClient(BackendConfig("psij"), target=_LoopbackSshTransport())
+    client = execution_configuration(BackendConfig("psij"), target=_LoopbackSshTransport())
     spec = ExecutionSpec(
         argv=("program",),
         file_plan=FilePlan(directory=directory, mapping=FileMapping(local_root=root, remote_root=remote_root)),
@@ -143,7 +148,7 @@ def test_remote_file_declarations_are_target_only_and_single_sourced(tmp_path):
     remote_root.mkdir()
     cache = directory / "restart.dat"
     cache.write_text("restart")
-    client = ExecutionClient(DirectBackend, target=_LoopbackSshTransport())
+    client = execution_configuration(DirectBackend, target=_LoopbackSshTransport())
     spec = ExecutionSpec(
         argv=("program",),
         file_plan=FilePlan(
@@ -165,18 +170,18 @@ def test_remote_file_declarations_are_target_only_and_single_sourced(tmp_path):
     assert complete["output_file"] == str(remote_dir / "run.out")
     assert "client_sync" not in complete
     assert "staging" not in complete
-    assert manifest.outputs[0].remote_path == str(remote_dir / "plot-*.dat")
+    assert manifest.outputs.entries[0].remote_path == str(remote_dir / "plot-*.dat")
     assert manifest.outputs.caches[0].remote_path == str(remote_dir / "restart.dat")
 
 
 @pytest.mark.parametrize("backend,detached", [(DirectBackend, True), (SupervisedBackend, False)])
 def test_submission_binding_owns_effective_detachment(tmp_path, backend, detached):
-    client = ExecutionClient(backend)
+    client = execution_configuration(backend)
     spec = ExecutionSpec(("true",), file_plan=FilePlan(directory=tmp_path))
     staging_directory, part_files = mapped_file_session(client, spec.file_plan)
     prepared, _ = file_session_module.prepare_submission(part_files.target, part_files.files, staging_directory, spec=spec)
     assert not {"backend", "backend_options", "submission_key", "detached"}.intersection(prepared)
-    request = submitted_request(client.backend, dict(prepared, submission_key="native-submission"), detached=detached)
+    request = submitted_request(client.backend, prepared, detached=detached, submission_key="native-submission")
     assert request["backend_options"] == dict(client.backend.options)
     assert request["submission_key"] == "native-submission"
     assert request["detached"] is detached

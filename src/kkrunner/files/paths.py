@@ -5,7 +5,7 @@ import os
 import posixpath
 from fnmatch import fnmatchcase
 from functools import lru_cache
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath
 
 from kkrunner.support.decorators import portable
 
@@ -38,8 +38,11 @@ def file_path(value, directory=None, *, required=False):
 
 
 @portable
-def open_regular_file(path, source_directory=None):
-    """Open a regular binary file and return its initial descriptor stat."""
+def open_regular_file(path, source_directory=None, *, observed_mode=None):
+    """Open a regular file, reusing an existing pathname mode if provided.
+
+    The returned descriptor stat is always fresh and must describe a regular file.
+    """
     import os
     import stat
     from pathlib import Path
@@ -54,7 +57,7 @@ def open_regular_file(path, source_directory=None):
             path.relative_to(root.resolve())
         except ValueError as exc:
             raise ValueError(f"Source {path} is outside mapped root {root}") from exc
-    if not stat.S_ISREG(path.stat().st_mode):
+    if not stat.S_ISREG(path.stat().st_mode if observed_mode is None else observed_mode):
         raise ValueError(f"Source is not a regular file: {path}")
     # Nonblocking open also avoids waiting on a FIFO substituted after stat.
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
@@ -78,6 +81,26 @@ def relative_local_path(path, resolved_root):
         raise ValueError(
             f"Local path {path} is outside mapped root {resolved_root}; specify local_root/remote_root explicitly"
         ) from exc
+
+
+def discovered_paths(declaration, path, *, remote=False, map_other=None):
+    """Map a discovered name using its declared tree roots or workspace mapping."""
+    path = os.fspath(path)
+    if declaration.kind == "tree":
+        root = declaration.remote_path if remote else declaration.local_path
+        relative = (PurePosixPath if remote else Path)(path).relative_to(root)
+        if ".." in relative.parts:
+            raise ValueError(f"Directory member outside declaration: {path}")
+        if map_other is not None:
+            other_root = declaration.local_path if remote else declaration.remote_path
+            other = (Path if remote else PurePosixPath)(other_root).joinpath(*relative.parts)
+        else:
+            other = None
+    else:
+        other = map_other(path) if map_other is not None else None
+    local, target = (other, path) if remote else (path, other)
+    return (None if local is None else normalized_local_path(local),
+            None if target is None else os.fspath(target))
 
 
 def has_file_magic(path):

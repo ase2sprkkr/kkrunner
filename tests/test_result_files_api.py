@@ -1,5 +1,7 @@
 """Public result-file terminology and client ownership."""
 
+from tests._helpers import execution_configuration
+
 import kkrunner.client.file_session as file_session_module
 from kkrunner import FilePlan
 from ._helpers import attached_file_fixture
@@ -9,7 +11,7 @@ import asyncio
 from ._helpers import save_snapshot
 
 from kkrunner import RunFileState
-from kkrunner.client import ExecutionClient, LocalTarget, SshTarget
+from kkrunner.client import LocalTarget, SshTarget
 from kkrunner.files import FileEntry, FileManifest, FileState, OutputFiles, OutputDeclarations
 from kkrunner.files.transport import requires_file_transfer
 from kkrunner.targets.implementations.unavailable import UnavailableTarget
@@ -17,7 +19,7 @@ from kkrunner.targets.implementations.unavailable import UnavailableTarget
 
 def test_result_file_names_use_canonical_public_api():
     manifest = FileManifest()
-    assert manifest.state is FileState.CURRENT
+    assert manifest.outputs.state is FileState.CURRENT
     assert FileState.CURRENT.value == "current"
     assert FileState.OVERWRITTEN.value == "overwritten"
 
@@ -50,8 +52,8 @@ def test_capture_excludes_skipped_local_copies_and_unmatched_glob_files(tmp_path
     stale.write_text("older run")
     captured = capture_result_files(manifest)
     assert tuple(str(version.path) for version in captured.outputs.versions_by_path().values()) == (str(current),)
-    assert captured.outputs[0].availability_state == "skipped"
-    assert captured.outputs[1].availability_state == "available"
+    assert captured.outputs.entries[0].availability_state == "skipped"
+    assert captured.outputs.entries[1].availability_state == "available"
 
 
 def test_capture_still_discovers_pending_local_outputs(tmp_path):
@@ -64,7 +66,7 @@ def test_capture_still_discovers_pending_local_outputs(tmp_path):
         FileEntry(local_path=str(output), availability_state="pending"),
     ))))
     assert tuple(str(version.path) for version in captured.outputs.versions_by_path().values()) == (str(output),)
-    assert captured.outputs[0].availability_state == "available"
+    assert captured.outputs.entries[0].availability_state == "available"
 
 
 def test_local_staging_versions_inputs_before_launch_and_caches_afterwards(tmp_path):
@@ -96,7 +98,7 @@ def test_local_staging_versions_inputs_before_launch_and_caches_afterwards(tmp_p
         ),
         )
 
-        directory, staging = mapped_file_session(ExecutionClient(DirectBackend), spec.file_plan)
+        directory, staging = mapped_file_session(execution_configuration(DirectBackend), spec.file_plan)
         _, before = file_session_module.prepare_submission(staging.target, staging.files, directory, spec=spec, allow_live_streams=True)
         part_files = attached_file_fixture(staging.target, before)
         assert source.read_text() == "launch input"
@@ -190,4 +192,4 @@ def test_manifest_state_needs_no_more_file_reads_after_overwrite(tmp_path, monke
         return original_state(version)
 
     monkeypatch.setattr(FileVersion, "state", observe)
-    assert manifest.state is FileState.OVERWRITTEN
+    assert manifest.outputs.state is FileState.OVERWRITTEN

@@ -19,7 +19,7 @@ from kkrunner.backends.implementations.slurm import scheduler as slurm
 from kkrunner.backends.support.messages import status_reply
 from kkrunner.client import slurm as waits
 from kkrunner.client.backend_execution import follow_native
-from kkrunner.client.contracts import OutputSubscription
+from kkrunner.client.output import OutputObservers
 from kkrunner.execution import FailurePhase, MpiSpec
 from kkrunner.remote.handles import decode_handle, encode_handle
 from kkrunner.support.client_loop import run_on_client_loop_sync
@@ -397,7 +397,7 @@ def test_slurm_follow_reads_only_subscribed_files(monkeypatch, tmp_path, output)
     data = []
     facts = run_on_client_loop_sync(asyncio.wait_for, follow_native(
         SlurmBackend, LocalTarget(), handle(), lambda chunk, kind: data.append(chunk),
-        subscription=None if output is None else OutputSubscription(lambda: output),
+        subscription=None if output is None else OutputObservers((lambda *_: None) if output else None),
         stdout_path=str(path), stderr_path=None,
         stdout_offset=0, stderr_offset=None,
     ), 2)
@@ -901,7 +901,7 @@ def test_slurm_file_observation_is_standalone_portable_rpc(monkeypatch, tmp_path
     data = []
     facts = run_on_client_loop_sync(asyncio.wait_for, follow_native(
         SlurmBackend, target, handle(), lambda chunk, kind: data.append((kind, chunk)),
-        stdout_path=str(path), subscription=OutputSubscription(lambda: True),
+        stdout_path=str(path), subscription=OutputObservers(lambda *_: None),
     ), 5)
     assert observed == [handle()]
     assert facts["state"] == "finished"
@@ -1186,4 +1186,26 @@ def test_new_slurm_waiter_gets_initial_status_without_poll_interval(monkeypatch,
     run_on_client_loop_sync(asyncio.wait_for, exercise(), 3)
     assert calls == [{first}, {first, second}]
     assert target not in waits._groups
+
+
+def test_slurm_status_groups_clusters_and_validates_entire_batch_before_query(monkeypatch):
+    queries = []
+
+    def statuses(identities, cluster):
+        queries.append((identities, cluster))
+        return {identity: status_reply(RunState.RUNNING if cluster == "a" else RunState.QUEUED)
+                for identity in identities}
+
+    monkeypatch.setattr(slurm, "statuses", statuses)
+    first, second = handle("1", cluster="a"), handle("1", cluster="b")
+    third = handle("2", cluster="a")
+    with pytest.raises(ValueError, match="Invalid remote execution id"):
+        SlurmBackend.status([first, second, "invalid"])
+    assert not queries
+    replies = SlurmBackend.status([first, second, third, first])
+    assert [reply["state"] for reply in replies] == ["running", "queued", "running", "running"]
+    assert queries == [
+        ({("1", name("1")), ("2", name("2"))}, "a"),
+        ({("1", name("1"))}, "b"),
+    ]
 

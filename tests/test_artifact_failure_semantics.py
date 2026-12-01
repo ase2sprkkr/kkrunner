@@ -1,5 +1,7 @@
 """Execution outcome and file availability are independent persisted facts."""
 
+from tests._helpers import execution_configuration
+
 from ._helpers import use_test_native
 
 from unittest.mock import AsyncMock, Mock
@@ -45,9 +47,9 @@ def _record(tmp_path, *, local=False):
 ])
 def test_backend_outcome_and_transfer_availability_are_independent(tmp_path, state, code, phase):
     manager, record = _record(tmp_path)
-    failed_files = record.files.publish_results(availability={
+    failed_files = record.files.with_outputs(record.files.outputs.publish_results(availability={
         str(tmp_path / "run.out"): ("failed", "SFTP connection lost"),
-    })
+    }))
     record = save_snapshot(record, files=failed_files)
     saved = manager.complete(
         record, ExecutionStatus(state, return_code=code, failure_phase=phase, message="native outcome"),
@@ -60,8 +62,8 @@ def test_backend_outcome_and_transfer_availability_are_independent(tmp_path, sta
     assert saved.file_state is RunFileState.FAILED
     assert saved.file_failure_phase is FailurePhase.DISCOVERY
     assert saved.file_message == "SFTP connection lost"
-    assert saved.files.availability_state == FileAvailabilityState.FAILED
-    assert saved.files.captured_at is None
+    assert saved.files.outputs.availability_state == FileAvailabilityState.FAILED
+    assert saved.files.outputs.captured_at is None
 
 
 def test_successful_run_captures_available_files(tmp_path):
@@ -70,8 +72,8 @@ def test_successful_run_captures_available_files(tmp_path):
     saved = manager.complete(record, ExecutionStatus(RunState.FINISHED, return_code=0))
     assert saved.state is RunState.FINISHED
     assert saved.return_code == 0
-    assert saved.files.availability_state == FileAvailabilityState.AVAILABLE.value
-    assert saved.files.captured_at is not None
+    assert saved.files.outputs.availability_state == FileAvailabilityState.AVAILABLE.value
+    assert saved.files.outputs.captured_at is not None
     assert len(saved.files.outputs.versions_by_path()) == 1
 
 
@@ -107,10 +109,10 @@ def test_retry_failed_download_preserves_backend_then_captures_clean_snapshot(tm
     output = tmp_path / "run.out"
     output.write_bytes(b"partial")
     initial = save_snapshot(
-        initial, state=RunState.FINISHED, file_state=RunFileState.COLLECTING, files=initial.files.freeze_outputs(),
+        initial, state=RunState.FINISHED, file_state=RunFileState.COLLECTING, files=initial.files.with_outputs(initial.files.outputs.freeze()),
         execution=initial.execution.submitted("existing-backend")
     )
-    failed_files = initial.files.publish_results(availability={str(output): ("failed", "interrupted transfer")})
+    failed_files = initial.files.with_outputs(initial.files.outputs.publish_results(availability={str(output): ("failed", "interrupted transfer")}))
     failed = save_snapshot(
         initial,
         state=RunState.FINISHED,
@@ -137,13 +139,13 @@ def test_retry_failed_download_preserves_backend_then_captures_clean_snapshot(tm
             manager.collect_files(resumed)
         output.write_bytes(b"complete")
         from kkrunner.files.availability import snapshot_result_files
-        return snapshot_result_files(resumed.files.publish_results(availability={str(output): ("available", None)})), None
+        return snapshot_result_files(resumed.files.with_outputs(resumed.files.outputs.publish_results(availability={str(output): ("available", None)}))), None
 
     monkeypatch.setattr(file_session_module, "collect_results", collect)
     complete = manager.collect_files(initial.id)
     assert complete.state is RunState.FINISHED
-    assert complete.files.first_failed_file is None
-    assert complete.files.captured_at is not None
+    assert complete.files.outputs.first_failed_file is None
+    assert complete.files.outputs.captured_at is not None
     assert len(complete.files.outputs.versions_by_path()) == 1
     assert all(version.is_current() for version in complete.files.outputs.versions_by_path().values())
 
@@ -165,7 +167,7 @@ def test_collect_files_retains_previously_available_artifacts(tmp_path, monkeypa
         processing_required=True,
     ))
     record = save_snapshot(
-        record, state=RunState.FINISHED, file_state=RunFileState.COLLECTING, files=record.files.freeze_outputs(),
+        record, state=RunState.FINISHED, file_state=RunFileState.COLLECTING, files=record.files.with_outputs(record.files.outputs.freeze()),
         execution=record.execution.submitted("existing-backend")
     )
     save_snapshot(
@@ -180,12 +182,12 @@ def test_collect_files_retains_previously_available_artifacts(tmp_path, monkeypa
         retried = manager.store.get(record.id)
         assert manifest == retried.files
         assert retried.files.outputs.stdout.availability_state == "available"
-        assert retried.files.outputs[0].availability_state == "pending"
-        assert retried.files.outputs[0].availability_message is None
+        assert retried.files.outputs.entries[0].availability_state == "pending"
+        assert retried.files.outputs.entries[0].availability_message is None
         output.write_text("already available")
         other.write_text("retrieved")
         from kkrunner.files.availability import snapshot_result_files
-        return snapshot_result_files(retried.files.publish_results(availability={str(other): ("available", None)})), None
+        return snapshot_result_files(retried.files.with_outputs(retried.files.outputs.publish_results(availability={str(other): ("available", None)}))), None
 
     monkeypatch.setattr(file_session_module, "collect_results", collect)
     assert manager.collect_files(record.id).file_state == RunFileState.READY
@@ -198,10 +200,9 @@ def test_collect_files_retains_previously_available_artifacts(tmp_path, monkeypa
 ])
 def test_refresh_captures_local_diagnostics(tmp_path, monkeypatch, state, code, phase):
     from kkrunner.backends import SupervisedBackend
-    from kkrunner.client import ExecutionClient
 
     manager = RunManager(RunStore(tmp_path / "runs"))
-    client = ExecutionClient(SupervisedBackend)
+    client = execution_configuration(SupervisedBackend)
     use_test_native(monkeypatch, client)
     path = tmp_path / "run.out"
     path.write_text("diagnostic")
@@ -219,7 +220,7 @@ def test_refresh_captures_local_diagnostics(tmp_path, monkeypatch, state, code, 
     assert saved.state is state
     assert saved.failure_phase is phase
     assert saved.return_code == code
-    assert saved.files.captured_at is not None
+    assert saved.files.outputs.captured_at is not None
     assert len(saved.files.outputs.versions_by_path()) == 1
 
 
@@ -244,18 +245,18 @@ def test_diagnostic_capture_error_preserves_native_outcome(tmp_path, monkeypatch
     assert saved.return_code == code
     assert saved.failure_phase is phase
     assert saved.message == "native outcome"
-    assert saved.files.captured_at is None
+    assert saved.files.outputs.captured_at is None
     assert saved.files.outputs.stdout.availability_state == "available"
 
 
 @pytest.mark.parametrize("operation", ("update", "refresh"))
 def test_failed_launch_is_terminal_without_result_collection(tmp_path, monkeypatch, operation):
     from kkrunner.backends import SupervisedBackend
-    from kkrunner.client import ExecutionClient, SshTarget
+    from kkrunner.client import SshTarget
     from kkrunner.execution import ExecutionStatus
 
     manager = RunManager(RunStore(tmp_path / "runs"))
-    client = ExecutionClient(SupervisedBackend, target=SshTarget("cluster"))
+    client = execution_configuration(SupervisedBackend, target=SshTarget("cluster"))
     use_test_native(monkeypatch, client)
     output = tmp_path / "stale.out"
     output.write_text("old output")
@@ -268,8 +269,8 @@ def test_failed_launch_is_terminal_without_result_collection(tmp_path, monkeypat
                                 execution=record.execution.submitted("launch-failed"))
     status = ExecutionStatus(RunState.FAILED, return_code=127, failure_phase=FailurePhase.LAUNCH,
                        message="Executable not found")
-    monkeypatch.setattr(client, "status", Mock(side_effect=lambda *args: (status,)))
-    monkeypatch.setattr(client, "acknowledge", Mock(side_effect=lambda *args: None))
+    monkeypatch.setattr(client, "status", Mock(side_effect=lambda *args: (status,)), raising=False)
+    monkeypatch.setattr(client, "acknowledge", Mock(side_effect=lambda *args: None), raising=False)
     monkeypatch.setattr(file_session_module, "discover_results",
                         lambda *args: pytest.fail("No execution files to discover"))
     monkeypatch.setattr(file_session_module, "collect_results",
@@ -278,7 +279,7 @@ def test_failed_launch_is_terminal_without_result_collection(tmp_path, monkeypat
     assert saved.state == RunState.FAILED
     assert saved.failure_phase == FailurePhase.LAUNCH
     assert saved.files.outputs.stdout.availability_state == "skipped"
-    assert saved.files.captured_at is None
+    assert saved.files.outputs.captured_at is None
     assert not saved.files.outputs.versions_by_path()
     assert output.read_text() == "old output"
     output.unlink()

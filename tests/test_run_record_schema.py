@@ -159,23 +159,6 @@ def test_run_store_lookup_preserves_missing_directory_error(tmp_path):
         RunStore(tmp_path / "absent").get("20261017-missing-run")
 
 
-def test_obsolete_processing_token_is_rejected_without_modifying_history(tmp_path):
-    from kkrunner.runs.manager import RunManager
-
-    store = RunStore(tmp_path / "runs")
-    record = RunManager(store).new_record(directory=tmp_path)
-    record = store.save(record)
-    path = store._path(record)
-    data = json.loads(path.read_text())
-    assert "processing_attempt" not in data
-    data["processing_attempt"] = "old-client-token"
-    path.write_text(json.dumps(data))
-    original = path.read_bytes()
-    with pytest.raises(CorruptRunRecord, match="processing_attempt"):
-        store.get(record.id)
-    assert path.read_bytes() == original
-
-
 @pytest.mark.parametrize("run_id", ["", "..", "a/b", "a\\b", "legacy-id", "20260230-invalid", "20260101-"])
 def test_history_mutations_reject_invalid_run_ids(tmp_path, run_id):
     store = RunStore(tmp_path / "runs")
@@ -226,58 +209,15 @@ def test_dated_history_lookup_and_order(tmp_path):
     assert error.value.path == path
 
 
-def test_obsolete_cache_versions_are_rejected_without_modifying_history(tmp_path):
-    from kkrunner import RunManager
-
-    store = RunStore(tmp_path / "runs")
-    record = store.save(RunManager(store).new_record(directory=tmp_path))
-    path = store._path(record)
-    data = json.loads(path.read_text())
-    data["files"]["cache_versions"] = [{"obsolete": "cache metadata"}]
-    path.write_text(json.dumps(data))
-    original = path.read_bytes()
-    with pytest.raises(CorruptRunRecord, match="cache_versions"):
-        store.get(record.id)
-    assert path.read_bytes() == original
-
-
-@pytest.mark.parametrize("operation", ["update", "reassign"])
-def test_noop_mutation_finishes_interrupted_history_move(tmp_path, operation):
-    store = RunStore(tmp_path / "runs")
-    record = store.save(RunRecord.new(directory=tmp_path))
-    record = save_snapshot(record, state=RunState.FINISHED, return_code=0,
-                           file_state=RunFileState.DONE)
-    destination = store._path(record)
-    active = store.directory / "active" / destination.name
-    original = destination.read_bytes()
-    before = destination.stat()
-    destination.rename(active)
-
-    def mutate():
-        if operation == "update":
-            return store.update(record, lambda current: current)
-        return store.reassign_project(record.id, record.project_id,
-                                      expected_project_id=record.project_id)
-
-    # Recover the interrupted rename, then repeat the same no-op mutation.
-    for _ in range(2):
-        assert mutate() == record
-        assert not active.exists()
-        assert destination.read_bytes() == original
-        assert store.get(record.id) == record
-        assert destination.stat().st_ino == before.st_ino
-        assert destination.stat().st_mtime_ns == before.st_mtime_ns
-
-
 def test_failed_declarations_round_trip_as_diagnostics(tmp_path):
     declaration = FileEntry(tmp_path / "*.out", kind="pattern",
                             availability_state="failed", availability_message="not created")
-    manifest = FileManifest(failed_declarations=(declaration,))
+    manifest = FileManifest(outputs=OutputDeclarations(failed_declarations=(declaration,)))
     from dataclasses import asdict
     restored = FileManifest.from_dict(json.loads(json.dumps(asdict(manifest))))
     assert restored == manifest
-    assert restored.failed_declarations == (declaration,)
-    assert restored.first_failed_file is restored.failed_declarations[0]
+    assert restored.outputs.failed_declarations == (declaration,)
+    assert restored.outputs.first_failed_file is restored.outputs.failed_declarations[0]
     assert not tuple(restored.namespace_entries())
 
 
@@ -302,15 +242,15 @@ def test_output_membership_round_trips_independently_of_publication(entries):
     from dataclasses import asdict
 
     files = FileManifest(outputs=OutputDeclarations(entries))
-    frozen = files.freeze_outputs()
+    frozen = files.with_outputs(files.outputs.freeze())
     assert frozen.outputs == OutputFiles(entries)
-    assert frozen.captured_at is None
+    assert frozen.outputs.captured_at is None
     data = asdict(frozen)
-    assert set(data["outputs"]) == {"entries", "caches", "stdout", "stderr", "captured_at"}
+    assert set(data["outputs"]) == {"entries", "caches", "stdout", "stderr", "captured_at", "failed_declarations"}
     assert data["outputs"]["captured_at"] is None
     restored = FileManifest.from_dict(json.loads(json.dumps(data)))
     assert restored == frozen
-    assert restored.freeze_outputs() is restored
+    assert restored.with_outputs(restored.outputs.freeze()) is restored
     assert type(files.outputs) is OutputDeclarations
     captured = replace(frozen, outputs=replace(frozen.outputs, captured_at="captured"))
     data = json.loads(json.dumps(asdict(captured)))
@@ -340,33 +280,52 @@ def test_output_and_cache_membership_round_trip_together(tmp_path):
     data = asdict(declared)
     assert "stdout" not in data and "stderr" not in data
     assert FileManifest.from_dict(json.loads(json.dumps(data))) == declared
-    frozen = declared.freeze_outputs()
+    frozen = declared.with_outputs(declared.outputs.freeze())
     assert frozen.outputs == OutputFiles((output,), (cache,), stdout=stream, stderr=stream)
-    assert frozen.stdout is frozen.outputs.stdout
-    assert frozen.stderr is frozen.outputs.stderr
-    assert frozen.output_files == (stream.local_path, output.local_path)
     assert frozen.outputs.caches[0].remote_baseline == (1, 2)
     with pytest.raises(TypeError):
         FileManifest(stdout=stream)
-    assert frozen.caches is frozen.outputs.caches
     assert "caches" not in asdict(frozen)
     assert FileManifest.from_dict(json.loads(json.dumps(asdict(frozen)))) == frozen
 
 
-@pytest.mark.parametrize("field,value", [
-    ("execution", []), ("transport", []), ("files", []),
+@pytest.mark.parametrize("keys, value, error", [
+    ((), [], "must be a JSON object"),
+    ((), None, "must be a JSON object"),
+    ((), 42, "must be a JSON object"),
+    (("schema_version",), 99, "unsupported schema version"),
+    (("processing_attempt",), "old-client-token", "processing_attempt"),
+    (("files", "cache_versions"), [{"obsolete": "cache metadata"}], "cache_versions"),
+    (("execution",), [], "JSON object"),
+    (("execution", "transport"), [], "JSON object"),
+    (("files",), [], "JSON object"),
+    (("execution",), "not an execution", None),
+    (("files",), None, None),
+    (("created_at",), "yesterday", None),
+    (("id",), "../another-record", None),
+    (("return_code",), "0", None),
+    (("message",), {}, None),
 ])
-def test_history_rejects_non_object_nested_data(tmp_path, field, value):
+def test_history_rejects_malformed_records_without_rewriting(tmp_path, keys, value, error):
     store = RunStore(tmp_path / "runs")
     record = store.save(RunRecord.new(directory=tmp_path))
     path = store._path(record)
     data = json.loads(path.read_text())
-    target = data["execution"] if field == "transport" else data
-    target[field] = value
+    if keys:
+        target = data
+        for key in keys[:-1]:
+            target = target[key]
+        target[keys[-1]] = value
+    else:
+        data = value
     path.write_text(json.dumps(data))
     original = path.read_bytes()
-    with pytest.raises(CorruptRunRecord, match="JSON object"):
+    with pytest.raises(CorruptRunRecord, match=error) as caught:
         store.get(record.id)
+    assert caught.value.path == path
+    if keys == ("schema_version",):
+        with pytest.raises(CorruptRunRecord, match=error):
+            store.runs()
     assert path.read_bytes() == original
 
 

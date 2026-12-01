@@ -1,3 +1,5 @@
+from tests._helpers import execution_configuration, configured_run
+
 from kkrunner import FilePlan
 from ._helpers import use_test_native
 
@@ -16,7 +18,7 @@ from kkrunner.execution import ExecutionStatus
 from kkrunner import ExecutionOutcome, RunState, RunStore
 from kkrunner.backends import SupervisedBackend
 from kkrunner.execution import ExecutionStatus
-from kkrunner.client import ExecutionClient
+
 from kkrunner import ExecutionSpec
 from kkrunner.runs.manager import RunManager
 
@@ -66,20 +68,20 @@ class _RawRunner:
         self._done.set()
 
     @live_cancel
-    async def cancel(self, backend_id, *, detached):
+    async def cancel(self, record):
         self.state = RunState.CANCELLED
         self._done.set()
-        return self.status(backend_id)
+        return self.status(record.execution.backend_id)
 
-class _Executor(ExecutionClient):
+class _Executor:
     def __init__(self):
-        super().__init__(SupervisedBackend)
+        self.__dict__.update(vars(execution_configuration(SupervisedBackend)))
         self.runners = []
         self.status_calls = []
         self.on_submit = None
 
     def create_run(self, spec, **kwargs):
-        run = super().create_run(spec, **kwargs)
+        run = configured_run(self, spec, **kwargs)
         runner = _RawRunner(on_submit=self.on_submit)
         runner.spec = spec
         self.runners.append(runner)
@@ -178,7 +180,7 @@ def test_cancelled_run_collects_without_postprocessing(tmp_path):
     assert stored.processing_required
     assert stored.state == RunState.CANCELLED
     assert stored.file_state == RunFileState.DONE
-    assert stored.files.captured_at is not None
+    assert stored.files.outputs.captured_at is not None
 
 
 @pytest.mark.parametrize("file_state", [
@@ -248,7 +250,7 @@ def test_duplicate_submission_is_blocked_by_persisted_namespace(tmp_path):
 @pytest.mark.parametrize("error", [OSError("unreachable"), CalledProcessError(255, ["ssh"])])
 def test_refresh_preserves_successful_statuses_when_one_query_fails(tmp_path, monkeypatch, error):
     manager = _manager(tmp_path)
-    client = ExecutionClient("psij")
+    client = execution_configuration("psij")
     use_test_native(monkeypatch, client)
     records = []
     for identity in ("first", "unreachable", "last"):
@@ -276,7 +278,7 @@ def test_refresh_preserves_successful_statuses_when_one_query_fails(tmp_path, mo
 
 def test_failed_status_query_does_not_replace_a_newer_observation(tmp_path, monkeypatch):
     manager = _manager(tmp_path)
-    client = ExecutionClient(SupervisedBackend)
+    client = execution_configuration(SupervisedBackend)
     use_test_native(monkeypatch, client)
     record = manager.store.save(manager.new_record(
         directory=tmp_path, target=client.target, backend=client.backend,
@@ -558,7 +560,7 @@ def test_running_refresh_queries_and_commits_on_caller_thread(tmp_path, monkeypa
 
     target = SshTarget("cluster") if remote else LocalTarget()
     manager = RunManager(MemoryRunStore())
-    client = ExecutionClient(SupervisedBackend, target=target)
+    client = execution_configuration(SupervisedBackend, target=target)
     use_test_native(monkeypatch, client)
     record = manager.store.save(manager.new_record(
         directory=tmp_path, target=target, backend=client.backend,
@@ -631,7 +633,7 @@ def test_refresh_resolves_unavailable_native_configuration(
 
 @pytest.mark.parametrize("memory", [False, True])
 @pytest.mark.parametrize("phase", [RunFileState.READY, RunFileState.POSTPROCESSING])
-@pytest.mark.parametrize("operation", ["refresh", "complete", "collect"])
+@pytest.mark.parametrize("operation", ["refresh", "refresh_confirmed", "complete", "collect"])
 def test_settles_cancelled_processing_only_after_owner_releases(
     tmp_path, monkeypatch, memory, phase, operation,
 ):
@@ -653,7 +655,7 @@ def test_settles_cancelled_processing_only_after_owner_releases(
 
     monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", unexpected)
     monkeypatch.setattr("kkrunner.runs.processing.collect_result_files", unexpected)
-    monkeypatch.setattr("kkrunner.runs.processing.processing_claim_fields", unexpected)
+    monkeypatch.setattr("kkrunner.runs.processing.verify_processing_files", unexpected)
     monkeypatch.setattr("kkrunner.runs.files.acknowledge_receipts", unexpected)
 
     def settle():
@@ -661,12 +663,28 @@ def test_settles_cancelled_processing_only_after_owner_releases(
             return manager.complete(cancelled, ExecutionStatus(RunState.CANCELLED))
         if operation == "collect":
             return manager.collect_files(cancelled)
-        return manager.refresh((ready,))[0]
+        if operation == "refresh":
+            return manager.refresh((ready,))[0]
+        # An already confirmed pending completion is resolved in the
+        # ownership scope, not also by the preliminary refresh pass.
+        reads = []
+        get = store.get
+
+        def read(run_id):
+            reads.append(run_id)
+            return get(run_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "get", read)
+            settled, duplicate = manager.refresh((cancelled, cancelled))
+        assert settled is duplicate
+        assert reads == [record.id]
+        return settled
 
     owner = store.observation_lock(cancelled)
     assert owner.acquire(blocking=False)
     try:
-        if operation == "refresh":
+        if operation.startswith("refresh"):
             assert settle() == cancelled
         else:
             with pytest.raises(RuntimeError, match="live client"):
@@ -713,10 +731,10 @@ def test_refresh_settles_cancellation_observed_after_concurrent_capture(tmp_path
     def unexpected(*args, **kwargs):
         pytest.fail("Captured cancellation needs no collection, processing or receipt retry")
 
-    monkeypatch.setattr(client, "status", status)
-    monkeypatch.setattr(client, "acknowledge", unexpected)
+    monkeypatch.setattr(client, "status", status, raising=False)
+    monkeypatch.setattr(client, "acknowledge", unexpected, raising=False)
     monkeypatch.setattr("kkrunner.runs.processing.collect_result_files", unexpected)
-    monkeypatch.setattr("kkrunner.runs.processing.processing_claim_fields", unexpected)
+    monkeypatch.setattr("kkrunner.runs.processing.verify_processing_files", unexpected)
     settled, = manager.refresh((stale,))
     assert len(calls) == 1
     assert settled.state == RunState.CANCELLED
@@ -725,3 +743,43 @@ def test_refresh_settles_cancellation_observed_after_concurrent_capture(tmp_path
     assert not settled.is_active
     assert manager.store.get(stale.id) == settled
 
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("phase", [RunFileState.WAITING, RunFileState.DISCOVERING, RunFileState.DONE])
+def test_refresh_needs_native_publication_not_return_code(tmp_path, monkeypatch, tracked, phase):
+    from kkrunner.backends import DirectBackend
+    from kkrunner.runs.records import RunRecord
+    from kkrunner.runs.run import Run
+
+    client = execution_configuration(DirectBackend)
+    manager = _manager(tmp_path) if tracked else None
+    record = RunRecord.new(
+        directory=tmp_path, target=client.target, backend=client.backend,
+        store=manager.store if tracked else None,
+    )
+    if tracked:
+        record = manager.store.save(record)
+    record = record.update_native(ExecutionStatus(RunState.RUNNING), backend_id="native")
+    record = record.update_files(file_state=RunFileState.WAITING)
+    record = record.update_native(ExecutionStatus(
+        RunState.FINISHED, output_pending=phase == RunFileState.WAITING,
+    ))
+    if phase == RunFileState.DONE:
+        record = record.update_files(files=capture_result_files(record.files), file_state=phase)
+    assert record.file_state == phase
+    assert record.return_code is None
+
+    queries = []
+
+    def query(self, operation, identities):
+        assert operation.method == "status"
+        queries.append(identities)
+        return [{"state": "finished", "return_code": 0}]
+
+    monkeypatch.setattr(type(client.target), "call", query)
+    run = Run(record=record, manager=manager)
+    assert run.refresh() == RunState.FINISHED
+    pending = phase == RunFileState.WAITING
+    assert queries == ([["native"]] if pending else [])
+    assert run.return_code == (0 if pending else None)

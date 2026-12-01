@@ -1,3 +1,5 @@
+from tests._helpers import execution_configuration, configured_run
+
 import kkrunner.client.file_session as file_session_module
 from kkrunner.files import InputFiles, OutputDeclarations
 from kkrunner import FilePlan
@@ -17,7 +19,7 @@ from kkrunner import RunFileState
 from kkrunner.files.manifest import FileSyncPolicy
 from kkrunner.files.queries import query_files as _query_files
 from kkrunner.backends import SupervisedBackend
-from kkrunner.client import ExecutionClient, SshTarget, LocalTarget
+from kkrunner.client import SshTarget, LocalTarget
 from kkrunner.files import FileMapping
 from kkrunner.runs.base import ExecutionSpec, FailurePhase, RunState, SubmissionNotStarted
 from kkrunner.runs.run import Run
@@ -72,12 +74,12 @@ def _processed_run(executor, spec):
                  else Path(outcome.error_file).read_bytes())
         return SimpleNamespace(return_code=outcome.return_code, output=output, error=error)
 
-    return executor.create_run(spec, tracked=False, process_result=process)
+    return configured_run(executor, spec, tracked=False, process_result=process)
 
 
 def _executor(target=None, **kwargs):
     backend = kwargs.pop("backend", SupervisedBackend)
-    return ExecutionClient(backend, target=target or _OperationLoopbackTransport(), **kwargs)
+    return execution_configuration(backend, target=target or _OperationLoopbackTransport(), **kwargs)
 
 
 def _launch(local_root, remote_root, *, input_files=FileSyncPolicy.CHANGED, output_files=FileSyncPolicy.CHANGED):
@@ -439,7 +441,7 @@ def test_remote_output_file_policies(tmp_path, policy, case, local_value, genera
         "available" if generated_value is not None
         and (download or local_value == generated_value) else "skipped"
     )
-    entry = next(x for x in runner.files.outputs if x.local_path == str(artifact))
+    entry = next(x for x in runner.files.outputs.entries if x.local_path == str(artifact))
     assert entry.availability_state == state
 
 
@@ -463,7 +465,7 @@ def test_remote_executor_does_not_reuse_stale_output(tmp_path, policy):
         runner.run()
     assert not remote_artifact.exists()
     assert artifact.read_text() == "old local result"
-    entry = next(x for x in runner.files.outputs if x.local_path == str(artifact))
+    entry = next(x for x in runner.files.outputs.entries if x.local_path == str(artifact))
     assert entry.availability_state == "failed"
 
 
@@ -509,7 +511,7 @@ def test_remote_directory_output_policies(tmp_path, policy, local_value, generat
     else:
         assert (local / "value.dat").read_text() == expected
     assert ((remote / "value.dat", local / "value.dat") in transfer_log.downloads) == transfer
-    entry = next(x for x in runner.files.outputs if x.local_path == str(local))
+    entry = next(x for x in runner.files.outputs.entries if x.local_path == str(local))
     assert entry.availability_state == state
 
 
@@ -641,7 +643,7 @@ def test_remote_none_stream_files_are_live_only(tmp_path):
     ),
     )
     observed = []
-    runner = executor.create_run(spec, tracked=False)
+    runner = configured_run(executor, spec, tracked=False)
     runner.add_output_listener(lambda text, kind: observed.append((kind, text)))
     outcome = runner.run()
     assert runner.state == RunState.FINISHED
@@ -714,7 +716,7 @@ def test_remote_preparation_failure_has_one_classification(tmp_path, preflight):
     ),
     )
     client = _executor()
-    runner = client.create_run(spec, tracked=False)
+    runner = configured_run(client, spec, tracked=False)
     if preflight:
         staging_directory, session = mapped_file_session(client, spec.file_plan)
         with pytest.raises(SubmissionNotStarted, match="Local input file"):
@@ -748,8 +750,8 @@ def test_remote_submit_failure_is_not_misclassified_as_failed_preparation(tmp_pa
     ),
     )
     target = _OperationLoopbackTransport()
-    executor = ExecutionClient(SupervisedBackend, target=target)
-    runner = executor.create_run(spec, tracked=False)
+    executor = execution_configuration(SupervisedBackend, target=target)
+    runner = configured_run(executor, spec, tracked=False)
     failure = OSError("backend submission uncertain")
     calls = []
 
@@ -1040,7 +1042,7 @@ def test_always_output_sync_reuses_published_identity(tmp_path, monkeypatch, rew
         with pytest.raises(OSError, match="Published output changed before capture"):
             discover_and_collect(session, status)
         assert hashes == ["exact.dat"]
-        assert session.files.captured_at is None
+        assert session.files.outputs.captured_at is None
         return
     files = discover_and_collect(session, status)
     assert not hashes
@@ -1094,7 +1096,7 @@ def test_retained_output_versions_reuse_only_unchanged_fingerprints(tmp_path, mo
     if rewrite:
         with pytest.raises(OSError, match="Published output changed before capture"):
             discover_and_collect(session, status)
-        assert session.files.captured_at is None
+        assert session.files.outputs.captured_at is None
         assert sorted(hashes) == sorted((*names, "exact.dat"))
         return
     files = discover_and_collect(session, status)
@@ -1471,7 +1473,7 @@ def test_missing_output_policy_preserves_copy_appearing_during_discovery(tmp_pat
     assert observed == ([first, True] if len(copy) == len("remote") else [first])
     assert artifact.read_text() == copy
     assert all(destination != artifact for _, destination in transfer_log.downloads)
-    entry = next(entry for entry in runner.files.outputs if entry.local_path == str(artifact))
+    entry = next(entry for entry in runner.files.outputs.entries if entry.local_path == str(artifact))
     assert entry.availability_state == "skipped"
 
 
@@ -1792,12 +1794,12 @@ def test_exact_mapped_result_download_respects_source_root(tmp_path, inside):
     if inside:
         result = discover_and_collect(session, status, sync=False)
         assert destination.read_bytes() == b"payload"
-        assert result.outputs[0].availability_state == "available"
+        assert result.outputs.entries[0].availability_state == "available"
     else:
         with pytest.raises(ValueError):
             discover_and_collect(session, status, sync=False)
         assert not destination.exists()
-        assert session.files.outputs[0].availability_state == "failed"
+        assert session.files.outputs.entries[0].availability_state == "failed"
     assert source.read_bytes() == b"payload"
 
 
@@ -1823,13 +1825,13 @@ def test_mapped_directory_download_respects_source_root(tmp_path, inside):
     if inside:
         result = discover_and_collect(session, status, sync=False)
         assert (destination / "data").read_bytes() == b"payload"
-        assert result.outputs[0].availability_state == "available"
+        assert result.outputs.entries[0].availability_state == "available"
     else:
         with pytest.raises(ValueError):
             discover_and_collect(session, status, sync=False)
         assert not destination.exists()
         assert not session.files.outputs.entries
-        failed, = session.files.failed_declarations
+        failed, = session.files.outputs.failed_declarations
         assert failed.local_path == str(destination)
         assert failed.availability_state == "failed"
 
@@ -1996,11 +1998,11 @@ def test_output_directory_members_have_individual_versions(tmp_path, remote_run,
     assert (local / "tree" / "extra").read_bytes() == b"preserve"
     if remote_run:
         assert transfer_log.downloads == [(remote / "tree" / "changed", local / "tree" / "changed")]
-    assert result.state is FileState.CURRENT
+    assert result.outputs.state is FileState.CURRENT
     (local / "tree" / "new").write_bytes(b"unrelated")
-    assert result.state is FileState.CURRENT
+    assert result.outputs.state is FileState.CURRENT
     (local / "tree" / "changed").write_bytes(b"overwritten")
-    assert result.state is FileState.OVERWRITTEN
+    assert result.outputs.state is FileState.OVERWRITTEN
 
 
 @pytest.mark.parametrize("policy", (FileSyncPolicy.MISSING, FileSyncPolicy.NEVER))

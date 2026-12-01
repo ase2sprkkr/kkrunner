@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from itertools import chain
 from pathlib import Path, PurePosixPath
@@ -88,35 +88,6 @@ class FileEntry:
         return self.local_path, self.is_pattern()
 
 
-    def discovered_member(self, path, kind, *, remote=False, map_other=None):
-        """Map one discovered member, retaining literal names and declaration semantics.
-
-        Directory members follow their declaration's two roots, even if the
-        directory has a different recorded name on the other filesystem.
-        Wildcard members follow the workspace mapping. Local-only discovery
-        has no opposite-side mapping.
-        """
-        import os
-        from pathlib import Path, PurePosixPath
-
-        path = os.fspath(path)
-        root = self.remote_path if remote else self.local_path
-        if self.kind == "tree":
-            path_type = PurePosixPath if remote else Path
-            relative = path_type(path).relative_to(root)
-            if ".." in relative.parts:
-                raise ValueError(f"Directory member outside declaration: {path}")
-            if map_other is not None:
-                other_root = self.local_path if remote else self.remote_path
-                other_type = Path if remote else PurePosixPath
-                other = os.fspath(other_type(other_root).joinpath(*relative.parts))
-            else:
-                other = None
-        else:
-            other = map_other(path) if map_other is not None else None
-        local, target = (other, path) if remote else (path, other)
-        return replace(self, local_path=local, remote_path=target,
-                       kind=kind, remote_baseline=None)
 
 
 class FileSyncPolicy(str, Enum):
@@ -272,8 +243,16 @@ class OutputDeclarations:
     caches: tuple[FileEntry, ...] = ()
     stdout: Optional[FileEntry] = None
     stderr: Optional[FileEntry] = None
+    failed_declarations: tuple[FileEntry, ...] = field(default=(), kw_only=True)
+    captured_at = None
 
     def __post_init__(self):
+        if type(self.failed_declarations) is not tuple:
+            raise TypeError("OutputDeclarations.failed_declarations must be a tuple")
+        if any(entry.kind not in ("pattern", "tree")
+               or entry.availability_state != "failed" or not entry.collect
+               for entry in self.failed_declarations):
+            raise ValueError("Failed declarations require failed collectable expansions")
         if type(self.entries) is not tuple or type(self.caches) is not tuple:
             raise TypeError("Output collections must be tuples")
         for name in ("stdout", "stderr"):
@@ -309,14 +288,159 @@ class OutputDeclarations:
         return {entry.local_path: entry.version for entry in self.collected()
                 if entry.version is not None}
 
-    def __iter__(self):
-        return iter(self.entries)
+    def freeze(self):
+        """Freeze concrete membership without observing the filesystem again."""
+        if isinstance(self, OutputFiles):
+            return self
+        return OutputFiles(self.entries, self.caches, stdout=self.stdout, stderr=self.stderr,
+                           failed_declarations=self.failed_declarations)
 
-    def __len__(self):
-        return len(self.entries)
+    @property
+    def first_failed_file(self):
+        return next((entry for _, entries in self.result_groups() for entry in entries
+                     if entry.availability_state == "failed"),
+                    self.failed_declarations[0] if self.failed_declarations else None)
 
-    def __getitem__(self, index):
-        return self.entries[index]
+    @property
+    def availability_state(self):
+        """Derived summary for callers; never stored independently."""
+        if self.failed_declarations:
+            return "failed"
+        statuses = {entry.availability_state
+                    for _, entries in self.result_groups() for entry in entries}
+        if not statuses and self.captured_at is not None:
+            return "skipped"
+        if "failed" in statuses:
+            return "failed"
+        if not statuses or None in statuses or "pending" in statuses:
+            return "pending"
+        if statuses == {"skipped"}:
+            return "skipped"
+        return "available"
+
+    @property
+    def availability_message(self):
+        failed = self.first_failed_file
+        return None if failed is None else failed.availability_message
+
+    def settle_pending_files(self, message=None):
+        """Skip unresolved files, or fail them with the supplied error message."""
+        state = "skipped" if message is None else "failed"
+        return self._map_results(
+            lambda item, role: replace(item, availability_state=state, availability_message=message)
+            if item.availability_state in (None, "pending") else item,
+            retire_failed=message is not None,
+        )
+
+    def retry_failed_files(self):
+        """Reopen failed transfers without retracting published files."""
+        return self._map_results(
+            lambda item, role: replace(item, availability_state="pending", availability_message=None)
+            if item.availability_state == "failed" else item,
+        )
+
+    def _map_results(self, transform, *, captured_at=None, retire_failed=False):
+        """Update results and their lifecycle facts in one reconstruction."""
+        diagnostics = [] if retire_failed and not isinstance(self, OutputFiles) else None
+
+        def mapped(entry, role):
+            if entry is None:
+                return None
+            if entry.collect and entry.local_path is not None:
+                entry = transform(entry, role)
+            if (diagnostics is not None and entry.collect and entry.kind in ("pattern", "tree")
+                    and entry.availability_state == "failed"):
+                diagnostics.append(entry)
+                if entry.remote_baseline is None:
+                    return None
+                # Preserve observed target roots for explicit cleanup.
+                return FileEntry(remote_path=entry.remote_path,
+                                 kind="directory" if entry.remote_baseline == ("directory",) else "file",
+                                 remote_baseline=entry.remote_baseline)
+            if captured_at is not None and role == "cache" and entry.remote_baseline is not None:
+                entry = replace(entry, remote_baseline=None)
+            return entry
+
+        def mapped_collection(entries, role):
+            transformed = []
+            changed = False
+            for entry in entries:
+                member = mapped(entry, role)
+                changed |= member is not entry
+                if member is not None:
+                    transformed.append(member)
+            return tuple(transformed) if changed else entries
+
+        stdout, stderr = mapped(self.stdout, "output"), mapped(self.stderr, "output")
+        entries = mapped_collection(self.entries, "output")
+        caches = mapped_collection(self.caches, "cache")
+        if (captured_at is None and not diagnostics and entries is self.entries
+                and caches is self.caches and stdout is self.stdout and stderr is self.stderr):
+            return self
+        changes = dict(entries=entries, caches=caches, stdout=stdout, stderr=stderr)
+        if captured_at is not None:
+            changes["captured_at"] = captured_at
+        return replace(self, **changes,
+                       failed_declarations=(*self.failed_declarations, *diagnostics)
+                       if diagnostics else self.failed_declarations)
+
+    def publish_results(self, *, availability=None, versions=None, captured_at=None):
+        """Publish concrete local result facts together.
+
+        Availability and version changes address exact paths. Only final
+        capture replaces the complete version set, removing unselected
+        identities and retiring all cache baselines in the same update.
+        Cache entries never acquire output content identities.
+        """
+        if captured_at is not None and (versions is None or not isinstance(self, OutputFiles)):
+            raise ValueError("Final capture requires materialized outputs and versions")
+        if not availability and not versions and captured_at is None:
+            return self
+        availability = availability or {}
+        versions = versions or {}
+        matched = set()
+
+        def publish(entry, role):
+            if entry.kind in ("pattern", "tree"):
+                return entry
+            state, message = availability.get(
+                entry.local_path, (entry.availability_state, entry.availability_message),
+            )
+            version = entry.version
+            if role == "output" and entry.kind == "file":
+                path = entry.local_path
+                if path in versions:
+                    version = versions[path]
+                    if version is not None:
+                        matched.add(path)
+                elif captured_at is not None:
+                    version = None
+            if (state, message) == (entry.availability_state, entry.availability_message) and version is entry.version:
+                return entry
+            return replace(entry, availability_state=state, availability_message=message, version=version)
+
+        outputs = self._map_results(publish, captured_at=captured_at)
+        if matched != versions.keys():
+            raise ValueError("An output version requires a concrete collected file")
+        return outputs
+
+    @property
+    def state(self):
+        if self.captured_at is None:
+            return FileState.CURRENT
+        directories = (entry.local_path for entry in self.collected()
+                       if entry.kind == "directory" and entry.availability_state == "available"
+                       and entry.local_path is not None)
+        state = FileState.CURRENT
+        for observed in chain(map(directory_state, directories),
+                              (version.state() for version in self.versions_by_path().values())):
+            if observed is FileState.OVERWRITTEN:
+                return observed
+            if observed is FileState.UNAVAILABLE or (
+                observed is FileState.MISSING and state is FileState.CURRENT
+            ):
+                state = observed
+        return state
 
 
 @dataclass(frozen=True)
@@ -343,8 +467,6 @@ class FileManifest:
     mapping: Optional[FileMapping] = None
     input_sync: str = FileSyncPolicy.CHANGED.value
     output_sync: str = FileSyncPolicy.CHANGED.value
-    # Terminal expansion diagnostics, never members of the collection plan.
-    failed_declarations: tuple[FileEntry, ...] = ()
     # Named roles select local paths; their metadata belongs to the collection.
     # A role may retain its requested path even when staging finds no member.
     input_path: Optional[str] = None
@@ -388,24 +510,30 @@ class FileManifest:
             return FileEntry(local_path=path, kind=kind, write=writable,
                              availability_state="pending" if result or stream else None)
 
-        primary = declared_entry(plan.input_file, literal=True)
-        if primary is not None and primary.optional:
-            raise ValueError(f"Primary input {primary.local_path} cannot be declared optional")
-
-        inputs = {}
-        for entry in (primary, *(declared_entry(value, required=True) for value in plan.input_files)):
+        inputs, named = {}, {}
+        for role, value in chain((("primary", plan.input_file),),
+                                 (("input", value) for value in plan.input_files),
+                                 (("stdin", plan.stdin),)):
+            entry = declared_entry(value, required=role == "input", literal=role != "input")
             if entry is None:
                 continue
+            if role == "primary" and entry.optional:
+                raise ValueError(f"Primary input {entry.local_path} cannot be declared optional")
             if not entry.collect:
                 raise ValueError("collect=False is only supported for output_files")
             key = entry._local_identity()
+            if role != "input":
+                named[role] = key
             previous = inputs.get(key)
             if previous is not None:
-                if previous.optional != entry.optional:
+                if role != "stdin" and previous.optional != entry.optional:
                     raise ValueError(f"Conflicting optionality for file {entry.local_path}: the same input cannot be both required and optional")
                 if previous.kind != entry.kind:
                     raise ValueError(f"Conflicting file kinds for input {entry.local_path}")
-                entry = replace(entry, write=previous.write or entry.write)
+            optional = entry.optional and role != "stdin"
+            write = entry.write or (previous is not None and previous.write)
+            if (optional, write) != (entry.optional, entry.write):
+                entry = replace(entry, optional=optional, write=write)
             inputs[key] = entry
 
         for value in (plan.output_file, plan.error_file):
@@ -414,52 +542,38 @@ class FileManifest:
         stdout = declared_entry(plan.output_file, stream=True)
         stderr = declared_entry(plan.error_file, stream=True)
         stream_keys = {entry._local_identity() for entry in (stdout, stderr) if entry is not None}
-
-        outputs = {}
-        for value in plan.output_files:
-            entry = declared_entry(value, required=True, result=True)
-            if entry is None:
-                continue
-            key = entry._local_identity()
-            if key in stream_keys:
-                if entry.kind == "file":
-                    continue
-                raise ValueError(f"Duplicate file declaration: output stream collision {entry.local_path}")
-            if key in outputs:
-                raise ValueError(f"Duplicate file declaration: output {entry.local_path}")
-            outputs[key] = entry
-
-        stdin = declared_entry(plan.stdin, literal=True)
-        if stdin is not None:
-            if not stdin.collect:
-                raise ValueError("collect=False is only supported for output_files")
-            key = stdin._local_identity()
-            previous = inputs.get(key)
-            if previous is not None and previous.kind != stdin.kind:
-                raise ValueError(f"Conflicting file kinds for input {stdin.local_path}")
-            inputs[key] = replace(stdin, optional=False, write=stdin.write or (previous is not None and previous.write))
-        read_keys = set(inputs)
-        write_keys = outputs.keys() | stream_keys
-        if read_keys & write_keys:
+        if inputs.keys() & stream_keys:
             raise ValueError("Duplicate file declaration: input/output collision")
 
-        caches = {}
-        for value in plan.cache_files:
-            entry = declared_entry(value, required=True, result=True)
-            if entry is None:
-                continue
-            if not entry.collect:
-                raise ValueError("collect=False is only supported for output_files")
-            key = entry._local_identity()
-            if key in caches or key in read_keys or key in write_keys:
-                raise ValueError(f"Duplicate file declaration: cache {entry.local_path}")
-            caches[key] = entry
+        outputs, caches = {}, {}
+        for role, values, members in (("output", plan.output_files, outputs),
+                                     ("cache", plan.cache_files, caches)):
+            for value in values:
+                entry = declared_entry(value, required=True, result=True)
+                if entry is None:
+                    continue
+                key = entry._local_identity()
+                if role == "output":
+                    if key in stream_keys:
+                        if entry.kind == "file":
+                            continue
+                        raise ValueError(f"Duplicate file declaration: output stream collision {entry.local_path}")
+                    if key in inputs:
+                        raise ValueError("Duplicate file declaration: input/output collision")
+                else:
+                    if not entry.collect:
+                        raise ValueError("collect=False is only supported for output_files")
+                    if key in inputs or key in stream_keys or key in outputs:
+                        raise ValueError(f"Duplicate file declaration: cache {entry.local_path}")
+                if key in members:
+                    raise ValueError(f"Duplicate file declaration: {role} {entry.local_path}")
+                members[key] = entry
         # Keep the named roles first, as in the staging order. A shared role
         # or auxiliary declaration addresses the same entry, not a second copy.
-        keys = dict.fromkeys((*[entry._local_identity() for entry in (primary, stdin) if entry is not None], *inputs))
+        keys = dict.fromkeys(chain(named.values(), inputs))
         return cls(
-            input_path=None if primary is None else primary.local_path,
-            stdin_path=None if stdin is None else stdin.local_path,
+            input_path=named.get("primary", (None, False))[0],
+            stdin_path=named.get("stdin", (None, False))[0],
             inputs=tuple(inputs[key] for key in keys),
             outputs=OutputDeclarations(tuple(outputs.values()), tuple(caches.values()),
                                        stdout=stdout, stderr=stderr),
@@ -492,15 +606,13 @@ class FileManifest:
         if "outputs" in fields:
             outputs = dict(fields["outputs"])
             output_type = OutputFiles if "captured_at" in outputs else OutputDeclarations
-            for name in ("entries", "caches"):
+            for name in ("entries", "caches", "failed_declarations"):
                 if name in outputs:
                     outputs[name] = entries(outputs[name])
             for name in ("stdout", "stderr"):
                 if outputs.get(name) is not None:
                     outputs[name] = entry(outputs[name])
             fields["outputs"] = output_type(**outputs)
-        if "failed_declarations" in fields:
-            fields["failed_declarations"] = entries(fields["failed_declarations"])
         if fields.get("mapping") is not None:
             fields["mapping"] = FileMapping(**fields["mapping"])
         return cls(**fields)
@@ -510,12 +622,6 @@ class FileManifest:
             raise TypeError("FileManifest.inputs must be a tuple or InputFiles")
         if not isinstance(self.outputs, OutputDeclarations):
             raise TypeError("FileManifest.outputs must be OutputDeclarations or OutputFiles")
-        if type(self.failed_declarations) is not tuple:
-            raise TypeError("FileManifest.failed_declarations must be a tuple")
-        if any(entry.kind not in ("pattern", "tree")
-               or entry.availability_state != "failed" or not entry.collect
-               for entry in self.failed_declarations):
-            raise ValueError("Failed declarations require failed collectable expansions")
         for name in ("input_path", "stdin_path"):
             path = getattr(self, name)
             if path is not None:
@@ -530,180 +636,9 @@ class FileManifest:
     def shared_filesystem(self):
         return self.mapping is not None and self.mapping.shared_filesystem
 
-    def output_excluded(self, path, *, remote=False):
-        """Exclude input/cache namespaces and uncollected outputs from output globs."""
-        return self._output_exclusion(remote=remote)(path)
-
-    def _output_exclusion(self, *, remote=False):
-        """Resolve the protected namespace once for one discovery pass."""
-        import os
-        from kkrunner.files.paths import declaration_matches, local_path_identities
-
-        exact = set()
-        other = []
-        for entry in chain(self.inputs, self.outputs.caches,
-                           (entry for entry in self.outputs if not entry.collect)):
-            declared = entry.remote_path if remote else entry.local_path
-            if declared is None:
-                continue
-            identities = (declared,) if remote else local_path_identities(declared)
-            pattern = entry.is_pattern()
-            directory = entry.kind in ("tree", "directory")
-            if pattern or directory:
-                other.extend((identity, pattern, directory) for identity in identities)
-            else:
-                exact.update(os.path.normpath(identity) for identity in identities)
-
-        def excluded(path):
-            if not exact and not other:
-                return False
-            candidates = (path,) if remote else local_path_identities(path)
-            if any(os.path.normpath(candidate) in exact for candidate in candidates):
-                return True
-            return any(declaration_matches(candidate, identity, pattern=pattern, directory=directory)
-                       for identity, pattern, directory in other for candidate in candidates)
-
-        return excluded
-
-    def freeze_outputs(self):
-        """Commit concrete output and cache membership before collection."""
-        if isinstance(self.outputs, OutputFiles):
-            return self
-        outputs = self.outputs
-        return replace(self, outputs=OutputFiles(outputs.entries, outputs.caches,
-                                                 stdout=outputs.stdout, stderr=outputs.stderr))
-
-    @property
-    def captured_at(self):
-        """Publication timestamp belongs to the materialized output set."""
-        return self.outputs.captured_at if isinstance(self.outputs, OutputFiles) else None
-
-    @property
-    def first_failed_file(self):
-        return next((entry for _, entries in self.outputs.result_groups() for entry in entries
-                     if entry.availability_state == "failed"),
-                    self.failed_declarations[0] if self.failed_declarations else None)
-
-    @property
-    def availability_state(self):
-        """Derived summary for callers; never stored independently."""
-        if self.failed_declarations:
-            return "failed"
-        statuses = {entry.availability_state
-                    for _, entries in self.outputs.result_groups() for entry in entries}
-        if not statuses and self.captured_at is not None:
-            return "skipped"
-        if "failed" in statuses:
-            return "failed"
-        if not statuses or None in statuses or "pending" in statuses:
-            return "pending"
-        if statuses == {"skipped"}:
-            return "skipped"
-        return "available"
-
-    @property
-    def availability_message(self):
-        failed = self.first_failed_file
-        return None if failed is None else failed.availability_message
-
-    def settle_pending_files(self, message=None):
-        """Skip unresolved files, or fail them with the supplied error message."""
-        state = "skipped" if message is None else "failed"
-        return self._map_results(
-            lambda item, role: replace(item, availability_state=state, availability_message=message)
-            if item.availability_state in (None, "pending") else item,
-            retire_failed=message is not None,
-        )
-
-    def retry_failed_files(self):
-        """Reopen failed transfers without retracting published files."""
-        return self._map_results(
-            lambda item, role: replace(item, availability_state="pending", availability_message=None)
-            if item.availability_state == "failed" else item,
-        )
-
-    def _map_results(self, transform, *, captured_at=None, retire_failed=False):
-        """Update results and their lifecycle facts in one reconstruction."""
-        diagnostics = [] if retire_failed and not isinstance(self.outputs, OutputFiles) else None
-
-        def mapped(entry, role):
-            if entry is None:
-                return None
-            if entry.collect and entry.local_path is not None:
-                entry = transform(entry, role)
-            if (diagnostics is not None and entry.collect and entry.kind in ("pattern", "tree")
-                    and entry.availability_state == "failed"):
-                diagnostics.append(entry)
-                if entry.remote_baseline is None:
-                    return None
-                # Preserve observed target roots for explicit cleanup.
-                return FileEntry(remote_path=entry.remote_path,
-                                 kind="directory" if entry.remote_baseline == ("directory",) else "file",
-                                 remote_baseline=entry.remote_baseline)
-            if captured_at is not None and role == "cache" and entry.remote_baseline is not None:
-                entry = replace(entry, remote_baseline=None)
-            return entry
-
-        def mapped_collection(entries, role):
-            transformed = []
-            changed = False
-            for entry in entries:
-                member = mapped(entry, role)
-                changed |= member is not entry
-                if member is not None:
-                    transformed.append(member)
-            return tuple(transformed) if changed else entries
-
-        outputs = self.outputs
-        stdout, stderr = mapped(outputs.stdout, "output"), mapped(outputs.stderr, "output")
-        entries = mapped_collection(outputs.entries, "output")
-        caches = mapped_collection(outputs.caches, "cache")
-        if (captured_at is None and not diagnostics and entries is outputs.entries
-                and caches is outputs.caches and stdout is outputs.stdout and stderr is outputs.stderr):
-            return self
-        changes = dict(entries=entries, caches=caches, stdout=stdout, stderr=stderr)
-        if captured_at is not None:
-            changes["captured_at"] = captured_at
-        return replace(self, outputs=replace(outputs, **changes),
-                       failed_declarations=(*self.failed_declarations, *diagnostics)
-                       if diagnostics else self.failed_declarations)
-
-    def publish_results(self, *, availability=None, versions=None, captured_at=None):
-        """Publish concrete local result facts together.
-
-        Availability changes address exact paths; supplied versions, keyed by
-        absolute path, replace the complete output identity set (omitting
-        versions leaves it untouched).
-        Cache entries never acquire output content identities. Final capture
-        publishes its timestamp and retires all cache baselines in this update.
-        """
-        if captured_at is not None and (versions is None or not isinstance(self.outputs, OutputFiles)):
-            raise ValueError("Final capture requires materialized outputs and versions")
-        if not availability and versions is None:
-            return self
-        availability = availability or {}
-        matched = set()
-
-        def publish(entry, role):
-            if entry.kind in ("pattern", "tree"):
-                return entry
-            state, message = availability.get(
-                entry.local_path, (entry.availability_state, entry.availability_message),
-            )
-            version = entry.version
-            if versions is not None and role == "output" and entry.kind == "file":
-                path = entry.local_path
-                version = versions.get(path)
-                if version is not None:
-                    matched.add(path)
-            if (state, message) == (entry.availability_state, entry.availability_message) and version is entry.version:
-                return entry
-            return replace(entry, availability_state=state, availability_message=message, version=version)
-
-        manifest = self._map_results(publish, captured_at=captured_at)
-        if versions is not None and matched != versions.keys():
-            raise ValueError("An output version requires a concrete collected file")
-        return manifest
+    def with_outputs(self, outputs):
+        """Replace the output collection only when its publication changed."""
+        return self if outputs is self.outputs else replace(self, outputs=outputs)
 
     def _named_input(self, path):
         if path is None:
@@ -737,33 +672,3 @@ class FileManifest:
     def namespace_entries(self):
         """Iterate all declared or selected names, including remote-only and uncollected entries."""
         return chain(self.inputs, self.outputs.entries, self.outputs.caches, self.outputs.stream_entries)
-
-    @property
-    def input_files(self):
-        return tuple(dict.fromkeys(entry.local_path for entry in self.inputs if entry.local_path is not None))
-
-    @property
-    def output_files(self):
-        return tuple(dict.fromkeys(
-            entry.local_path
-            for entry in self.outputs.collected()
-            if entry.local_path is not None
-        ))
-
-    @property
-    def state(self):
-        if self.captured_at is None:
-            return FileState.CURRENT
-        directories = (entry.local_path for entry in self.outputs.collected()
-                       if entry.kind == "directory" and entry.availability_state == "available"
-                       and entry.local_path is not None)
-        state = FileState.CURRENT
-        for observed in chain(map(directory_state, directories),
-                              (version.state() for version in self.outputs.versions_by_path().values())):
-            if observed is FileState.OVERWRITTEN:
-                return observed
-            if observed is FileState.UNAVAILABLE or (
-                observed is FileState.MISSING and state is FileState.CURRENT
-            ):
-                state = observed
-        return state

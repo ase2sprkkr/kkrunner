@@ -1,8 +1,10 @@
 """Cancellation races across the Run submission and observation boundaries."""
 
+from tests._helpers import execution_configuration, configured_run
+
 from ._helpers import mapped_file_session
 from kkrunner import FilePlan
-from tests._helpers import native_run, prepare_native_submission, drive_native, native_observation, live_cancel
+from tests._helpers import native_run, prepare_native_submission, drive_native, live_cancel
 from kkrunner.support.client_loop import run_on_client_loop_sync
 
 import asyncio
@@ -14,7 +16,7 @@ import pytest
 from kkrunner import ExecutionSpec, FileSpec, RunFileState, RunState
 from kkrunner.backends.contracts import SubmissionNotStarted
 from kkrunner.execution import FailurePhase, ExecutionStatus
-from kkrunner.client import ExecutionClient
+
 from kkrunner.runs.run import Run
 
 
@@ -62,7 +64,7 @@ class _ControlledExecution:
         self.cancel_calls = 0
         self.observation_calls = 0
 
-    def submit(self, request, on_output, *, output_requested=None, submit_only=False, local_io=None, follow_options=None, detached=None):
+    def submit(self, request, on_output, *, output_requested=None, submit_only=False, follow_options=None, detached=None):
         self.entered.set()
         if not self.release.wait(5):
             raise TimeoutError("test did not release submit")
@@ -82,7 +84,7 @@ class _ControlledExecution:
         return self.native_status
 
     @live_cancel
-    async def cancel(self, backend_id, *, detached):
+    async def cancel(self, record):
         self.cancel_calls += 1
         self.cancelled.set()
 
@@ -104,7 +106,7 @@ def _controlled_job(*, fail_submit=False, already_running=False, prepare=True, d
 def test_prelaunch_cancellation_preserves_application_input(tmp_path, monkeypatch, backend, detached):
     path = tmp_path / "input"
     path.write_text("data")
-    run = ExecutionClient(backend).create_run(
+    run = configured_run(execution_configuration(backend), 
         ExecutionSpec(("true",), file_plan=FilePlan(
             directory=tmp_path, input_file=path, output_files=("missing.out", "*.result"),
         )),
@@ -124,7 +126,7 @@ def test_prelaunch_cancellation_preserves_application_input(tmp_path, monkeypatc
     assert not run.record.is_active
     cancelled = run.record
     assert cancelled.finished_at is not None
-    assert run.files.captured_at is None
+    assert run.files.outputs.captured_at is None
     assert all(entry.availability_state == "skipped" for entry in run.files.outputs.entries)
     assert run.cancel() is None
     for start in ((run.run, run.submit) if detached else (run.run,)):
@@ -147,7 +149,7 @@ def test_cancellation_during_preprocessing_leaves_cleanup_to_submission(tmp_path
         assert release.wait(5)
         assert path.read_text() == "data"
 
-    run = ExecutionClient().create_run(
+    run = configured_run(execution_configuration(), 
         ExecutionSpec(
             ("true",),
             file_plan=FilePlan(directory=tmp_path, input_file=FileSpec(path, write=True)),
@@ -218,7 +220,7 @@ def test_cancel_can_be_retried_while_job_remains_active(observe, first_fails, mo
         return await original_observe(*args, **kwargs)
 
     @live_cancel
-    async def cancel(backend_id, *, detached):
+    async def cancel(record):
         execution.cancel_calls += 1
         if execution.cancel_calls == 1:
             entered.set()
@@ -270,8 +272,8 @@ def test_idle_cancel_publishes_before_resolving_request(in_loop, monkeypatch):
     caller = get_ident()
 
     @live_cancel
-    async def cancel(backend_id, *, detached):
-        assert backend_id == "job-1"
+    async def cancel(record):
+        assert record.execution.backend_id == "job-1"
         assert get_ident() != caller
         return ExecutionStatus(RunState.CANCELLED, return_code=1)
 
@@ -308,7 +310,7 @@ def test_cancel_reply_uses_native_observation_merge(newer_observation):
     run._record_native(ExecutionStatus(RunState.UNKNOWN))
 
     @live_cancel
-    async def cancel(backend_id, *, detached):
+    async def cancel(record):
         if newer_observation:
             run._record_native(ExecutionStatus(RunState.RUNNING))
         return ExecutionStatus(RunState.QUEUED)
@@ -397,7 +399,7 @@ def test_observation_cleanup_waits_for_cancellation_dispatched_while_idle():
     closed = []
 
     @live_cancel
-    async def cancel(backend_id, *, detached):
+    async def cancel(record):
         entered.set()
         assert await asyncio.to_thread(release.wait, 5)
         return ExecutionStatus(RunState.CANCELLED)
@@ -434,7 +436,7 @@ def test_cancel_before_native_caller_does_not_launch(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     execution = _ControlledExecution()
-    client = ExecutionClient()
+    client = execution_configuration()
     spec = ExecutionSpec(("program",), file_plan=FilePlan(directory=tmp_path))
     run = native_run(execution, mapped_file_session(client, spec.file_plan), client=client, spec=spec)
     entered, release = Event(), Event()
@@ -464,7 +466,7 @@ def test_cancel_before_native_caller_does_not_launch(tmp_path, monkeypatch):
 
 def test_cancel_after_committed_boundary_before_native_submit(tmp_path, monkeypatch):
     execution = _ControlledExecution()
-    client = ExecutionClient()
+    client = execution_configuration()
     spec = ExecutionSpec(("program",), file_plan=FilePlan(directory=tmp_path))
     run = native_run(execution, mapped_file_session(client, spec.file_plan), client=client, spec=spec)
     entered, release = Event(), Event()
@@ -500,17 +502,17 @@ def test_native_scope_closes_binding_even_if_monitor_fails_before_backend(tmp_pa
 
     def monitor(*args, **kwargs):
         assert run._native_scope == "open"
-        assert run._output_subscription._waiting is None
+        assert run._output_observers._waiting is None
         raise RuntimeError("native operation failed before backend call")
 
     def close():
-        closed.append((run._observer, run._output_subscription._waiting, run._native_scope))
+        closed.append((run._observer, run._output_observers._waiting, run._native_scope))
         return None, None
 
     monkeypatch.setattr(run, "_monitor_native", monitor)
     monkeypatch.setattr(execution, "close", close)
     with pytest.raises(RuntimeError, match="native operation failed"):
-        run._execute_native(request=request, follow_options=native_observation(run))
+        run._execute_native(request=request)
     assert closed == [(None, None, "closing")]
     assert run._native_scope is None
     assert not execution.entered.is_set()
@@ -520,7 +522,7 @@ def test_subscription_reused_across_submission_and_observation(monkeypatch):
     from kkrunner.support import client_loop
 
     run, execution, request = _controlled_job()
-    subscription = run._output_subscription
+    subscription = run._output_observers
     seen = []
 
     def listener(*_):
@@ -556,11 +558,11 @@ def test_subscription_reused_across_submission_and_observation(monkeypatch):
     monkeypatch.setattr(execution, "_observe", observe)
     execution.release.set()
     drive_native(run, request=request, submit_only=True)
-    assert run._output_subscription is subscription
+    assert run._output_observers is subscription
     assert subscription._waiting is None
     drive_native(run)
     assert seen == [subscription]
-    assert run._output_subscription is subscription
+    assert run._output_observers is subscription
     assert subscription._waiting is None
     with monkeypatch.context() as patch:
         patch.setattr(client_loop, "_client_loop", unexpected)
@@ -578,7 +580,7 @@ def test_native_cleanup_waits_for_dispatched_cancellation_even_when_cleanup_is_c
     original_wait = run_module.wait
 
     @live_cancel
-    async def cancel(backend_id, *, detached):
+    async def cancel(record):
         entered.set()
         assert await asyncio.to_thread(release.wait, 5)
         return ExecutionStatus(RunState.CANCELLED)
@@ -656,9 +658,8 @@ def test_idle_cancel_uses_record_identity_and_detachment(monkeypatch):
         pytest.fail("Cancellation must use the committed record")
 
     @live_cancel
-    async def cancel(identity, *, detached):
-        assert identity == before.execution.backend_id
-        assert detached is before.detached
+    async def cancel(record):
+        assert record is before
         return ExecutionStatus(RunState.CANCELLED)
 
     monkeypatch.setattr(type(run), "backend_id", property(unexpected))
@@ -702,8 +703,7 @@ def test_cancel_during_acceptance_commit_dispatches_before_native_cleanup(monkey
 
     def execute():
         caller.append(get_ident())
-        job._execute_native(request=request, on_submitted=accepted,
-                            follow_options=native_observation(job))
+        job._execute_native(request=request, on_submitted=accepted)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         task = pool.submit(execute)
@@ -760,7 +760,7 @@ def test_native_cleanup_drains_failed_cancellation_without_replacing_observation
     closed = []
 
     @live_cancel
-    async def cancel(backend_id, *, detached):
+    async def cancel(record):
         entered.set()
         assert await asyncio.to_thread(release.wait, 5)
         raise error
@@ -968,8 +968,7 @@ def test_native_observation_and_notification_commit_on_caller(monkeypatch):
     monkeypatch.setattr(execution, "_observe", observe)
     monkeypatch.setattr(execution, "close", close)
     monkeypatch.setattr(job._output_observers, "finish_bytes", finish_bytes)
-    job._execute_native(request=request, on_submitted=accepted,
-                        follow_options=native_observation(job))
+    job._execute_native(request=request, on_submitted=accepted)
     assert events == ["identity", "accepted", "observe", "terminal", "close", "finish"]
     assert job.state == RunState.FINISHED
 
@@ -981,7 +980,7 @@ def test_submission_callback_can_wait_for_cancellation(monkeypatch, submit_only,
     events = []
 
     @live_cancel
-    async def cancel(backend_id, *, detached):
+    async def cancel(record):
         execution.cancel_calls += 1
         execution.cancelled.set()
         events.append("cancelled")
@@ -1001,7 +1000,7 @@ def test_submission_callback_can_wait_for_cancellation(monkeypatch, submit_only,
     monkeypatch.setattr(execution, "close", close)
     with ThreadPoolExecutor(max_workers=2) as pool:
         task = pool.submit(job._execute_native, request=request, on_submitted=accepted,
-                           submit_only=submit_only, follow_options=native_observation(job))
+                           submit_only=submit_only)
         try:
             assert execution.entered.wait(5)
             pending = _queued_cancel(pool, job, monkeypatch) if queued else None

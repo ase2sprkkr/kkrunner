@@ -20,26 +20,47 @@ def _sources(sources):
 
 
 @portable
-@depends_on(open_regular_file)
-def file_digest(path, *, missing_ok=False):
-    """SHA-256 of a regular file; optionally return None if missing."""
+@depends_on(open_regular_file, stat_identity)
+def observe_file_contents(path, before=None):
+    """Return the final path fingerprint and a digest only for stable contents."""
     import errno
     import hashlib
     import os
 
+    path = os.path.expanduser(os.fsdecode(path))
     try:
-        stream, _ = open_regular_file(os.fsdecode(path))
+        stream, info = open_regular_file(path, observed_mode=None if before is None else before[2])
+    except ValueError as exc:
+        raise OSError(errno.EINVAL, str(exc), path) from exc
+    with stream:
+        opened = stat_identity(info)
+        before = opened if before is None else before
+        content_digest = None
+        if opened == before:
+            digest = hashlib.sha256()
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+            if stat_identity(os.fstat(stream.fileno())) == before:
+                content_digest = digest.hexdigest()
+    after = stat_identity(os.stat(path))
+    return after, content_digest if after == before else None
+
+
+@portable
+@depends_on(observe_file_contents)
+def file_digest(path, *, missing_ok=False, before=None):
+    """SHA-256 of stable contents, optionally tied to an existing fingerprint."""
+    import errno
+
+    try:
+        _, digest = observe_file_contents(path, before)
     except FileNotFoundError:
         if missing_ok:
             return None
         raise
-    except ValueError as exc:
-        raise OSError(errno.EINVAL, str(exc), path) from exc
-    digest = hashlib.sha256()
-    with stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()
+    if digest is None:
+        raise OSError(errno.EAGAIN, "File changed while observing contents", path)
+    return digest
 
 
 @portable
@@ -98,7 +119,6 @@ def query_files(sources, *, root=None, digest=False, additional_sources=None):
     include additional sources; every observation then has a "matched" flag
     indicating membership in the primary sources, independent of overlap.
     """
-    import errno
     import os
     from pathlib import Path
 
@@ -133,17 +153,16 @@ def query_files(sources, *, root=None, digest=False, additional_sources=None):
                 except ValueError as exc:
                     raise ValueError(f"Expanded file {resolved} is outside source root {root}") from exc
             kind = _file_kind(info.st_mode)
+            fingerprint = stat_identity(info)
             item = {"path": path, "status": "ok", "size": info.st_size,
                     "mtime_ns": info.st_mtime_ns, "type": kind,
-                    "fingerprint": list(stat_identity(info))}
+                    "fingerprint": list(fingerprint)}
             needs_digest = (
                 path in digest and (digest[path] is None or digest[path] == info.st_size)
                 if isinstance(digest, dict) else digest
             )
             if needs_digest and kind == "file":
-                item["digest"] = file_digest(path)
-                if stat_identity(os.stat(path)) != stat_identity(info):
-                    raise OSError(errno.EAGAIN, "File changed while observing contents", path)
+                item["digest"] = file_digest(path, before=fingerprint)
         except FileNotFoundError:
             item = {"path": path, "status": "missing"}
         except OSError as exc:

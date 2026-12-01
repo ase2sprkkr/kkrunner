@@ -1,5 +1,7 @@
 """Administrative project reassignment for completed run records."""
 from __future__ import annotations
+from tests._helpers import execution_configuration, configured_run
+
 from kkrunner.files import OutputDeclarations
 
 from kkrunner import FilePlan
@@ -68,36 +70,20 @@ def test_move_running_and_completed_runs_preserves_live_status_updates(tmp_path)
     assert store.get(running.id).project_id == second.id
 
 
-def test_move_prevalidates_stale_selection_before_writing(tmp_path):
+@pytest.mark.parametrize("batch", [False, True])
+def test_move_prevalidates_stale_selection_before_writing(tmp_path, batch):
     projects = ProjectRepository(tmp_path / "projects")
     first = projects.create("First")
     second = projects.create("Second")
     store = projects.run_store
     done = _run(store, tmp_path, project_id=first.id)
-    other = _run(store, tmp_path, project_id=first.id)
-    projects.reassign_runs((other.id,), second.id)
+    stale = _run(store, tmp_path, project_id=first.id)
+    projects.reassign_runs((stale.id,), second.id)
+    ids = (done.id, stale.id) if batch else (stale.id,)
     with pytest.raises(ProjectRepositoryError, match="moved by another"):
-        projects.reassign_runs(
-            (done.id, other.id), first.id,
-            expected_project_ids={done.id: first.id, other.id: first.id},
-        )
-    assert store.get(done.id).project_id == first.id
-    assert store.get(other.id).project_id == second.id
-
-
-def test_move_rejects_stale_project_association(tmp_path):
-    projects = ProjectRepository(tmp_path / "projects")
-    first = projects.create("First")
-    second = projects.create("Second")
-    store = projects.run_store
-    done = _run(store, tmp_path, project_id=first.id)
-    projects.reassign_runs((done.id,), second.id)
-    with pytest.raises(ProjectRepositoryError, match="different project|moved by another"):
-        projects.reassign_runs(
-            (done.id,), first.id,
-            expected_project_ids={done.id: first.id},
-        )
-    assert store.get(done.id).project_id == second.id
+        projects.reassign_runs(ids, None, expected_project_ids=dict.fromkeys(ids, first.id))
+    assert store.get(done.id) == done
+    assert store.get(stale.id).project_id == second.id
 
 
 def test_move_to_unassigned_and_missing_project(tmp_path):
@@ -133,7 +119,6 @@ def test_project_move_during_preprocessing_does_not_invalidate_submission(tmp_pa
     import sys
 
     from kkrunner import ExecutionSpec
-    from kkrunner.client import ExecutionClient
 
     manager = RunManager(project_repository=projects)
 
@@ -141,7 +126,7 @@ def test_project_move_during_preprocessing_does_not_invalidate_submission(tmp_pa
         assert run.record.file_state == RunFileState.PREPROCESSING
         projects.reassign_runs((run.id,), second.id)
 
-    run = ExecutionClient().create_run(
+    run = configured_run(execution_configuration(), 
         ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
         tracked=manager, project_id=first.id, preprocess=preprocess,
     )

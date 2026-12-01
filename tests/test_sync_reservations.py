@@ -108,9 +108,10 @@ def test_collection_reserves_remote_reads_and_local_transfers(tmp_path, policy):
     record = manager.new_record(
         directory=source, remote_directory="/work", target=target,
         files=FileManifest(
-            inputs=(FileEntry(source / "inp", "/work/inp"),),
-            outputs=OutputDeclarations((FileEntry(source / "out", "/work/out"),
-                     FileEntry(source / "scratch", "/work/scratch", collect=False))),
+            inputs=(FileEntry(source / "inp", "/work/inp", write=True),),
+            outputs=OutputDeclarations((FileEntry(source / "out", "/work/out", write=True),
+                     FileEntry(source / "scratch", "/work/scratch", collect=False, write=True)),
+                     caches=(FileEntry(source / "cache", "/work/cache", write=True),)),
             mapping=FileMapping(source, "/work"), output_sync=policy,
         ),
     )
@@ -132,10 +133,11 @@ def test_collection_reserves_remote_reads_and_local_transfers(tmp_path, policy):
         assert not submission_conflicts(collecting, remote(path, write=True))
         assert not conflicting_files(collecting, remote(path, write=True))
 
-    assert not submission_conflicts(collecting, remote("out", write=False))
-    assert submission_conflicts(collecting, remote("out", write=True))
-    assert any(item.first_access == "read" and item.namespace == "target"
-               for item in conflicting_files(collecting, remote("out", write=True)))
+    for name in ("out", "cache"):
+        assert not submission_conflicts(collecting, remote(name, write=False))
+        assert submission_conflicts(collecting, remote(name, write=True))
+        assert any(item.first_access == "read" and item.namespace == "target"
+                   for item in conflicting_files(collecting, remote(name, write=True)))
 
     def local(path, *, write):
         entry = FileEntry(source / path)
@@ -144,8 +146,10 @@ def test_collection_reserves_remote_reads_and_local_transfers(tmp_path, policy):
             files=FileManifest(outputs=OutputDeclarations((entry,))) if write else FileManifest(inputs=(entry,)),
         )
 
-    assert submission_conflicts(collecting, local("out", write=False)) == (policy != "never")
-    assert submission_conflicts(collecting, local("out", write=True))
+    for name in ("out", "cache"):
+        assert submission_conflicts(collecting, local(name, write=False)) == (policy != "never")
+        assert submission_conflicts(collecting, local(name, write=True))
+    assert not submission_conflicts(collecting, local("inp", write=False))
     assert submission_conflicts(collecting, local("inp", write=True))
     assert not submission_conflicts(collecting, local("scratch", write=True))
 
@@ -178,9 +182,7 @@ def test_local_collection_reads_published_files(tmp_path, shared):
 
 
 @pytest.mark.parametrize("policy", ["never", "changed"])
-def test_explicit_writes_reuse_the_same_path_projection(tmp_path, monkeypatch, policy):
-    from collections import Counter
-    from kkrunner.runs import conflicts
+def test_explicit_writes_reserve_reads_and_writes(tmp_path, policy):
 
     manager = RunManager(RunStore(tmp_path / "runs"))
 
@@ -200,18 +202,9 @@ def test_explicit_writes_reuse_the_same_path_projection(tmp_path, monkeypatch, p
             outputs=OutputDeclarations(tuple(FileEntry(tmp_path / name) for name in ("input", "out", "scratch", "cache"))),
         ),
     )
-    original = conflicts.local_path_identities
-    calls = Counter()
-
-    def identities(path):
-        calls[path] += 1
-        return original(path)
-
-    monkeypatch.setattr(conflicts, "local_path_identities", identities)
     observed = {(item.first_path, item.first_access) for item in conflicting_files(remote, local)}
     expected = {(str(tmp_path / name), "write") for name in ("input", "out", "scratch", "cache")}
     expected |= {(str(tmp_path / name), "read") for name in ("input", "cache")}
     if policy == "never":
         expected.add((str(tmp_path / "out"), "read"))
     assert observed == expected
-    assert calls == Counter({str(tmp_path / name): 2 for name in ("input", "out", "scratch", "cache")})

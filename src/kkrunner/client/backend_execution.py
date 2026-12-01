@@ -12,32 +12,17 @@ from kkrunner.backends.contracts import (
 from kkrunner.backends.support.messages import status_reply
 from kkrunner.targets.contracts import Operation
 from kkrunner.support.client_loop import run_on_client_loop_sync
-from kkrunner.execution import ExecutionStatus, FailurePhase, MpiNotFoundWarning, RunState
+from kkrunner.execution import FailurePhase, MpiNotFoundWarning, RunState
 
 
-def _unavailable_status_replies(identities, exc):
-    reply = status_reply(RunState.UNKNOWN, error=f"Cannot query execution status: {exc}")
-    return [reply] * len(identities)
+def _unavailable_status_reply(exc):
+    return status_reply(RunState.UNKNOWN, error=f"Cannot query execution status: {exc}")
 
 
 def _validate_status_replies(identities, replies):
     if not isinstance(replies, (list, tuple)) or len(replies) != len(identities):
         raise ValueError("Backend status batch cardinality mismatch")
     return replies
-
-
-def query_native_status(backend, target, identities):
-    """Return decoded native facts, using shared polling for Slurm."""
-    if not identities:
-        return []
-    if backend.name == "slurm":
-        from kkrunner.client.slurm import status_slurm
-        return run_on_client_loop_sync(status_slurm, target, identities)
-    try:
-        replies = target.call(Operation.for_backend(backend, "status"), identities)
-    except (OSError, SubprocessError) as exc:
-        replies = _unavailable_status_replies(identities, exc)
-    return [decode_job_status(reply) for reply in _validate_status_replies(identities, replies)]
 
 
 def status_executions(*executions):
@@ -47,14 +32,25 @@ def status_executions(*executions):
     first = executions[0]
     if not first.available:
         raise ValueError("Unsupported backend or transport; only local history is available")
+    identities = []
     for execution in executions:
         if execution.target != first.target or execution.backend != first.backend:
-            raise ValueError("Status batch requires one transport and backend")
+            raise ValueError("Status batch contains a different transport or backend")
         if not execution.backend_id:
             raise ValueError("Run lacks a backend identity")
-    identities = [execution.backend_id for execution in executions]
+        identities.append(execution.backend_id)
     unique = list(dict.fromkeys(identities))
-    observed = dict(zip(unique, query_native_status(first.backend.implementation, first.target, unique)))
+    backend, target = first.backend.implementation, first.target
+    if backend.name == "slurm":
+        from kkrunner.client.slurm import status_slurm
+        statuses = run_on_client_loop_sync(status_slurm, target, unique)
+    else:
+        try:
+            replies = target.call(Operation.for_backend(backend, "status"), unique)
+        except (OSError, SubprocessError) as exc:
+            return (decode_job_status(_unavailable_status_reply(exc)),) * len(executions)
+        statuses = map(decode_job_status, _validate_status_replies(unique, replies))
+    observed = dict(zip(unique, statuses))
     return tuple(observed[identity] for identity in identities)
 
 
@@ -93,13 +89,15 @@ def recover_submission(execution, *, submitted_at=None):
     return state
 
 
-def cancel_native(backend, target, backend_id):
-    """Request native cancellation through the synchronous transport."""
-    if backend_id is None:
+def cancel_native(execution):
+    """Request native cancellation using the saved execution configuration."""
+    if not execution.available:
+        raise ValueError("Unsupported backend or transport; only local history is available")
+    if execution.backend_id is None:
         raise UnsupportedCapability("No independent cancellation is available for this execution")
-    operation = Operation.for_backend(backend.implementation, "cancel")
+    operation = Operation.for_backend(execution.backend.implementation, "cancel")
     try:
-        facts = target.call(operation, backend_id)
+        facts = execution.target.call(operation, execution.backend_id)
     except NotImplementedError as exc:
         raise UnsupportedCapability(f"This backend cannot cancel this run: {exc}") from exc
     return decode_job_status(facts)
@@ -115,28 +113,6 @@ async def follow_native(backend, target, backend_id, on_output, *, subscription=
     if subscription is not None:
         options["subscription"] = subscription
     return await target.follow(operation, backend_id, on_output, **options)
-
-
-def prepare_native_submission(execution, request, *, detached, follow_options, submit_only, local_io):
-    """Select and validate the native submission before opening transport resources."""
-    request = {
-        "submission_key": None, **request,
-        "backend_options": dict(execution.backend.options), "detached": detached,
-    }
-    direct = execution.backend.name == "direct"
-    method = ("stream" if direct else "submit_and_follow"
-              if execution.backend.name == "kkrunner" and not submit_only else "submit")
-    if direct:
-        try:
-            if any(follow_options[key] not in (None, 0)
-                   for key in ("stdout_offset", "stderr_offset")):
-                raise ValueError("Session-bound execution requires empty output streams")
-            local_io = local_io(detached) if local_io is not None else None
-        except Exception as exc:
-            status = ExecutionStatus(RunState.FAILED, failure_phase=FailurePhase.LAUNCH, message=str(exc))
-            raise SubmissionNotStarted(str(exc), status=status) from exc
-    operation = Operation.for_backend(execution.backend.implementation, method)
-    return operation, request, local_io if direct else None
 
 
 def confirm_submission(facts):

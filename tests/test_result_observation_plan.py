@@ -113,24 +113,34 @@ def test_output_action_uses_shared_transfer_policy(tmp_path, monkeypatch, policy
 
 
 @pytest.mark.parametrize("request_digests", [False, True])
-def test_changed_inputs_recheck_new_content_matches_in_one_batch(tmp_path, monkeypatch, request_digests):
+@pytest.mark.parametrize("shared_source", [False, True])
+def test_changed_inputs_recheck_new_content_matches_in_one_batch(
+        tmp_path, monkeypatch, request_digests, shared_source):
     local, remote = tmp_path / "local", tmp_path / "remote"
     local.mkdir()
     remote.mkdir()
     entries = {}
     for name in ("one", "two"):
-        source, target = local / name, remote / name
+        source, target = local / ("shared" if shared_source else name), remote / name
         source.write_text("different size")
         target.write_text("same")
         entries[str(target)] = FileEntry(source, target)
     calls = []
+    local_reads = []
+    local_stat = file_session_module._local_stat
+    sources = dict.fromkeys(entry.local_path for entry in entries.values())
+
+    def observe_local(path, **kwargs):
+        local_reads.append(path)
+        return local_stat(path, **kwargs)
 
     def observe(target, paths, *, digest=False):
         calls.append((list(paths), digest))
         result = query_files(paths, digest=digest)
         if len(calls) == 1:
-            for entry in entries.values():
-                (local / entry.local_path.rsplit("/", 1)[-1]).write_text("same")
+            for path in sources:
+                from pathlib import Path
+                Path(path).write_text("same")
         return result
 
     def unexpected_upload(*args, **kwargs):
@@ -138,6 +148,7 @@ def test_changed_inputs_recheck_new_content_matches_in_one_batch(tmp_path, monke
 
     monkeypatch.setattr(transport, "query_target_files", observe)
     monkeypatch.setattr(transport, "put_files", unexpected_upload)
+    monkeypatch.setattr(file_session_module, "_local_stat", observe_local)
     session = file_fixture(SshTarget("cluster"),
                           FileManifest(mapping=FileMapping(tmp_path, tmp_path)))
     digests = dict.fromkeys(entries) if request_digests else {}
@@ -146,6 +157,7 @@ def test_changed_inputs_recheck_new_content_matches_in_one_batch(tmp_path, monke
     assert entries == original_entries
     assert calls == [(list(entries), dict.fromkeys(entries, len("different size"))),
                      (list(entries), True)]
+    assert local_reads == list(sources) * 3
     assert digests == {item["path"]: item["digest"] for item in query_files(list(entries), digest=True)}
 
 
@@ -181,22 +193,23 @@ def test_changed_input_disappearing_during_query_is_not_uploaded(tmp_path, monke
 
 def test_input_comparison_retries_unstable_local_content(tmp_path, monkeypatch):
     from pathlib import Path
-    from kkrunner.files import versions
+    from kkrunner.files import queries
 
     local, remote = tmp_path / "source", tmp_path / "target"
     local.write_text("same")
     remote.write_text("same")
     entry = FileEntry(local, remote)
-    original = versions.file_digest
+    original = queries.file_digest
+    open_file = queries.open_regular_file
     reads = []
 
-    def rewrite(path):
-        digest = original(path)
+    def rewrite(path, **kwargs):
+        opened = open_file(path, **kwargs)
         if Path(path) == local:
             reads.append(path)
             if len(reads) == 1:
                 local.write_text("different")
-        return digest
+        return opened
 
     def observe(target, paths, *, digest=False):
         return query_files(paths, digest=digest)
@@ -206,7 +219,7 @@ def test_input_comparison_retries_unstable_local_content(tmp_path, monkeypatch):
         remote.write_bytes(local.read_bytes())
         return {str(remote): original(remote)}
 
-    monkeypatch.setattr(versions, "file_digest", rewrite)
+    monkeypatch.setattr(queries, "open_regular_file", rewrite)
     monkeypatch.setattr(transport, "query_target_files", observe)
     monkeypatch.setattr(transport, "put_files", upload)
     session = file_fixture(SshTarget("cluster"),
@@ -464,14 +477,14 @@ def test_collection_returns_verified_receipts_after_partial_transfer(tmp_path, m
         sync=False,
     )
     assert error is failure
-    assert result.captured_at is None
-    assert result.outputs[0].availability_state == "available"
-    assert result.outputs[0].version.is_current()
-    assert result.outputs[1].availability_state == (
+    assert result.outputs.captured_at is None
+    assert result.outputs.entries[0].availability_state == "available"
+    assert result.outputs.entries[0].version.is_current()
+    assert result.outputs.entries[1].availability_state == (
         "failed" if error_type is OSError else "pending"
     )
-    assert result.outputs[1].version is None
-    assert files.outputs[0].availability_state == "pending"
+    assert result.outputs.entries[1].version is None
+    assert files.outputs.entries[0].availability_state == "pending"
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
@@ -502,8 +515,8 @@ def test_materialized_download_shares_aliases_and_partial_receipts(
     def get_files(target, pairs, *, results, expected_digests, digest, **kwargs):
         assert pairs == [(source, first), (str(remote / "second"), second)]
         assert expected_digests == {first: version.digest}
-        assert kwargs.get("overwrite", True) is overwrite
-        assert kwargs.get("best_effort", False) is not overwrite
+        assert kwargs["overwrite"] is overwrite
+        assert kwargs["best_effort"] is not overwrite
         results[first] = version
         raise failure
 
@@ -616,14 +629,27 @@ def test_collection_observes_one_source_and_publishes_all_destinations(tmp_path,
         calls.append(tuple(paths))
         return original(target, paths, **kwargs)
 
+    receipts = {}
+    original_download = transport.get_files
+
+    def download(*args, **kwargs):
+        result = original_download(*args, **kwargs)
+        receipts.update(result)
+        return result
+
     monkeypatch.setattr(transport, "query_target_files", observe)
+    monkeypatch.setattr(transport, "get_files", download)
     collected, error = file_session_module.collect_results(
         _OperationLoopbackTransport(), files, ExecutionStatus(RunState.FINISHED, return_code=0),
         sync=False,
     )
     assert error is None
     assert calls == [(str(source),)]
-    for entry in collected.outputs:
+    for entry in collected.outputs.entries:
         assert entry.availability_state == "available"
         assert entry.version.is_current()
+        assert entry.version.path == Path(entry.local_path)
         assert Path(entry.local_path).read_text() == "result"
+        if entry.local_path in receipts:
+            assert entry.version is receipts[entry.local_path]
+    assert set(receipts) == ({str(first)} if aliases else {str(first), str(second)})

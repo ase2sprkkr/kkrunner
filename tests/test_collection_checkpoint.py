@@ -1,5 +1,7 @@
 """Collection checkpoint failures are publication failures, not file failures."""
 
+from tests._helpers import execution_configuration, configured_run
+
 import asyncio
 import sys
 
@@ -9,7 +11,7 @@ from kkrunner.client import file_session as file_session_module
 
 from kkrunner import ExecutionSpec, FilePlan, RunFileState, RunState, RunStore
 from kkrunner.backends import DirectBackend
-from kkrunner.client import ExecutionClient
+
 from kkrunner.execution import ExecutionStatus
 from kkrunner.files import FileEntry, FileManifest, OutputDeclarations
 from kkrunner.runs import files as run_files
@@ -35,7 +37,7 @@ def test_interrupted_collection_checkpoint_is_not_reclassified(
         )).update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
         run_id = record.id
     else:
-        run = ExecutionClient(DirectBackend).create_run(
+        run = configured_run(execution_configuration(DirectBackend), 
             ExecutionSpec((sys.executable, "-c", "print('result')"),
                           file_plan=FilePlan(directory=tmp_path, output_file=output)),
             tracked=manager,
@@ -48,9 +50,9 @@ def test_interrupted_collection_checkpoint_is_not_reclassified(
     acknowledged = []
 
     def interrupted(target, files, status, **kwargs):
-        progress = files.publish_results(
+        progress = files.with_outputs(files.outputs.publish_results(
             availability={str(output): ("failed", "partial transfer diagnostic")},
-        )
+        ))
         return progress, asyncio.CancelledError("collection interrupted")
 
     def publish(record, **fields):
@@ -81,7 +83,7 @@ def test_interrupted_collection_checkpoint_is_not_reclassified(
     saved = manager.store.get(run_id)
     assert saved.state == RunState.FINISHED
     assert saved.file_state == RunFileState.COLLECTING
-    assert saved.files.captured_at is None
+    assert saved.files.outputs.captured_at is None
     assert (saved.files.outputs.stdout.availability_message == "partial transfer diagnostic") is committed
     assert writes == [RunFileState.COLLECTING, RunFileState.COLLECTING]
     assert not acknowledged

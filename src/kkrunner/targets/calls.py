@@ -35,16 +35,6 @@ class Call:
     def _started(self, facts):
         self._accepted.set_result(facts)
 
-    async def submission(self):
-        """Acceptance facts, or the completed result if launch was rejected."""
-        if self._accepted is None:
-            raise RuntimeError("An existing execution has no submission to confirm")
-        if not self._accepted.done() and not self._task.done():
-            await asyncio.wait((self._accepted, self._task), return_when=asyncio.FIRST_COMPLETED)
-        if self._accepted.done():
-            return self._accepted.result()
-        return self._task.result()
-
     async def close(self):
         """Retire the owned invocation task, without interpreting its outcome."""
         try:
@@ -72,10 +62,20 @@ class Call:
             raise RuntimeError("Observation-only calls do not accept cancellation commands")
         await self._send_control(b"cancel")
 
-    async def wait(self, subscription=None, *, completion=None):
-        """Await native facts, optionally forwarding subscription and completion."""
-        if self._task.done() or (subscription is None and completion is None):
-            return await asyncio.shield(self._task)
+    async def wait(self, subscription=None, *, completion=None, acceptance=False):
+        """Await acceptance or outcome, optionally forwarding observation controls."""
+        first = self._accepted if acceptance else self._task
+        if first is None:
+            raise RuntimeError("An existing execution has no submission to confirm")
+
+        def received():
+            if first.done():
+                return first
+            if self._task.done():
+                return self._task
+
+        if (finished := received()) is not None:
+            return finished.result()
         import json
 
         async def forward_output():
@@ -93,23 +93,25 @@ class Call:
             facts = await completion()
             await self._send_control(b"complete " + json.dumps(facts, allow_nan=False).encode("utf8"))
 
-        waiting = self._task
-        tasks = []
+        controls = []
         if subscription is not None:
-            tasks.append(asyncio.create_task(forward_output()))
+            controls.append(asyncio.create_task(forward_output()))
         if completion is not None:
-            tasks.append(asyncio.create_task(notify()))
+            controls.append(asyncio.create_task(notify()))
         try:
-            pending = {waiting, *tasks}
-            while not waiting.done():
-                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                if waiting in done:
-                    break
-                for task in done:
-                    task.result()
-            return waiting.result()
-        finally:
-            for task in tasks:
-                if not task.done():
+            try:
+                pending = {first, self._task, *controls}
+                while received() is None:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    if received() is None:
+                        for task in done:
+                            task.result()
+            finally:
+                for task in controls:
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+                if controls:
+                    await asyncio.gather(*controls, return_exceptions=True)
+        except asyncio.CancelledError:
+            if received() is None:
+                raise
+        return received().result()
