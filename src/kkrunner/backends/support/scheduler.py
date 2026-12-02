@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from kkrunner.backends.support.messages import status_reply
+from kkrunner.backends.support.process import select_payload
 from kkrunner.execution import FailurePhase, RunState
 
 from kkrunner.files.availability import prepare_target_outputs
@@ -15,6 +16,8 @@ def scheduler_status(state, code=None, message=None):
         state = RunState.FAILED
     if code is not None and type(code) is not int:
         raise TypeError("ExecutionStatus.return_code must be an integer or None")
+    if message is not None and not isinstance(message, str):
+        raise TypeError("ExecutionStatus.message must be a string or None")
     return status_reply(state, code,
                         failure_phase=FailurePhase.EXECUTION if state == RunState.FAILED else None,
                         error=message)
@@ -22,10 +25,8 @@ def scheduler_status(state, code=None, message=None):
 
 def scheduler_payload(request):
     """Select the compute-node payload, stdin and active MPI configuration."""
-    mpi = request["mpi"]
-    if request["mpi_argv"] is not None and (mpi["required"] or mpi["autodetect"] or mpi["launcher"]):
-        return request["mpi_argv"], request["stdin"] if request["mpi_uses_stdin"] else None, mpi
-    return request["argv"], request["stdin"], None
+    argv, use_stdin, mpi = select_payload(request)
+    return argv, request.get("stdin") if use_stdin else None, mpi
 
 
 def prepare_outputs(request):

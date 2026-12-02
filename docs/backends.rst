@@ -127,21 +127,19 @@ configured with ``SshTarget(python_command=("python3.12",))``.
 
 .. code-block:: python
 
-   from kkrunner import Run, ExecutionSpec, FilePlan
+   from kkrunner import Run, ExecutionSpec
    from kkrunner.backends import DirectBackend
    from kkrunner.targets import SshTarget
    from kkrunner.files import FileMapping
 
    target = SshTarget("alice@cluster.example")
-   spec = ExecutionSpec(
+   spec = ExecutionSpec.from_declarations(
        argv=("python3", "-c", "print('hello', flush=True)"),
-       file_plan=FilePlan(
-           directory="/home/alice/work/job",
-           output_file="/home/alice/work/job/output.txt",
-           mapping=FileMapping(
-               local_root="/home/alice/work",
-               remote_root="/scratch/alice/runs",
-           ),
+       directory="/home/alice/work/job",
+       output_file="/home/alice/work/job/output.txt",
+       mapping=FileMapping(
+           local_root="/home/alice/work",
+           remote_root="/scratch/alice/runs",
        ),
    )
    result = Run.create(spec, backend=DirectBackend, target=target).run()
@@ -161,6 +159,19 @@ Never automatically retry after uncertain connection loss.
 
 Local and scheduler execution
 -------------------------------
+
+Attached Direct owns the process group while its invocation is alive and
+stops it on control-channel EOF or normal invocation retirement. This is not
+a guarantee against SIGKILL or a crash of the local Python process: the
+operating system does not generally kill a process group when its parent
+dies. Use attached ``SupervisedBackend`` when execution must stop after the
+client disappears; the existing independent supervisor owns that lifetime
+and detects loss of the inherited socket. This also keeps descendant
+termination under one group owner. Detached execution intentionally survives
+observer loss. The submitted program (including an MPI launcher) must finish
+its calculation and file production before returning. Process groups are
+used for cancellation and conservative independent liveness observation,
+not as a second live completion criterion.
 
 Use ``Run.create(spec, backend=DirectBackend)`` for an untracked run. Use
 ``Run.create(spec, backend='kkrunner', tracked=True)`` for durable local
@@ -214,12 +225,11 @@ processing may continue after that job exits.
 Target identity and reuse
 -----------------------------
 
-:class:`~kkrunner.client.SshTarget` and
-:class:`~kkrunner.client.LocalTarget` contain immutable connection settings. :class:`~kkrunner.backends.BackendConfig` stores
-the separate backend selection. :class:`~kkrunner.client.ClientPool` keys clients
-by both values and reconstructs supported clients after restart. Per-run launch
-policy belongs in ``FileMapping`` and must not split the transport's identity.
-Close explicitly owned pools when their application scope ends.
+:class:`~kkrunner.targets.SshTarget` and
+:class:`~kkrunner.targets.LocalTarget` contain immutable connection settings. :class:`~kkrunner.backends.BackendConfig` stores
+the separate backend selection. Reuse a target and backend configuration
+independently when constructing runs. Recorded execution metadata stores both
+values for recovery. Per-run file mapping does not change the transport identity.
 
 .. _backend-recovery:
 
@@ -229,10 +239,10 @@ Recovery capabilities
 All supported backends implement native batch status, cancellation and reattachment.
 The optional native ``recover()`` operation provides submission discovery without a
 known job ID. Slurm and Supervised implement it; PSI/J and Direct do not.
-The backend implementation's ``independent_outcome`` property distinguishes
-backends with terminal outcomes independent of the original observer from
-liveness-only status (Direct). ``flexible_detachment`` permits changing the default
-detachment policy. Use ``BackendConfig.cancel_unavailable_reason()`` and
+Direct independent status observes process-group liveness, not a retained
+exit receipt. ``stream_accepts_cancel`` identifies a live invocation that
+accepts an in-band native cancellation command. ``flexible_detachment`` permits
+changing the default detachment policy. Use ``BackendConfig.cancel_unavailable_reason()`` and
 ``BackendConfig.reattach_unavailable_reason()`` for advisory eligibility of a saved
 identity; neither checks target liveness or guarantees success.
 
@@ -296,7 +306,7 @@ MPI
 
 .. code-block:: python
 
-   from kkrunner import ExecutionSpec, FilePlan
+   from kkrunner import ExecutionSpec
    from kkrunner.execution import MpiSpec
 
    spec = ExecutionSpec(["serial-program"], mpi_argv=["mpi-program"], mpi=MpiSpec.from_value(4))
@@ -338,10 +348,14 @@ KKRunner is installed on the target.
 
 ``Run`` owns the transfer-resource handoff and failed attachment cleanup. Supervised execution retains an independent
 supervisor for receipts and recovery. A new supervised Run uses
-``submit_and_follow``: the launching operation creates a socketpair and passes
+``stream``: the launching operation creates a socketpair and passes
 one endpoint to the supervisor. The initial follower is installed before the
-program starts, without waiting for a later connection. The submission receipt
-is still persisted before releasing the supervisor. Local and SSH clients use
+program starts, without waiting for a later connection. The supervisor persists
+one receipt containing its native identity and initial state before releasing the
+producer; the same receipt is updated until the final outcome is acknowledged.
+The submission key must identify a unique launch. Finish active supervised
+runs with their original version before switching to this receipt format.
+Local and SSH clients use
 the same streaming-call contract for acceptance, output and terminal facts.
 Later attachment uses the named FOLLOW socket. Cancelling observation closes
 only the follower; a detached calculation continues. The separate backend

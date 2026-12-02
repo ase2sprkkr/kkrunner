@@ -6,7 +6,6 @@ Live and historical callers own their resources and storage boundaries.
 
 from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunFileState, RunState
 from kkrunner.files.transport import requires_file_transfer
-from kkrunner.runs.records import _has_record_changes
 
 
 def collection_failure_phase(target, files, file_state=RunFileState.COLLECTING):
@@ -16,31 +15,32 @@ def collection_failure_phase(target, files, file_state=RunFileState.COLLECTING):
             else FailurePhase.FILES)
 
 
-def skipped_collection_fields(target, files):
-    """No producer ran; skip pending outputs but retain existing file failures."""
-    files = files.with_outputs(files.outputs.settle_pending_files())
-    failed = files.outputs.first_failed_file
-    return dict(
-        files=files,
-        file_state=RunFileState.FAILED if failed else RunFileState.DONE,
-        file_failure_phase=collection_failure_phase(target, files) if failed else None,
-        file_message=(failed.availability_message or "File collection failed") if failed else None,
-    )
+def skipped_collection_fields(target, files, *, preprocessing_error=None):
+    """Settle unused outputs, retaining a preparation error or an existing file failure."""
+    files = files.with_outputs(files.outputs.publish_results(pending=("skipped", None)))
+    phase, message = None, None
+    if preprocessing_error is not None:
+        phase, message = FailurePhase.PREPROCESSING, preprocessing_error
+    elif (failed := files.outputs.first_failed_file):
+        phase = collection_failure_phase(target, files)
+        message = failed.availability_message or "File collection failed"
+    return dict(files=files, file_state=RunFileState.FAILED if phase is not None else RunFileState.DONE,
+                file_failure_phase=phase, file_message=message)
 
 
 def collection_fields(record, *, files=None, collection_error=None):
-    """Classify committed producer facts and optional new file progress."""
+    """Classify a completed decision, or return None while collection is pending."""
     producer_error = record.file_message if record.file_failure_phase == FailurePhase.OUTPUT else None
     if files is None:
         files = record.files
         if collection_error is not None and producer_error is None:
-            files = files.with_outputs(files.outputs.settle_pending_files(str(collection_error)))
+            files = files.with_outputs(files.outputs.publish_results(pending=("failed", str(collection_error))))
     target = record.execution.target
     phase = message = None
     state = RunFileState.FAILED
     if producer_error is not None:
         phase, message = FailurePhase.OUTPUT, producer_error
-        files = files.with_outputs(files.outputs.settle_pending_files(message))
+        files = files.with_outputs(files.outputs.publish_results(pending=("failed", message)))
     elif collection_error is not None:
         phase, message = collection_failure_phase(target, files, record.file_state), str(collection_error)
     elif record.failure_phase in NO_EXECUTION_FAILURES:
@@ -48,240 +48,188 @@ def collection_fields(record, *, files=None, collection_error=None):
     elif (failed := files.outputs.first_failed_file):
         phase = collection_failure_phase(target, files, record.file_state)
         message = failed.availability_message or "File collection failed"
-    elif files.outputs.captured_at is None:
-        state = record.file_state
+        files = files.with_outputs(files.outputs.publish_results(pending=("failed", message)))
+    elif files.outputs.captured_at is not None:
+        state = RunFileState.READY
     else:
-        state = (RunFileState.READY if record.processing_required and record.state != RunState.CANCELLED
-                 else RunFileState.DONE)
+        return None
     return dict(files=files, file_state=state, file_failure_phase=phase, file_message=message)
-
-
-def collect_result_files(record, *, publish=None, retrieve_ended=True):
-    """Collect under file ownership; return the confirmed checkpoint and final fields.
-
-    Only actual filesystem operations are classified as file failures.
-    Checkpoint writes and interrupts propagate to the completion boundary.
-    """
-    from subprocess import SubprocessError
-
-    from kkrunner.client.file_session import validate_collection, discover_results, collect_results
-
-    if not record.state.is_terminal or record.file_state == RunFileState.WAITING:
-        raise ValueError("File collection requires confirmed terminal output")
-    files = record.files
-    target = record.execution.target
-    fields = collection_fields(record)
-    if not fields["file_state"].is_finalizing or (
-        not retrieve_ended and requires_file_transfer(target, shared_filesystem=files.shared_filesystem)
-    ):
-        return record, fields, None
-
-    try:
-        validate_collection(target, files)
-    except (OSError, SubprocessError, RuntimeError, ValueError) as exc:
-        return record, collection_fields(record, collection_error=exc), exc
-
-    if record.file_state == RunFileState.DISCOVERING:
-        try:
-            files, error = discover_results(target, files, record.observed_status())
-        except Exception as exc:
-            error = exc
-        if error is not None:
-            if not isinstance(error, Exception):
-                raise error
-            return record, collection_fields(record, files=files, collection_error=error), error
-        record = (publish or record.update_files)(files=files, file_state=RunFileState.COLLECTING)
-        files = record.files
-
-    try:
-        files, error = collect_results(
-            target, files, record.observed_status(), sync=record.durable,
-            digest_regular_files=record.requires_file_digests,
-        )
-    except BaseException as exc:
-        error = exc
-    if error is not None and not isinstance(error, Exception):
-        (publish or record.update_files)(files=files, file_state=RunFileState.COLLECTING)
-        raise error
-
-    fields = collection_fields(record, files=files, collection_error=error)
-    if fields["file_state"].is_finalizing:
-        raise RuntimeError("Successful file collection did not capture its files")
-    return record, fields, error
 
 
 class ProcessingPending(RuntimeError):
     """Execution finished, but this observer does not own result processing."""
 
 
-def check_processing(record):
-    """Validate the phase before claiming or using captured results."""
-    if record.state == RunState.CANCELLED:
-        raise ValueError("Cancelled calculations cannot be postprocessed")
-    if not record.processing_required or not record.state.is_terminal:
-        raise ValueError("Processing requires an ended calculation and a declared processor")
-    if not (record.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
-            or (record.file_state == RunFileState.FAILED
-                and record.file_failure_phase == FailurePhase.POSTPROCESSING)):
-        raise ValueError("Only ready, failed or interrupted postprocessing can be retried")
-    if record.files.outputs.captured_at is None:
-        raise ValueError("Postprocessing requires captured artifacts")
+class CapturedResultUnavailable(RuntimeError):
+    """The selected captured result cannot be read from its original files."""
 
 
-def verify_processing_files(record):
-    """Verify provenance under file ownership, without creating a new baseline."""
-    from kkrunner.files.versions import FileState
-
-    manifest = record.files
-    if failed := manifest.outputs.first_failed_file:
-        raise OSError(failed.availability_message or "Output artifacts unavailable")
-    if manifest.outputs.state is not FileState.CURRENT:
-        raise ValueError("Postprocessing requires unchanged captured artifacts")
-
-
-def captured_outcome(record):
-    """Expose confirmed native facts and only captured named files."""
+def captured_outcome(record, *, include_error=True):
+    """Expose confirmed native facts and selected captured named files."""
     from kkrunner.runs.base import ExecutionOutcome
-    from kkrunner.files.manifest import InputFiles
+    from kkrunner.files.versions import current_input_file
 
     if not record.state.is_terminal:
         return ExecutionOutcome(state=record.state, return_code=record.return_code)
 
-    files = record.files
-    input_file = None
-    if isinstance(files.inputs, InputFiles) and (primary := files.input) is not None:
-        path = primary.local_path
-        if primary.kind == "directory":
-            from pathlib import Path
-            from kkrunner.files.versions import FileState, directory_state
+    return ExecutionOutcome(files=record.files, input_file=current_input_file(record.files),
+                            include_error=include_error,
+                            state=record.state, return_code=record.return_code)
 
-            current = directory_state(path) is FileState.CURRENT and all(
-                directory_state(entry.local_path) is FileState.CURRENT
-                if entry.kind == "directory" else
-                entry.version is not None and entry.version.is_current()
-                for entry in files.inputs
-                if entry.local_path is not None
-                and (entry.local_path != path or entry.kind != "directory")
-                and (entry.availability_state == "available" or entry.version is not None)
-                and Path(entry.local_path).is_relative_to(path)
-            )
+
+def read_captured_files(files, read, *, primary_only=False):
+    """Read captured membership with one pre/post check, independent of execution.
+
+    The callback receives the original input path selected for this read, or
+    None. Inspection needs only stdout; full processing needs all outputs.
+    """
+    from kkrunner.files.versions import FileState, current_input_file
+
+    outputs = files.outputs
+    if outputs.captured_at is None:
+        raise CapturedResultUnavailable("Captured output is unavailable: no authoritative file snapshot")
+    if primary_only:
+        stdout = outputs.stdout
+        if stdout is None or stdout.local_path is None or stdout.version is None:
+            raise CapturedResultUnavailable("output result file is unavailable")
+
+    def verify():
+        if primary_only:
+            state = stdout.version.state(stdout.local_path)
         else:
-            version = files.inputs.version(path)
-            current = version is not None and version.is_current()
-        if current:
-            input_file = path
-    stdout, stderr = files.outputs.stdout, files.outputs.stderr
-    return ExecutionOutcome(
-        input_file=input_file,
-        output_file=stdout.local_path if stdout is not None and stdout.version is not None else None,
-        error_file=stderr.local_path if stderr is not None and stderr.version is not None else None,
-        state=record.state, return_code=record.return_code,
+            if (failed := outputs.first_failed_file):
+                raise OSError(failed.availability_message or "Output files unavailable")
+            state = outputs.state
+        if state is not FileState.CURRENT:
+            raise ValueError(f"Postprocessing requires unchanged captured files ({state.value})")
+
+    try:
+        verify()
+    except (OSError, ValueError) as exc:
+        if primary_only:
+            raise CapturedResultUnavailable(f"historical output is unavailable: {exc}") from exc
+        raise
+    input_file = current_input_file(files)
+    result = read(input_file)
+    try:
+        verify()
+    except (OSError, ValueError) as exc:
+        raise CapturedResultUnavailable(
+            "historical output disappeared or changed during parsing" if primary_only
+            else "Historical files changed during postprocessing"
+        ) from exc
+    if (primary_only or input_file is not None) and current_input_file(files) != input_file:
+        raise CapturedResultUnavailable(
+            "historical input changed during parsing" if primary_only
+            else "Original input changed during postprocessing"
+        )
+    return result
+
+
+def read_captured_result(record, process_result, *, primary_only=False):
+    """Apply the execution contract, then read the same captured file model."""
+    from kkrunner.runs.base import ExecutionOutcome
+
+    if not record.state.is_terminal or record.failure_phase in NO_EXECUTION_FAILURES:
+        raise CapturedResultUnavailable("Captured output is unavailable: no authoritative file snapshot")
+
+    return read_captured_files(
+        record.files,
+        lambda input_file: process_result(ExecutionOutcome(
+            files=record.files, input_file=input_file, state=record.state,
+            return_code=record.return_code, include_error=not primary_only,
+        )),
+        primary_only=primary_only,
     )
 
 
 def complete_processing(record, process_result, *, publish=None):
-    """Execute and publish one claimed attempt, without reclassifying a write error."""
-    from kkrunner.files.versions import FileState
-
-    # The claim can confirm cancellation; never invoke its processor.
-    if record.state == RunState.CANCELLED:
-        return publish_completion(record, dict(file_state=RunFileState.DONE),
-                                  publish=publish)
+    """Publish a completed attempt; interruption retains its processing claim."""
+    if record.file_state == RunFileState.DONE:
+        # The claim settled a cancelled calculation without starting processing.
+        return record, captured_outcome(record), None
+    result = error = None
     try:
-        result = process_result(captured_outcome(record))
-        if record.files.outputs.state is not FileState.CURRENT:
-            raise RuntimeError("Historical artifacts changed during postprocessing")
-    except BaseException as exc:
-        return publish_completion(record, failed_file_fields(record, exc), exc, publish=publish)
-    return publish_completion(record, dict(file_state=RunFileState.POSTPROCESSED),
-                              result=result, publish=publish)
+        result = read_captured_result(record, process_result)
+    except Exception as exc:
+        fields = dict(file_state=RunFileState.FAILED, file_failure_phase=FailurePhase.POSTPROCESSING,
+                      file_message=str(exc))
+        result, error = None, exc
+    else:
+        fields = dict(file_state=RunFileState.POSTPROCESSED)
+    return (publish or record.update_files)(**fields), result, error
 
 
-def publish_file_fields(record, fields, *, publish=None):
-    """Publish through the owner; history need not write unchanged facts."""
-    if publish is not None:
-        return publish(**fields)
-    if _has_record_changes(record, fields):
-        return record.update_files(**fields)
-    return record
+def finish_files(record, *, publish=None, close_error=None, collect=True, retrieve_ended=True):
+    """Settle confirmed file collection, independently of application processing.
 
-
-def failed_file_fields(record, exc, *, phase=None):
-    """Classify an actual operation failure, preserving captured evidence."""
-    if phase is None:
-        if record.file_state == RunFileState.POSTPROCESSING:
-            phase = FailurePhase.POSTPROCESSING
-        else:
-            phase = collection_failure_phase(record.execution.target, record.files, record.file_state)
-    return dict(file_state=RunFileState.FAILED, file_failure_phase=phase,
-                file_message=str(exc))
-
-
-def publish_completion(record, fields, error=None, *, publish=None, result=None):
-    """Publish completed file facts, preserving an unconfirmed write as an operation error."""
-    if fields["file_state"] == RunFileState.FAILED:
-        if error is None:
-            error = OSError(fields["file_message"] or "Run file processing failed")
-    try:
-        confirmed = publish_file_fields(record, fields, publish=publish)
-    except BaseException as exc:
-        # Even when an actual file operation failed, this publication may
-        # not have committed its diagnosis. Do not acknowledge the receipt.
-        return None, result, exc
-    return confirmed, result, error
-
-
-def finish_files(record, *, publish=None, close_error=None, retrieve_ended=True,
-                 process_result=None):
-    """Complete confirmed output under ownership, synchronously.
-
-    Return (confirmed record, processed application result, error). A pending phase
-    returns its confirmed record; only an unconfirmed operation returns no record.
-    An interrupted collection keeps its committed checkpoint for explicit retry.
-    History supplies no processor; a live owner can continue from READY directly.
+    With collect=False, settle only known facts without filesystem collection.
+    Return (confirmed record, error). Interrupted or unconfirmed writes raise,
+    retaining their recoverable checkpoint.
     """
+    from subprocess import SubprocessError
+    from kkrunner.client.file_session import validate_collection, discover_results, collect_results
+
     if not record.state.is_terminal:
         raise ValueError("Completion requires a confirmed terminal execution state")
+    if not record.file_state.is_finalizing:
+        # A late cancellation of an already captured result is the only
+        # remaining completion work outside discovery and collection.
+        if close_error is None and record.file_completion_pending:
+            record = (publish or record.update_files)(file_state=RunFileState.DONE)
+        return record, close_error if record.is_active else None
 
-    try:
-        if not record.is_active:
-            return record, None, None
-        if close_error is not None:
-            if record.file_state.is_finalizing:
-                fields = collection_fields(record, collection_error=close_error)
-                if fields["file_failure_phase"] == FailurePhase.OUTPUT:
-                    close_error = OSError(fields["file_message"])  # The confirmed producer error wins.
-            else:
-                fields = failed_file_fields(record, close_error)
-            return publish_completion(record, fields, close_error, publish=publish)
-        if record.file_state == RunFileState.WAITING:
-            return record, None, None
-        if record.file_state not in (RunFileState.READY, RunFileState.POSTPROCESSING):
-            record, fields, error = collect_result_files(
-                record, publish=publish, retrieve_ended=retrieve_ended,
-            )
-            receipt, result, error = publish_completion(
-                record, fields, error, publish=publish,
-            )
-            if receipt is None or receipt.file_state != RunFileState.READY:
-                return receipt, result, error
-            record = receipt
-        if record.state == RunState.CANCELLED:
-            return publish_completion(
-                record, dict(file_state=RunFileState.DONE),
-                publish=publish,
-            )
-        if record.file_state == RunFileState.POSTPROCESSING or process_result is None:
-            return record, None, None
+    error = close_error
+    files, target = record.files, record.execution.target
+    fields = collection_fields(record, collection_error=error)
+    if fields is None:
+        if not collect or not target.available or (
+            not retrieve_ended and requires_file_transfer(target, shared_filesystem=files.shared_filesystem)
+        ):
+            return record, None
         try:
-            check_processing(record)
-            verify_processing_files(record)
-        except BaseException as exc:
-            fields = failed_file_fields(record, exc, phase=FailurePhase.POSTPROCESSING)
-            return publish_completion(record, fields, exc, publish=publish)
-        claimed = (publish or record.update_files)(file_state=RunFileState.POSTPROCESSING)
-        return complete_processing(claimed, process_result, publish=publish)
-    except BaseException as exc:
-        # In particular, a claim or checkpoint publication can fail after commit.
-        # Neither the caller nor this function may manufacture a file failure then.
-        return None, None, exc
+            validate_collection(target, files)
+        except (OSError, SubprocessError, RuntimeError, ValueError) as exc:
+            files, error = None, exc
+
+        if error is None and record.file_state == RunFileState.DISCOVERING:
+            stream_decision = None
+            if record.failure_phase in (FailurePhase.FILES, FailurePhase.OUTPUT):
+                stream_decision = "failed", record.message or "Output publication failed"
+            elif record.state == RunState.FAILED and record.failure_phase != FailurePhase.EXECUTION:
+                stream_decision = "skipped", None
+            try:
+                files, error = discover_results(
+                    target, files, require_outputs=record.state == RunState.FINISHED and record.return_code == 0,
+                    local_stream_decision=stream_decision,
+                )
+            except Exception as exc:
+                files, error = None, exc
+            if error is None:
+                record = (publish or record.update_files)(files=files, file_state=RunFileState.COLLECTING)
+                files = record.files
+            elif not isinstance(error, Exception):
+                raise error
+
+        # A newly confirmed no-producer outcome must not start transfer.
+        if error is None and record.failure_phase not in NO_EXECUTION_FAILURES:
+            try:
+                files, error = collect_results(
+                    target, files, sync=record.durable,
+                    digest_regular_files=record.requires_file_digests,
+                )
+            except Exception as exc:
+                files, error = None, exc
+            if error is not None and not isinstance(error, Exception):
+                if files is not record.files:
+                    (publish or record.update_files)(files=files, file_state=RunFileState.COLLECTING)
+                raise error
+        fields = collection_fields(record, files=files, collection_error=error)
+        if fields is None:
+            raise RuntimeError("Successful file collection did not capture its files")
+
+    record = (publish or record.update_files)(**fields)
+    if record.file_state == RunFileState.FAILED and (
+            error is None or record.file_failure_phase == FailurePhase.OUTPUT):
+        error = OSError(record.file_message if record.file_message is not None else "Run file processing failed")
+    return record, error

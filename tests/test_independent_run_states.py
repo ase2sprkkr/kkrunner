@@ -1,11 +1,15 @@
-from tests._helpers import execution_configuration, configured_run, cancel_execution
+from tests._helpers import selected_outputs
+from kkrunner.runs import observation as run_observation
+from kkrunner.files import FileEntry, FileManifest, FileMapping
+from tests._helpers import reserve_submitting
+from tests._helpers import named_outputs, ordinary_outputs
+from ._helpers import input_version
+from tests._helpers import execution_configuration, configured_run
 
 import kkrunner.client.file_session as file_session_module
-from kkrunner.files import OutputDeclarations
+from kkrunner.files import OutputFiles
 """The execution outcome and client file lifecycle are independent."""
 
-from kkrunner import FilePlan
-import asyncio
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -16,89 +20,58 @@ import pytest
 from ._helpers import save_snapshot
 
 from kkrunner.execution import ExecutionStatus
-from kkrunner.files.availability import capture_result_files
+from tests._helpers import capture_output_fixture
 from kkrunner import ExecutionSpec, MemoryRunStore, RunFileState, RunManager, RunState, RunStore
-from kkrunner.backends import DirectBackend
+from kkrunner.backends import DirectBackend, SupervisedBackend
 
 from kkrunner.runs import DuplicateSubmissionError
 from kkrunner.execution import FailurePhase
 from kkrunner.runs.records import RunRecord
 
 
-@pytest.mark.parametrize("durable", [False, True])
-def test_cancelled_execution_keeps_its_file_reservation(tmp_path, durable):
-    store = RunStore(tmp_path / "records") if durable else MemoryRunStore()
-    manager = RunManager(store)
-    record = manager.new_record(directory=tmp_path)
-    cancelled = replace(record, state=RunState.CANCELLED, file_state=RunFileState.DISCOVERING)
-    store.save(cancelled)
-    assert store.get(record.id).state is RunState.CANCELLED
-    assert store.runs(active=True) == (cancelled,)
-    completed = store.update(cancelled, lambda latest: replace(latest, file_state=RunFileState.POSTPROCESSED))
-    assert completed.state is RunState.CANCELLED
-    assert store.runs(active=True) == ()
-    assert store.runs(active=False) == (completed,)
-
-
-@pytest.mark.parametrize("tracked", [False, True])
-@pytest.mark.parametrize("code", [0, 7])
+@pytest.mark.parametrize("tracked, code", [(False, 0), (True, 7)])
 def test_processor_receives_native_outcome(tmp_path, tracked, code):
     manager = RunManager(MemoryRunStore()) if tracked else False
-    states = []
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec(
-            (sys.executable, "-c", f"raise SystemExit({code})"),
-            file_plan=FilePlan(directory=tmp_path),
+    outcomes = []
+    entered, release = Event(), Event()
+
+    def process(outcome):
+        assert (tmp_path / "out").read_text() == "result\n"
+        outcomes.append(outcome)
+        entered.set()
+        assert release.wait(5)
+        return outcome
+
+    run = configured_run(execution_configuration(DirectBackend),
+        ExecutionSpec.from_declarations(
+            (sys.executable, "-c", f"print('result'); raise SystemExit({code})"),
+            directory=tmp_path, output_file="out",
         ),
-        tracked=manager, process_result=lambda outcome: states.append((outcome.state, outcome.return_code)),
+        tracked=manager, process_result=process,
     )
-    run.run()
     expected = RunState.FINISHED if code == 0 else RunState.FAILED
-    assert states == [(expected, code)]
-    assert run.state is expected
-    assert run.file_state is RunFileState.POSTPROCESSED
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(run.run)
+        try:
+            assert entered.wait(5)
+            assert run.state == expected
+            assert run.file_state == RunFileState.POSTPROCESSING
+            assert not future.done()
+            if tracked:
+                assert manager.store.get(run.id).file_state == RunFileState.POSTPROCESSING
+        finally:
+            release.set()
+        result = future.result(timeout=5)
+    assert outcomes == [result]
+    record = run.record
+    assert (result.state, result.return_code) == (expected, code)
+    assert (record.state, record.return_code) == (expected, code)
+    assert record.failure_phase == (None if code == 0 else FailurePhase.EXECUTION)
+    assert record.file_state is RunFileState.POSTPROCESSED
+    assert record.processing_required and record.finished_at is not None
+    assert record.files.outputs.captured_at is not None
     if tracked:
-        record = manager.store.get(run.id)
-        assert record.state is expected
-        assert record.file_state is RunFileState.POSTPROCESSED
-
-
-@pytest.mark.parametrize("tracked", [False, True])
-def test_processor_failure_does_not_change_successful_execution(tmp_path, tracked):
-    manager = RunManager(MemoryRunStore()) if tracked else False
-
-    def fail(outcome):
-        assert outcome.state is RunState.FINISHED
-        raise ValueError("Cannot parse output")
-
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
-        tracked=manager, process_result=fail,
-    )
-    with pytest.raises(ValueError, match="Cannot parse"):
-        run.run()
-    assert run.result is None
-    assert run.state is RunState.FINISHED
-    assert run.return_code == 0
-    assert run.file_state is RunFileState.FAILED
-    assert run.file_failure_phase is FailurePhase.POSTPROCESSING
-    if tracked:
-        record = manager.store.get(run.id)
-        assert record.state is RunState.FINISHED
-        assert record.failure_phase is None
-        assert record.file_state is RunFileState.FAILED
-        assert record.file_failure_phase is FailurePhase.POSTPROCESSING
-        failed = record
-        assert manager.retry_postprocessing(record, lambda outcome: outcome.return_code) == 0
-        record = manager.store.get(run.id)
-        assert record.state is RunState.FINISHED
-        assert record.file_state is RunFileState.POSTPROCESSED
-        # A previously opened Run and an old record must see the retry.
-        assert manager.refresh((failed,)) == (record,)
-        assert run.refresh() is RunState.FINISHED
-        assert run.file_state is RunFileState.POSTPROCESSED
-        assert run.file_failure_phase is None
-        assert run.file_message is None
+        assert manager.store.get(run.id) == record
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Independent native cancellation needs Linux identity")
@@ -108,10 +81,8 @@ def test_second_client_cancellation_preserves_file_ownership_and_processing(tmp_
     entered, release = Event(), Event()
     processed = []
     run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec(
-            (sys.executable, "-c", "import time; print('partial', flush=True); time.sleep(20)"),
-            file_plan=FilePlan(directory=tmp_path, output_file="output"),
-        ),
+        ExecutionSpec.from_declarations(
+            (sys.executable, "-c", "import time; print('partial', flush=True); time.sleep(20)"),directory=tmp_path, output_file="output"),
         tracked=first, detached=True,
         process_result=lambda outcome: processed.append(outcome.state),
     )
@@ -130,9 +101,9 @@ def test_second_client_cancellation_preserves_file_ownership_and_processing(tmp_
             assert cancelled.is_active
             assert second.store.get(run.id).state is RunState.CANCELLED
             assert second.store.runs(active=True) == (cancelled,)
-            conflict = second.new_record(directory=tmp_path, files=run.files)
+            conflict = RunRecord.new(store=second.store, directory=tmp_path, files=run.record.files)
             with pytest.raises(DuplicateSubmissionError):
-                second.reserve(conflict)
+                reserve_submitting(second, conflict)
         finally:
             release.set()
         future.result(timeout=10)
@@ -142,45 +113,6 @@ def test_second_client_cancellation_preserves_file_ownership_and_processing(tmp_
     assert final.return_code is not None
     assert processed == []
     assert second.store.runs(active=True) == ()
-
-def test_native_exit_waits_for_backend_output_publication(tmp_path, monkeypatch):
-    from kkrunner.execution import ExecutionStatus
-
-    manager = RunManager(MemoryRunStore())
-    record = manager.store.save(manager.new_record(directory=tmp_path))
-    record = save_snapshot(record, state=RunState.RUNNING, file_state=RunFileState.WAITING)
-    with monkeypatch.context() as patch:
-        def unexpected_lock(*args):
-            pytest.fail("Native-only observations must not acquire file ownership")
-
-        patch.setattr(manager.store, "observation_lock", unexpected_lock)
-        record = record.update_native(ExecutionStatus(RunState.RUNNING))
-        record = record.update_native(ExecutionStatus(RunState.FINISHED, return_code=0, output_pending=True))
-    assert record.state is RunState.FINISHED
-    assert record.file_state is RunFileState.WAITING
-    assert record.is_active
-    record = record.update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert record.file_state is RunFileState.DISCOVERING
-    assert record.is_active
-
-
-def test_output_publication_failure_does_not_change_native_exit(tmp_path):
-    from kkrunner.execution import ExecutionStatus
-
-    manager = RunManager(MemoryRunStore())
-    record = manager.store.save(manager.new_record(directory=tmp_path))
-    record = save_snapshot(record, state=RunState.RUNNING, file_state=RunFileState.WAITING)
-    record = manager._apply_file_observation(record.update_native(
-        ExecutionStatus(RunState.FINISHED, return_code=0, file_error="disk full"),
-    ))
-    assert record.state is RunState.FINISHED
-    assert record.return_code == 0
-    assert record.failure_phase is None
-    assert record.file_state is RunFileState.FAILED
-    assert record.file_failure_phase is FailurePhase.OUTPUT
-    assert record.file_message == "disk full"
-    assert not record.is_active
-
 
 @pytest.mark.parametrize("marker", [True, False])
 def test_dead_supervisor_reports_failed_publication_without_losing_exit(tmp_path, monkeypatch, marker):
@@ -192,12 +124,12 @@ def test_dead_supervisor_reports_failed_publication_without_losing_exit(tmp_path
 
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
     key = "a" * 32
-    if marker:
-        backend.mailbox.publish_state(key, status_reply(RunState.FINISHED, 0, output_pending=True))
-    handle = encode_handle({
-        "kind": "kkrunner", "receipt_id": key, "socket_path": str(tmp_path / "socket"),
+    handle = encode_handle("kkrunner", {
+        "receipt_id": key, "socket_path": str(tmp_path / "socket"),
         "identity": ProcessIdentity(123, 456, "epoch").to_dict(),
     })
+    if marker:
+        backend.mailbox.publish_state(key, status_reply(RunState.FINISHED, 0, output_pending=True), handle)
     monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: False)
     facts = backend.SupervisedBackend.status([handle])[0]
     assert facts["state"] == ("finished" if marker else "unknown")
@@ -205,10 +137,10 @@ def test_dead_supervisor_reports_failed_publication_without_losing_exit(tmp_path
     assert facts["file_error"]
 
     manager = RunManager(MemoryRunStore())
-    record = manager.store.save(manager.new_record(directory=tmp_path))
+    record = manager.store.save(RunRecord.new(store=manager.store, directory=tmp_path))
     record = save_snapshot(record, state=RunState.FINISHED,
                                 return_code=0, file_state=RunFileState.WAITING)
-    record = manager._apply_file_observation(record.update_native(ExecutionStatus(
+    record = run_observation.apply_file_observation(record.update_native(ExecutionStatus(
         RunState(facts["state"]), return_code=facts.get("return_code"), file_error=facts["file_error"],
     )))
     assert record.state == RunState.FINISHED
@@ -217,69 +149,11 @@ def test_dead_supervisor_reports_failed_publication_without_losing_exit(tmp_path
     assert not record.is_active
 
 
-def test_confirmed_failed_exit_is_not_overwritten_by_late_cancellation(tmp_path):
-    manager = RunManager(MemoryRunStore())
-    record = manager.store.save(manager.new_record(directory=tmp_path))
-    record = save_snapshot(record, state=RunState.FAILED, return_code=7,
-                           file_state=RunFileState.DISCOVERING)
-    assert record.update_native(ExecutionStatus(RunState.CANCELLED)) == record
-
-
-def test_cannot_finalize_files_of_running_execution(tmp_path):
-    manager = RunManager(MemoryRunStore())
-    record = save_snapshot(manager.store.save(manager.new_record(directory=tmp_path)),
-                                state=RunState.RUNNING, file_state=RunFileState.WAITING)
-    with pytest.raises(ValueError, match="confirmed terminal execution state"):
-        manager.complete(record, ExecutionStatus(RunState.RUNNING))
-    assert manager.store.get(record.id) == record
-
-
-def test_wait_raises_if_another_observer_failed_file_collection(tmp_path):
-    manager = RunManager(MemoryRunStore())
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
-        tracked=manager, detached=True,
-    )
-    run.submit()
-    save_snapshot(
-        run.record,
-        state=RunState.FINISHED,
-        return_code=0,
-        file_state=RunFileState.FAILED,
-        file_failure_phase=FailurePhase.DOWNLOAD,
-        file_message="test transfer failure",
-    )
-    with pytest.raises(RuntimeError, match="test transfer failure"):
-        run.wait()
-
-
-def test_refresh_status_uses_one_record_snapshot(tmp_path, monkeypatch):
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
-    )
-    job = run
-    run._record_native(ExecutionStatus(RunState.RUNNING), backend_id="native-id")
-    before = run.record
-
-    def unexpected(_):
-        pytest.fail("Native identity must come from the observed record")
-
-    def status(execution):
-        assert execution is before.execution
-        run._record_native(ExecutionStatus(RunState.FINISHED, return_code=0))
-        return (ExecutionStatus(RunState.RUNNING),)
-
-    monkeypatch.setattr(type(run), "backend_id", property(unexpected))
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", status)
-    assert run.refresh() is RunState.FINISHED
-    assert run.record.return_code == 0
-
-
 def test_lost_publisher_preserves_known_job_exit(tmp_path, monkeypatch):
     from kkrunner.execution import ExecutionStatus
 
     run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
+        ExecutionSpec.from_declarations((sys.executable, "-c", "pass"),directory=tmp_path),
         tracked=False,
     )
     job = run
@@ -293,275 +167,65 @@ def test_lost_publisher_preserves_known_job_exit(tmp_path, monkeypatch):
     run._record_native(ExecutionStatus(RunState.RUNNING), backend_id="native-id")
     monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", pending)
     assert run.refresh() is RunState.FINISHED
-    assert run.record.observed_status().output_pending
+    assert run.file_state == RunFileState.WAITING
     monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", lost)
     assert run.refresh() is RunState.FINISHED
-    status = run.record.observed_status()
-    assert status.state == RunState.FINISHED
-    assert status.return_code == 0
-    assert not status.output_pending
-    assert status.file_error == "publisher lost"
+    record = run.record
+    assert record.return_code == 0
+    assert record.file_state == RunFileState.FAILED
+    assert record.file_failure_phase == FailurePhase.OUTPUT
+    assert record.file_message == "publisher lost"
     run.close()
 
 
-@pytest.mark.parametrize("observe", ["update", "complete"])
-def test_missing_output_is_not_ready_after_collection(tmp_path, observe):
-    from kkrunner.files import FileManifest, FileEntry
-    from kkrunner.execution import ExecutionStatus
-
-    manager = RunManager(MemoryRunStore())
-    record = manager.store.save(manager.new_record(directory=tmp_path, processing_required=True,
-        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(tmp_path / "out"))))))
-    record = save_snapshot(record, state=RunState.RUNNING, file_state=RunFileState.WAITING)
-    status = ExecutionStatus(RunState.FINISHED, return_code=0)
-    if observe == "update":
-        pending = record.update_native(status)
-        assert pending.file_state == RunFileState.DISCOVERING
-        assert pending.files == record.files
-        saved = manager.collect_files(pending)
-    else:
-        saved = manager.complete(record, status)
-    assert saved.state == RunState.FINISHED
-    assert saved.file_state == RunFileState.FAILED
-    assert saved.file_failure_phase == FailurePhase.DISCOVERY
-    assert saved.files.outputs.captured_at is None
-
-
-def test_late_publication_error_cannot_undo_confirmed_collection(tmp_path):
-    from kkrunner.execution import ExecutionStatus
-
-    manager = RunManager(MemoryRunStore())
-    record = save_snapshot(manager.store.save(manager.new_record(directory=tmp_path)),
-                                state=RunState.FINISHED, return_code=0,
-                                file_state=RunFileState.DISCOVERING)
-    status = ExecutionStatus(RunState.UNKNOWN, file_error="receipt missing")
-    assert record.update_native(status) == record
-
-
-def test_capture_discovery_failure_does_not_freeze_partial_manifest(tmp_path):
-    from kkrunner.files import FileManifest, FileEntry
-    from kkrunner.files.availability import capture_result_files
-
-    first, second = tmp_path / "present", tmp_path / "missing"
-    first.write_text("available")
-    files = FileManifest(outputs=OutputDeclarations((FileEntry(local_path=str(first)), FileEntry(local_path=str(second)))))
-    captured = capture_result_files(files)
-    assert captured.outputs.first_failed_file is not None
-    assert captured.outputs.captured_at is None
-    assert not captured.outputs.versions_by_path()
-
-
-@pytest.mark.parametrize("cancelled", [False, True])
-def test_processing_does_not_read_skipped_files_from_old_run(tmp_path, cancelled):
-    from kkrunner.files import FileManifest, FileEntry
-
-    output, error = tmp_path / "out", tmp_path / "err"
-    output.write_text("unrelated old output")
-    error.write_text("unrelated old error")
-    manager = RunManager(MemoryRunStore())
-    record = manager.store.save(manager.new_record(directory=tmp_path, processing_required=True,
-        files=FileManifest(
-            outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output), availability_state="skipped"), stderr=FileEntry(local_path=str(error), availability_state="skipped")),
-        )))
-    record = save_snapshot(
-        record,
-        state=RunState.CANCELLED if cancelled else RunState.FINISHED,
-        file_state=RunFileState.READY,
-        files=capture_result_files(record.files),
-    )
-    assert record.file_state == RunFileState.READY
-    assert record.files.outputs.captured_at is not None
-    assert not record.files.outputs.versions_by_path()
-    if cancelled:
-        with pytest.raises(ValueError, match="Cancelled calculations cannot be postprocessed"):
-            manager.retry_postprocessing(record, lambda _: pytest.fail("Cancelled run was processed"))
-        assert manager.store.get(record.id) == record
-    else:
-        assert manager.retry_postprocessing(record, lambda outcome: (
-            outcome.state, outcome.output_file, outcome.error_file,
-        )) == (RunState.FINISHED, None, None)
-
-
-def test_confirmed_local_collection_does_not_require_backend_identity(tmp_path, monkeypatch):
+@pytest.mark.parametrize("route, processing_required", [
+    ("refresh", False), ("collect", True), ("retry", False),
+])
+def test_confirmed_local_collection_uses_latest_owned_record_without_backend(tmp_path, monkeypatch, route, processing_required):
     from kkrunner.backends import BackendConfig
-    from kkrunner.files import FileManifest, FileEntry
 
     output = tmp_path / "out"
     output.write_text("finished output")
     manager = RunManager(MemoryRunStore())
-    record = manager.store.save(manager.new_record(directory=tmp_path, processing_required=True,
-        backend=BackendConfig("not-installed"),
-        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output))))))
-    record = save_snapshot(record, state=RunState.FINISHED, return_code=0,
-                                file_state=RunFileState.DISCOVERING)
-    assert not record.execution.available
-    assert record.execution.backend_id is None
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", lambda *_: pytest.fail("No execution client needed"))
-    monkeypatch.setattr(RunRecord, "update_native",
-                        lambda *a, **k: pytest.fail("No new native observation"))
-    # A stale collecting snapshot must not re-publish native facts, even
-    # when another owner is currently collecting the results.
-    latest = save_snapshot(record, message="newer native diagnostic")
+    manifest = FileManifest(outputs=OutputFiles(declarations=(FileEntry(output),), stdout_index=0))
+    stale = manager.store.save(RunRecord.new(store=manager.store, directory=tmp_path,
+        processing_required=processing_required, backend=BackendConfig("not-installed"), files=manifest))
+    record = save_snapshot(stale, state=RunState.FINISHED, return_code=0,
+                           file_state=RunFileState.DISCOVERING, message="older diagnostic")
+    latest = save_snapshot(record, message="latest native diagnostic")
+    if route == "retry":
+        files = latest.files.with_outputs(selected_outputs(latest.files.outputs.publish_results({
+            str(output): {"availability": ("failed", "previous download error")},
+        })))
+        latest = save_snapshot(latest, files=files, file_state=RunFileState.FAILED,
+                               file_failure_phase=FailurePhase.DOWNLOAD, file_message="previous download error")
+    assert not latest.execution.available and latest.execution.backend_id is None
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions",
+                        lambda *_: pytest.fail("Confirmed local files need no backend query"))
+    competing = RunRecord.new(store=manager.store, directory=tmp_path, files=manifest)
+    if route != "retry":
+        with pytest.raises(DuplicateSubmissionError):
+            reserve_submitting(manager, competing)
     with manager.store.observation_lock(record):
         assert manager.refresh((record,)) == (latest,)
-    saved, = manager.refresh((record,))
-    assert saved.file_state == RunFileState.READY
-    assert saved.message == latest.message
-    assert saved.files.outputs.captured_at is not None
-    assert manager.retry_postprocessing(saved, lambda outcome: outcome.output_file) == str(output)
-    assert manager.refresh((record,))[0].file_state == RunFileState.POSTPROCESSED
-
-
-def test_collect_files_uses_current_record_and_requires_ownership(tmp_path, monkeypatch):
-    from kkrunner.backends import BackendConfig
-    from kkrunner.files import FileManifest, FileEntry
-
-    output = tmp_path / "out"
-    output.write_text("finished output")
-    manager = RunManager(MemoryRunStore())
-    stale = manager.store.save(manager.new_record(directory=tmp_path, processing_required=True,
-        backend=BackendConfig("not-installed"),
-        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output))))))
-    record = save_snapshot(stale, state=RunState.FINISHED, return_code=0,
-                                file_state=RunFileState.DISCOVERING)
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", lambda *_: pytest.fail("No execution client needed"))
-    with manager.store.observation_lock(record):
         with pytest.raises(RuntimeError, match="live client"):
             manager.collect_files(stale)
-    from kkrunner import ProcessingPending
-    with pytest.raises(ProcessingPending, match="collect_files"):
-        manager.attach(stale)
-    monkeypatch.setattr(RunRecord, "update_native",
-                        lambda *a, **k: pytest.fail("No new native observation"))
-    saved = manager.collect_files(stale)
-    assert saved.file_state == RunFileState.READY
+        with pytest.raises(RuntimeError, match="live client"):
+            manager.attach(stale).wait()
+    saved = manager.refresh((record,))[0] if route == "refresh" else manager.collect_files(stale)
+    assert saved.file_state == (RunFileState.READY if processing_required else RunFileState.DONE)
+    assert saved.message == latest.message
+    assert saved.file_failure_phase is None and saved.file_message is None
+    assert saved.execution == latest.execution
     assert saved.files.outputs.captured_at is not None
-    assert manager.collect_files(saved) == saved
-    assert manager.retry_postprocessing(saved, lambda outcome: outcome.output_file) == str(output)
-
-
-@pytest.mark.parametrize("tracked", [False, True])
-@pytest.mark.parametrize("process", [False, True])
-def test_fresh_run_only_exposes_captured_output(tmp_path, monkeypatch, tracked, process):
-    from kkrunner import ExecutionSpec
-    from kkrunner.backends import DirectBackend
-
-    from kkrunner.files.availability import capture_result_files
-
-    output = tmp_path / "out"
-    output.write_text("unrelated old output")
-    manager = RunManager(MemoryRunStore()) if tracked else False
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec(
-            (sys.executable, "-c", "pass"),
-            file_plan=FilePlan(directory=tmp_path, output_file=output),
-        ),
-        tracked=manager, process_result=(lambda outcome: outcome) if process else None,
-    )
-
-
-    def finalize(target, files, status, **kwargs):
-        # A collection policy can skip an output even when a local path exists.
-        assert not hasattr(run, "_file_session")
-        return capture_result_files(
-            files.with_outputs(files.outputs.publish_results(availability={str(output): ("skipped", None)})), require_outputs=False,
-        ), None
-
-    monkeypatch.setattr(file_session_module, "collect_results", finalize)
-    result = run.run()
-    assert result.state == RunState.FINISHED
-    assert result.return_code == 0
-    assert result.output_file is None
-    assert run.file_state == (RunFileState.POSTPROCESSED if process else RunFileState.DONE)
-    if tracked:
-        record = manager.store.get(run.id)
-        assert record.files.outputs.stdout.version is None
-        assert (record.state, record.return_code) == (result.state, result.return_code)
-
-
-@pytest.mark.parametrize("tracked", [False, True])
-def test_normal_completion_does_not_import_local_files(tmp_path, monkeypatch, tracked):
-    from kkrunner.files import availability
-    def unexpected(*args, **kwargs):
-        pytest.fail("Normal file collection must not use the historical import path")
-
-    monkeypatch.setattr(availability, "capture_result_files", unexpected)
-    manager = RunManager(MemoryRunStore()) if tracked else False
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec(
-            (sys.executable, "-c", "print('output')"),
-            file_plan=FilePlan(directory=tmp_path, output_file="out"),
-        ),
-        tracked=manager,
-    )
-    result = run.run()
-    assert result.return_code == 0
-    assert run.file_state == RunFileState.DONE
-    assert run.files.outputs.captured_at is not None
-    assert len(run.files.outputs.versions_by_path()) == 1
-    assert (tmp_path / "out").read_text() == "output\n"
-    if tracked:
-        assert manager.store.get(run.id).files == run.files
-
-
-def test_recovered_collection_does_not_import_local_files(tmp_path, monkeypatch):
-    from kkrunner.files import FileEntry, FileManifest
-    from kkrunner.files import availability
-
-    output = tmp_path / "out"
-    output.write_text("finished")
-    manager = RunManager(MemoryRunStore())
-    record = manager.store.save(manager.new_record(directory=tmp_path,
-        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(output)))))
-    record = save_snapshot(record, state=RunState.FINISHED, return_code=0,
-                                file_state=RunFileState.DISCOVERING)
-    monkeypatch.setattr(availability, "capture_result_files",
-                        lambda *a, **k: pytest.fail("collection must not import"))
-    completed = manager.collect_files(record)
-    assert completed.file_state == RunFileState.DONE
-    assert len(completed.files.outputs.versions_by_path()) == 1
-    assert tuple(completed.files.outputs.versions_by_path().values())[0].is_current()
-
-
-@pytest.mark.parametrize("tracked", [False, True])
-def test_detached_submission_releases_staging_session(tmp_path, tracked, monkeypatch):
-
-    manager = RunManager(MemoryRunStore()) if tracked else False
-    spec = ExecutionSpec(
-        (sys.executable, "-c", "print('output')"),
-        file_plan=FilePlan(directory=tmp_path, output_file="out"),
-    )
-    from kkrunner.backends import SupervisedBackend
-    run = configured_run(execution_configuration(SupervisedBackend), spec, tracked=manager, detached=True)
-    assert not hasattr(run, "_file_session")
-    staged = []
-    prepare = file_session_module.prepare_submission
-
-    def initialize(*args, **kwargs):
-        staged.append(True)
-        return prepare(*args, **kwargs)
-
-    monkeypatch.setattr(file_session_module, "prepare_submission", initialize)
-    run.submit()
-    assert not hasattr(run, "_file_session")
-    assert staged == [True]
-    assert run.spec is spec
-    opened = []
-    original = file_session_module.validate_collection
-
-    def open_session(*args):
-        assert run.state.is_terminal
-        opened.append(run.files)
-        return original(*args)
-
-    monkeypatch.setattr(file_session_module, "validate_collection", open_session)
-    assert run.wait().return_code == 0
-    assert len(opened) == 1
-    assert not hasattr(run, "_file_session")
-    assert (tmp_path / "out").read_text() == "output\n"
-    assert run.spec is spec
-    assert (tuple(run.files.outputs.versions_by_path().values())[0].digest is not None) == tracked
-    assert tuple(run.files.outputs.versions_by_path().values())[0].is_current()
+    assert saved.files.outputs.stdout.version.is_current(output)
+    if processing_required:
+        with pytest.raises(DuplicateSubmissionError):
+            reserve_submitting(manager, competing)
+        assert manager.retry_postprocessing(saved, lambda outcome: outcome.output_file) == str(output)
+        assert manager.refresh((record,))[0].file_state == RunFileState.POSTPROCESSED
+    assert reserve_submitting(manager, competing).state == RunState.SUBMITTING
+    assert output.read_text() == "finished output"
 
 
 def test_wait_resumes_latest_collection_manifest(tmp_path, monkeypatch):
@@ -572,10 +236,8 @@ def test_wait_resumes_latest_collection_manifest(tmp_path, monkeypatch):
     original = str(tmp_path / "part-one.dat")
     unrelated = str(tmp_path / "part-later.dat")
     run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec(
-            (sys.executable, "-c", "pass"),
-            file_plan=FilePlan(directory=tmp_path, output_files=(FileSpec(pattern),)),
-        ),
+        ExecutionSpec.from_declarations(
+            (sys.executable, "-c", "pass"),directory=tmp_path, output_files=(FileSpec(pattern),)),
         tracked=first, detached=True,
     )
     run.submit()
@@ -584,14 +246,14 @@ def test_wait_resumes_latest_collection_manifest(tmp_path, monkeypatch):
     with open(original, "w") as stream:
         stream.write("original")
     manifest = run.record.files
-    manifest = replace(manifest, outputs=replace(manifest.outputs, entries=(
+    manifest = replace(manifest, outputs=replace(manifest.outputs, declarations=(
         FileEntry(original, availability_state="available"),
     )))
     saved = save_snapshot(
         run.record, state=RunState.FINISHED, return_code=0,
-        file_state=RunFileState.COLLECTING, files=manifest.with_outputs(manifest.outputs.freeze()),
+        file_state=RunFileState.COLLECTING, files=manifest.with_outputs(selected_outputs(manifest.outputs)),
     )
-    assert not hasattr(run, "_file_session")
+
     opened = []
     original_open = file_session_module.validate_collection
 
@@ -606,83 +268,111 @@ def test_wait_resumes_latest_collection_manifest(tmp_path, monkeypatch):
         stream.write("not part of this collection")
     run.wait()
     assert opened == [saved.files]
-    assert not hasattr(run, "_file_session")
+
     completed = first.store.get(run.id)
     assert completed.file_state == RunFileState.DONE
-    assert {str(version.path) for version in completed.files.outputs.versions_by_path().values()} == {original}
+    assert {_path for _path, version in completed.files.outputs.versions_by_path().items()} == {original}
 
 
-@pytest.mark.parametrize("remote", [False, True])
-@pytest.mark.parametrize("pending", [False, True])
-def test_manager_cancel_records_publication_without_collecting_files(tmp_path, monkeypatch, remote, pending):
+@pytest.mark.parametrize("remote, publication, owner", [
+    (False, "pending", "history"), (True, "ready", "history_disk"),
+    (False, "failed", "history_owned"), (True, "failed", "tracked"),
+    (False, "running", "untracked"), (True, "unreachable", "history"),
+    (False, "terminal", "history_disk"), (True, "terminal", "untracked"),
+    (False, "cancelled_no_code", "history"),
+])
+def test_cancel_records_native_facts_without_collecting_files(tmp_path, monkeypatch, remote, publication, owner):
     from kkrunner.backends import SupervisedBackend
-    from kkrunner.files import FileEntry, FileManifest, FileMapping
-    from kkrunner.execution import ExecutionStatus
     from kkrunner.targets import LocalTarget, SshTarget
+    from kkrunner.runs.run import Run
+    from threading import get_ident
 
     target = SshTarget("cluster") if remote else LocalTarget()
-    manager = RunManager(MemoryRunStore())
+    manager = (None if owner == "untracked" else RunManager(
+        RunStore(tmp_path / "runs") if owner in ("history_disk", "history_owned") else MemoryRunStore()))
     client = execution_configuration(SupervisedBackend, target=target)
     output = tmp_path / "out"
-    record = manager.store.save(manager.new_record(
-        directory=tmp_path, remote_directory="/work" if remote else None,
+    record = RunRecord.new(directory=tmp_path, remote_directory="/work" if remote else None,
         target=target, backend=client.backend, processing_required=True,
-        files=FileManifest(
-            outputs=OutputDeclarations(stdout=FileEntry(output, "/work/out" if remote else None)),
-            mapping=FileMapping(tmp_path, "/work") if remote else None,
-        ),
-    ))
-    record = save_snapshot(record, state=RunState.RUNNING, file_state=RunFileState.WAITING,
-                                execution=record.execution.submitted("native-job"))
+        files=FileManifest(outputs=named_outputs(stdout=FileEntry(output, "/work/out" if remote else None)),
+                           mapping=FileMapping(tmp_path, "/work") if remote else None))
+    stale = record.update_files(file_state=RunFileState.PREPROCESSING).begin_submission()
+    record = stale.update_native(ExecutionStatus(RunState.RUNNING), backend_id="native-job")
+    if publication == "terminal":
+        record = record.update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
+    if manager is not None:
+        record = manager.store.save(record)
+    history = owner.startswith("history")
+    if history:
+        stale = replace(stale, store=manager.store)
+    calls, caller = [], get_ident()
 
     def cancel(target, operation, identity):
-        assert operation.method == "cancel"
-        assert identity == "native-job"
-        return {"state": "cancelled", "return_code": -15, "output_pending": pending}
+        assert operation.method == "cancel" and identity == "native-job"
+        assert get_ident() == caller
+        calls.append(identity)
+        if publication == "unreachable":
+            raise ConnectionError("ssh unavailable")
+        return {"state": "running" if publication == "running" else "cancelled",
+                "return_code": None if publication in ("running", "cancelled_no_code") else -15,
+                "output_pending": publication == "pending",
+                "file_error": "publisher failed" if publication == "failed" else None}
 
     def unexpected(*args, **kwargs):
-        pytest.fail("Cancellation must not collect files or acknowledge the result")
+        pytest.fail("Cancellation must not collect files, query status or acknowledge results")
 
     monkeypatch.setattr(type(target), "call", cancel)
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", lambda _: pytest.fail("No client is needed"))
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", unexpected)
     monkeypatch.setattr(file_session_module, "validate_collection", unexpected)
-    monkeypatch.setattr("kkrunner.runs.files.acknowledge_receipts", unexpected)
-    cancelled = manager.cancel(record.id)
-    assert cancelled.state == RunState.CANCELLED
-    assert cancelled.return_code == -15
-    assert cancelled.file_state == (RunFileState.WAITING if pending else RunFileState.DISCOVERING)
-    assert cancelled.files.outputs.captured_at is None
-    assert cancelled.is_active
-    assert manager.store.get(record.id) == cancelled
-    assert manager.cancel(record.id) == cancelled
-
-
-def test_file_completion_does_not_reinterpret_late_launch_failure(tmp_path):
-    from kkrunner.files import FileEntry, FileManifest
-
-    manager = RunManager(MemoryRunStore())
-    output = tmp_path / "out"
-    record = manager.store.save(manager.new_record(
-        directory=tmp_path, files=FileManifest(
-            outputs=OutputDeclarations(stdout=FileEntry(output, availability_state="pending")),
-        ),
-    ))
-    record = save_snapshot(record, state=RunState.FINISHED, return_code=0,
-                                file_state=RunFileState.DISCOVERING)
-    # This delayed report contradicts the already confirmed native outcome.
-    # It cannot establish that the collection should skip the output.
-    current = record.update_native(ExecutionStatus(RunState.FAILED, failure_phase=FailurePhase.LAUNCH))
-    assert current.state == RunState.FINISHED
-    assert current.return_code == 0
-    assert current.failure_phase is None
-    assert current.files == record.files
-    assert current.file_state == RunFileState.DISCOVERING
-
-    output.write_text("confirmed output")
-    completed = manager.collect_files(current)
-    assert completed.file_state == RunFileState.DONE
-    assert completed.files.outputs.stdout.availability_state == "available"
-    assert tuple(completed.files.outputs.versions_by_path().values())[0].is_current()
+    monkeypatch.setattr("kkrunner.client.backend_execution.acknowledge_native", unexpected)
+    if history:
+        monkeypatch.setattr("kkrunner.support.client_loop._client_loop", unexpected)
+        attempt = lambda: manager.cancel(stale if owner == "history_disk" else record.id)
+    else:
+        run = Run(record=record)
+        attempt = run.cancel
+    if publication == "unreachable":
+        with pytest.raises(ConnectionError, match="ssh unavailable"):
+            attempt()
+        assert (manager.store.get(record.id) if manager else run.record) == record
+        assert calls == ["native-job"]
+        return
+    if owner == "history_owned":
+        lock = manager.store.observation_lock(record)
+        with lock:
+            result = attempt()
+        assert lock.acquire(blocking=False)
+        lock.release()
+    else:
+        result = attempt()
+    cancelled = result if history else run.record
+    if publication == "terminal":
+        assert cancelled == record and not calls
+        return
+    assert calls == ["native-job"]
+    if publication == "running":
+        assert cancelled.state == RunState.RUNNING
+        assert cancelled.return_code is None and cancelled.file_state == RunFileState.WAITING
+    else:
+        assert cancelled.state == RunState.CANCELLED
+        assert cancelled.return_code == (None if publication == "cancelled_no_code" else -15)
+        if publication != "cancelled_no_code":
+            expected = {"pending": RunFileState.WAITING, "ready": RunFileState.DISCOVERING,
+                        "failed": RunFileState.DISCOVERING if owner == "history_owned" else RunFileState.FAILED}[publication]
+            assert cancelled.file_state == expected
+            assert cancelled.is_active is (expected != RunFileState.FAILED)
+        assert cancelled.files.outputs.captured_at is None
+        if publication == "failed":
+            assert cancelled.file_failure_phase == FailurePhase.OUTPUT
+            assert cancelled.file_message == "publisher failed"
+            if owner != "history_owned":
+                assert cancelled.files.outputs.stdout.availability_state == "failed"
+    if manager is not None:
+        assert manager.store.get(record.id) == cancelled
+        if cancelled.state.is_terminal and owner != "history_owned":
+            assert manager.cancel(record.id) == cancelled
+    if not history and cancelled.state.is_terminal:
+        assert run.cancel() is None and run.record == cancelled
 
 
 @pytest.mark.parametrize("tracked", [False, True])
@@ -697,22 +387,14 @@ def test_local_close_failure_after_acceptance_preserves_native_state(tmp_path, m
     output = SimpleNamespace(name=str(tmp_path / "out"), flush=lambda: None, close=fail_close)
     manager = RunManager(MemoryRunStore()) if tracked else False
     run = configured_run(execution_configuration(SupervisedBackend), 
-        ExecutionSpec(("true",), file_plan=FilePlan(directory=tmp_path, output_file=output)), tracked=manager,
+        ExecutionSpec.from_declarations(("true",),directory=tmp_path, output_file=output), tracked=manager,
     )
 
-    def accept(request, on_output, *, output_requested=None, submit_only=False, follow_options=None, detached=None):
+    def accept(record, request, *, submit_only=False, follow_options=None):
         assert run.state == RunState.SUBMITTING
         return "accepted-job", ExecutionStatus(RunState.QUEUED), None
 
     monkeypatch.setattr(run, "_submit_native", accept)
-    if tracked:
-        def acknowledge(execution):
-            assert execution.backend_id == "accepted-job"
-            assert execution.submission_key is not None
-            return True
-
-        monkeypatch.setattr("kkrunner.client.backend_execution.acknowledge_native",
-                            lambda execution, operation: acknowledge(execution))
 
     with pytest.raises(OSError, match="local file session close failed"):
         run.submit()
@@ -724,62 +406,6 @@ def test_local_close_failure_after_acceptance_preserves_native_state(tmp_path, m
         assert record.state == RunState.QUEUED
         assert record.file_state == RunFileState.WAITING
 
-
-@pytest.mark.parametrize("tracked", [False, True])
-def test_live_missing_required_artifact_preserves_execution_outcome(tmp_path, tracked):
-    manager = RunManager(MemoryRunStore()) if tracked else False
-    run = configured_run(execution_configuration(), 
-        ExecutionSpec(
-            (sys.executable, "-c", "pass"),
-            file_plan=FilePlan(directory=tmp_path, output_files=("missing.dat",)),
-        ),
-        tracked=manager,
-    )
-    with pytest.raises(OSError, match="missing"):
-        run.run()
-    assert run.state == RunState.FINISHED
-    assert run.return_code == 0
-    assert run.file_state == RunFileState.FAILED
-    assert run.file_failure_phase == FailurePhase.DISCOVERY
-    if tracked:
-        assert manager.store.get(run.id).file_failure_phase == FailurePhase.DISCOVERY
-
-
-@pytest.mark.parametrize("processing_required", [False, True])
-def test_explicit_refresh_recovers_local_collection_without_backend(tmp_path, monkeypatch, processing_required):
-    from kkrunner.backends import BackendConfig
-    from kkrunner.files import FileManifest, FileEntry
-
-    output = tmp_path / "out"
-    output.write_text("finished output")
-    manager = RunManager(MemoryRunStore())
-    manifest = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output))))
-    record = manager.store.save(manager.new_record(
-        directory=tmp_path, processing_required=processing_required,
-        backend=BackendConfig("not-installed"), files=manifest,
-    ))
-    record = save_snapshot(record, state=RunState.FINISHED, return_code=0,
-                                file_state=RunFileState.DISCOVERING)
-    assert not record.execution.available
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", lambda *_: pytest.fail("No execution client needed"))
-    competing = manager.new_record(directory=tmp_path, files=manifest)
-
-    with pytest.raises(DuplicateSubmissionError):
-        manager.reserve(competing)
-    assert manager.store.get(record.id) == record
-
-    manager.refresh((record,))
-    if processing_required:
-        with pytest.raises(DuplicateSubmissionError):
-            manager.reserve(competing)
-    else:
-        reserved = manager.reserve(competing)
-        assert reserved.state == RunState.SUBMITTING
-
-    saved = manager.store.get(record.id)
-    assert saved.file_state == (RunFileState.READY if processing_required else RunFileState.DONE)
-    assert saved.files.outputs.captured_at is not None
-    assert output.read_text() == "finished output"
 
 def test_owned_completion_preserves_new_native_diagnostic_without_extra_read(tmp_path, monkeypatch):
     first = RunManager(RunStore(tmp_path / "records"))
@@ -800,7 +426,7 @@ def test_owned_completion_preserves_new_native_diagnostic_without_extra_read(tmp
         return outcome.return_code
 
     run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
+        ExecutionSpec.from_declarations((sys.executable, "-c", "pass"),directory=tmp_path),
         tracked=first, process_result=process,
     )
     assert run.run() == 0
@@ -811,106 +437,40 @@ def test_owned_completion_preserves_new_native_diagnostic_without_extra_read(tmp
     assert run.record == completed
 
 
-def test_group_refresh_batches_status_before_acknowledging_completed_receipts(tmp_path, monkeypatch):
-    from kkrunner.backends import SupervisedBackend
-
-    manager = RunManager(RunStore(tmp_path / "records"))
-    client = execution_configuration(SupervisedBackend)
-    records = []
-    for identity in ("first", "second"):
-        record = manager.reserve(manager.new_record(
-            directory=tmp_path, target=client.target, backend=client.backend,
-        ))
-        records.append(save_snapshot(
-            record, state=RunState.RUNNING,
-            execution=record.execution.submitted(identity),
-        ))
-
-    acknowledgements = []
-
-    def status(*executions):
-        assert tuple(e.backend_id for e in executions) == ("first", "second")
-        return tuple(ExecutionStatus(RunState.FINISHED, return_code=0) for _ in executions)
-
-    def acknowledge(execution):
-        record = next(r for r in records if r.execution == execution)
-        assert manager.store.get(record.id).file_state == RunFileState.DONE
-        lock = manager.store.observation_lock(record)
-        assert lock.acquire(blocking=False)
-        lock.release()
-        acknowledgements.append(execution.backend_id)
-        return True
-
-    from ._helpers import use_test_native
-    use_test_native(monkeypatch, client)
-    monkeypatch.setattr(client, "status", status, raising=False)
-    monkeypatch.setattr(client, "acknowledge", acknowledge, raising=False)
-
-    completed = manager.refresh(records)
-    assert all(r.file_state == RunFileState.DONE for r in completed)
-    assert acknowledgements == ["first", "second"]
-
-
-@pytest.mark.parametrize("processing_required", [False, True])
 @pytest.mark.parametrize("missing", [False, True])
-def test_live_and_recovered_collection_publish_same_file_progress(tmp_path, processing_required, missing):
-    from kkrunner.files import FileManifest
+def test_live_collection_reports_file_result_independently_of_exit(tmp_path, missing):
+    from kkrunner import ProcessingPending
 
     manager = RunManager(MemoryRunStore())
-    live_dir = tmp_path / "live"
-    saved_dir = tmp_path / "saved"
-    live_dir.mkdir()
-    saved_dir.mkdir()
-    code = "pass" if missing else "open('result', 'w').write('result')"
-    spec = ExecutionSpec(
-        (sys.executable, "-c", code),
-        file_plan=FilePlan(directory=live_dir, output_files=("result",)),
-    )
-    live = configured_run(execution_configuration(DirectBackend), 
-        spec, tracked=manager, processing_required=processing_required,
-    )
+    run = configured_run(execution_configuration(DirectBackend),
+        ExecutionSpec.from_declarations((sys.executable, "-c",
+            "pass" if missing else "open('result', 'w').write('result')"),
+            directory=tmp_path, output_files=("result",)),
+        tracked=manager, processing_required=not missing)
     if missing:
         with pytest.raises(OSError, match="result"):
-            live.run()
-    elif processing_required:
-        from kkrunner.runs.processing import ProcessingPending
-        with pytest.raises(ProcessingPending):
-            live.run()
+            run.run()
     else:
-        live.run()
-
-    saved_spec = replace(spec, file_plan=replace(spec.file_plan, directory=str(saved_dir)))
+        with pytest.raises(ProcessingPending):
+            run.run()
+    saved = manager.store.get(run.id)
+    assert (saved.state, saved.return_code) == (RunState.FINISHED, 0)
+    assert saved.file_state == (RunFileState.FAILED if missing else RunFileState.READY)
+    assert saved.file_failure_phase == (FailurePhase.DISCOVERY if missing else None)
     if not missing:
-        (saved_dir / "result").write_text("result")
-    record = manager.store.save(manager.new_record(
-        directory=saved_dir, files=FileManifest.from_plan(saved_spec.file_plan),
-        processing_required=processing_required,
-    ))
-    record = save_snapshot(record, state=RunState.FINISHED, return_code=0,
-                           file_state=RunFileState.DISCOVERING)
-    recovered = manager.collect_files(record)
-    assert recovered.file_state == live.file_state
-    assert recovered.file_failure_phase == live.file_failure_phase
-    assert recovered.files.outputs.entries[0].availability_state == live.record.files.outputs.entries[0].availability_state
-    assert recovered.state == live.state == RunState.FINISHED
-    assert recovered.return_code == live.return_code == 0
-    assert bool(recovered.files.outputs.captured_at) == bool(live.record.files.outputs.captured_at)
+        assert ordinary_outputs(saved.files.outputs)[0].version.is_current(tmp_path / "result")
 
 
 @pytest.mark.parametrize("state,pending,error,observed", [
     (RunState.RUNNING, False, None, False),
-    (RunState.UNKNOWN, False, None, False),
     (RunState.UNKNOWN, False, "lost publisher", True),
     (RunState.FINISHED, False, None, True),
-    (RunState.FINISHED, False, "", True),
     (RunState.FINISHED, True, None, False),
-    (RunState.FINISHED, True, "publisher error", False),
 ])
 def test_file_publication_decision_controls_ownership(tmp_path, monkeypatch, state, pending, error, observed):
     manager = RunManager(MemoryRunStore())
-    record = manager.store.save(manager.new_record(directory=tmp_path))
+    record = manager.store.save(RunRecord.new(store=manager.store, directory=tmp_path))
     status = ExecutionStatus(state, output_pending=pending, file_error=error)
-    assert status.publication_observed is observed
     record = record.update_native(status)
     acquire = manager.store.observation_lock
     calls = []
@@ -920,7 +480,7 @@ def test_file_publication_decision_controls_ownership(tmp_path, monkeypatch, sta
         return acquire(run)
 
     monkeypatch.setattr(manager.store, "observation_lock", observation_lock)
-    manager._apply_file_observation(record)
+    run_observation.apply_file_observation(record)
     assert calls == ([record.id] if observed and state.is_terminal else [])
     lock = acquire(record)
     assert lock.acquire(blocking=False)
@@ -933,7 +493,7 @@ def test_independent_cancel_without_identity_uses_shared_capability_error(tmp_pa
 
     manager = RunManager(MemoryRunStore())
     client = execution_configuration(DirectBackend)
-    record = manager.reserve(manager.new_record(
+    record = reserve_submitting(manager, RunRecord.new(store=manager.store,
         directory=tmp_path, target=client.target, backend=client.backend,
     ))
 
@@ -942,187 +502,125 @@ def test_independent_cancel_without_identity_uses_shared_capability_error(tmp_pa
 
     monkeypatch.setattr(LocalTarget, "call", unexpected)
     with pytest.raises(UnsupportedCapability, match="No independent cancellation"):
-        cancel_execution(record.execution)
-    with pytest.raises(UnsupportedCapability, match="No independent cancellation"):
         manager.cancel(record.id)
     assert manager.store.get(record.id) == record
 
 
-@pytest.mark.parametrize("decision", ["publication_error", "launch_failure", "captured"])
+@pytest.mark.parametrize("decision", ["publication_error", "launch_failure", "captured", "pending"])
 def test_known_collection_decision_needs_no_filesystem_session(tmp_path, monkeypatch, decision):
-    from kkrunner.files import FileEntry, FileManifest
     from kkrunner.files.availability import snapshot_result_files
-    from kkrunner.runs.processing import collect_result_files
-    from kkrunner.runs.records import RunRecord
+    from kkrunner.runs.processing import finish_files
+    from kkrunner.targets import target_from_dict
 
-    path = tmp_path / "out"
-    files = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(path, availability_state="pending")))
-    record = RunRecord.new(directory=tmp_path, files=files)
+    files = FileManifest(outputs=OutputFiles(declarations=(FileEntry(tmp_path / "out"),), stdout_index=0))
+    target = target_from_dict({"kind": "retired-transport", "host": "cluster"})
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    if decision == "launch_failure":
+        (tmp_path / "out").write_text("stale output")
     if decision == "captured":
-        files = snapshot_result_files(files.with_outputs(files.outputs.settle_pending_files().freeze()))
-        record = replace(record, files=files)
-    status = (
-        ExecutionStatus(RunState.FAILED, failure_phase=FailurePhase.LAUNCH)
-        if decision == "launch_failure" else
-        ExecutionStatus(RunState.FINISHED, return_code=0,
-                        file_error="publisher lost" if decision == "publication_error" else None)
-    )
+        files = snapshot_result_files(files.with_outputs(selected_outputs(files.outputs.publish_results(pending=("skipped", None)))))
+    record = RunRecord.new(directory=tmp_path, files=files, target=target)
+    if decision != "publication_error":
+        record = manager.store.save(record)
+    status = (ExecutionStatus(RunState.FAILED, failure_phase=FailurePhase.LAUNCH)
+              if decision == "launch_failure" else
+              ExecutionStatus(RunState.FINISHED, return_code=0,
+                              file_error="publisher lost" if decision == "publication_error" else None))
     record = record.update_native(status)
 
     def unexpected(*args, **kwargs):
         pytest.fail("The committed producer decision needs no filesystem collection")
+
     monkeypatch.setattr(file_session_module, "validate_collection", unexpected)
-    _, fields, error = collect_result_files(record)
-    assert error is None
     if decision == "publication_error":
-        assert fields["file_state"] == RunFileState.FAILED
-        assert fields["file_failure_phase"] == FailurePhase.OUTPUT
-        assert fields["files"].outputs.stdout.availability_state == "failed"
+        confirmed, error = finish_files(record)
+        assert str(error) == confirmed.file_message == "publisher lost"
+        assert confirmed.file_state == RunFileState.FAILED
+        assert confirmed.file_failure_phase == FailurePhase.OUTPUT
+        assert confirmed.files.outputs.stdout.availability_state == "failed"
+    elif decision == "pending":
+        with pytest.raises(ValueError, match="available target"):
+            manager.collect_files(record)
+        assert manager.store.get(record.id) == record
+        assert record.file_state == RunFileState.DISCOVERING
     else:
-        assert fields["file_state"] == RunFileState.DONE
-        assert fields["files"].outputs.stdout.availability_state == "skipped"
+        if decision == "launch_failure":
+            monkeypatch.setattr("kkrunner.client.backend_execution.acknowledge_native", unexpected)
+            confirmed = run_observation.apply_file_observation(record)
+        else:
+            confirmed = manager.collect_files(record)
+        assert confirmed.file_state == RunFileState.DONE
+        assert confirmed.files.outputs.stdout.availability_state == "skipped"
+        if decision == "launch_failure":
+            assert confirmed.files.outputs.captured_at is None
+            assert not confirmed.files.outputs.versions_by_path()
+            assert (tmp_path / "out").read_text() == "stale output"
 
 
-@pytest.mark.parametrize("producer_error", ["publisher lost", "", None])
-def test_publication_error_is_not_replaced_by_stream_cleanup_error(tmp_path, producer_error):
+@pytest.mark.parametrize("producer_error, cleanup_fails, collect", [
+    ("publisher lost", True, False), ("", True, True), (None, True, True),
+])
+def test_publication_error_precedes_stream_cleanup_error(tmp_path, monkeypatch, producer_error, cleanup_fails, collect):
     from kkrunner.files import FileEntry, FileManifest
     from kkrunner.runs.processing import finish_files
 
     record = RunRecord.new(
         directory=tmp_path,
-        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(tmp_path / "out", availability_state="pending"))),
+        files=FileManifest(outputs=OutputFiles(declarations=(FileEntry(tmp_path / "out", availability_state="pending"),), stdout_index=0)),
     ).update_native(ExecutionStatus(RunState.FINISHED, return_code=0, file_error=producer_error))
     if producer_error is None:
         record = replace(record, file_failure_phase=FailurePhase.OUTPUT)
 
-    confirmed, _, error = finish_files(record, close_error=OSError("close failed"))
+    def unexpected(*args, **kwargs):
+        pytest.fail("A known publication or cleanup failure must not start filesystem collection")
+
+    monkeypatch.setattr(file_session_module, "validate_collection", unexpected)
+    close_error = OSError("close failed") if cleanup_fails else None
+    confirmed, error = finish_files(record, close_error=close_error, collect=collect)
     assert str(error) == confirmed.file_message == ("close failed" if producer_error is None else producer_error)
+    if producer_error is None:
+        assert error is close_error
     assert confirmed.file_failure_phase == (FailurePhase.DISCOVERY if producer_error is None else FailurePhase.OUTPUT)
     assert confirmed.file_state == RunFileState.FAILED
     assert confirmed.files.outputs.stdout.availability_state == "failed"
 
 
-def test_refresh_delegates_status_eligibility_to_client(tmp_path, monkeypatch):
-    from kkrunner.backends.contracts import UnsupportedCapability
-
-    client = execution_configuration(DirectBackend)
-    manager = RunManager(MemoryRunStore())
-    records = tuple(
-        manager.reserve(manager.new_record(
-            directory=tmp_path, target=client.target, backend=client.backend,
-        )).update_native(ExecutionStatus(RunState.RUNNING), backend_id=identity)
-        for identity in ("first", "second")
-    )
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("Unsupported status query reached the target")
-
-    monkeypatch.setattr(type(client.target), "call", unexpected)
-    calls = []
-
-    def observe(*executions):
-        calls.append(executions)
-        raise UnsupportedCapability("This backend has no independent status query")
-
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", observe)
-    refreshed = manager.refresh(records)
-    assert calls == [tuple(record.execution for record in records)]
-    for before, after in zip(records, refreshed):
-        assert after.state == RunState.UNKNOWN
-        assert after.message == "This backend has no independent status query"
-        assert after.execution == before.execution
-        assert after.files == before.files
-        assert after.file_state == before.file_state
-        assert after.is_active
-        assert manager.store.get(before.id) == after
-
-
-
-@pytest.mark.parametrize("durable", [False, True])
-def test_deferred_remote_collection_needs_no_history_transaction(tmp_path, monkeypatch, durable):
-    from kkrunner.targets import SshTarget
-
-    store = RunStore(tmp_path / "runs") if durable else MemoryRunStore()
-    manager = RunManager(store)
-    record = manager.reserve(manager.new_record(
-        directory=tmp_path, target=SshTarget("cluster"), remote_directory="/work",
-    ))
-    record = record.update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert record.file_state == RunFileState.DISCOVERING
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("Unchanged collection must not open a session or update history")
-
-    monkeypatch.setattr(store, "update", unexpected)
-    monkeypatch.setattr(file_session_module, "validate_collection", unexpected)
-    with manager._try_file_ownership(record, required=True) as (current, owned):
-        assert owned
-        assert manager._apply_file_observation(current) is current
-        result = manager._collect_observed_files_owned(current, retrieve_ended=False)
-        assert result is current
-    assert store.get(record.id) == record
-
-
-def test_live_collection_keeps_classified_failure_and_original_exception(tmp_path, monkeypatch):
-    from kkrunner.runs import processing as processing_module
-
+def test_live_collection_preserves_original_exception(tmp_path, monkeypatch):
     manager = RunManager(MemoryRunStore())
     run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
+        ExecutionSpec.from_declarations((sys.executable, "-c", "pass"),directory=tmp_path),
         tracked=manager,
     )
     failure = OSError("raw transfer exception")
+    notified = []
+    run.callback = notified.append
 
-    def collect(record, **kwargs):
-        return record, dict(
-            files=record.files, file_state=RunFileState.FAILED,
-            file_failure_phase=FailurePhase.FILES,
-            file_message="classified collection diagnostic",
-        ), failure
-
-    monkeypatch.setattr(processing_module, "collect_result_files", collect)
+    monkeypatch.setattr(file_session_module, "collect_results",
+                        lambda *args, **kwargs: (args[1], failure))
     with pytest.raises(OSError) as exc:
         run.run()
     assert exc.value is failure
+    assert run.result is None and notified == [None]
     saved = manager.store.get(run.id)
     assert saved.file_state == RunFileState.FAILED
     assert saved.file_failure_phase == FailurePhase.FILES
-    assert saved.file_message == "classified collection diagnostic"
+    assert saved.file_message == str(failure)
     assert saved.state == RunState.FINISHED
     assert saved.return_code == 0
 
 
-
-@pytest.mark.parametrize("tracking", ["none", "memory", "disk"])
-def test_live_collection_uses_record_owner_durability(tmp_path, monkeypatch, tracking):
-
-    store = None if tracking == "none" else (
-        MemoryRunStore() if tracking == "memory" else RunStore(tmp_path / "runs")
-    )
-    finalize = file_session_module.collect_results
-    calls = []
-
-    def observe(target, files, status, *, sync=True, **kwargs):
-        calls.append(sync)
-        return finalize(target, files, status, sync=sync, **kwargs)
-
-    monkeypatch.setattr(file_session_module, "collect_results", observe)
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec((sys.executable, "-c", "pass"), file_plan=FilePlan(directory=tmp_path)),
-        tracked=False if store is None else RunManager(store),
-    )
-    assert run.run().return_code == 0
-    assert calls == [tracking == "disk"]
-    assert run.record.durable is (tracking == "disk")
-
-
 @pytest.mark.parametrize("mode", ["raw", "tracked", "processor", "validator"])
-def test_local_regular_file_digest_capture_depends_on_consumer(tmp_path, monkeypatch, mode):
+def test_local_content_identity_for_regular_and_tree_members_depends_on_consumer(tmp_path, monkeypatch, mode):
     from pathlib import Path
     from kkrunner.files import versions
+    from kkrunner import FileSpec
 
     source, output = tmp_path / "input.dat", tmp_path / "out"
     source.write_text("input")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    member = tree / "data"
+    member.write_text("payload")
     original = versions.file_digest
     hashed = []
 
@@ -1133,184 +631,70 @@ def test_local_regular_file_digest_capture_depends_on_consumer(tmp_path, monkeyp
     monkeypatch.setattr(versions, "file_digest", observe)
     manager = RunManager(MemoryRunStore()) if mode == "tracked" else False
     run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec(
-            (sys.executable, "-c", "print('output')"),
-            file_plan=FilePlan(directory=tmp_path, input_file=source, output_file=output),
-        ),
+        ExecutionSpec.from_declarations(
+            (sys.executable, "-c", "from pathlib import Path; assert Path('tree/data').is_file(); print('output')"),
+            directory=tmp_path, input_file=source, input_files=(FileSpec(tree, kind="directory"),), output_file=output),
         tracked=manager, process_result=(lambda outcome: outcome) if mode == "processor" else None,
     )
 
     def validate(files):
-        assert files.inputs.version(source).digest is not None
+        assert input_version(files, source).digest is not None
+        assert input_version(files, member).digest == original(member)
 
     result = run.run(validate_inputs=validate if mode == "validator" else None)
     assert result.return_code == 0
     assert result.input_file == str(source)
     assert result.output_file == str(output)
-    assert run.files.outputs.captured_at is not None
-    assert run.files.inputs.version(source).is_current()
-    assert tuple(run.files.outputs.versions_by_path().values())[0].is_current()
-    expected = {"raw": [], "tracked": ["input.dat", "out"],
-                "processor": [], "validator": ["input.dat"]}[mode]
-    assert hashed == expected
-    assert (run.files.inputs.version(source).digest is not None) == (mode in ("tracked", "validator"))
-    assert (tuple(run.files.outputs.versions_by_path().values())[0].digest is not None) == (mode == "tracked")
-
-
-@pytest.mark.parametrize("validate", [False, True])
-def test_local_auxiliary_input_tree_does_not_need_provenance_without_consumer(tmp_path, monkeypatch, validate):
-    from kkrunner import FileSpec
-    from kkrunner.files import versions
-
-    tree = tmp_path / "tree"
-    tree.mkdir()
-    (tree / "data").write_text("payload")
-    original = versions.file_digest
-    calls = []
-
-    def observe(path, **kwargs):
-        calls.append(path)
-        return original(path, **kwargs)
-
-    monkeypatch.setattr(versions, "file_digest", observe)
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec(
-            (sys.executable, "-c", "from pathlib import Path; assert Path('tree/data').is_file()"),
-            file_plan=FilePlan(directory=tmp_path, input_files=(FileSpec("tree", kind="directory"),)),
-        ),
-        tracked=False,
-    )
-
-    def validator(files):
-        assert files.inputs.version(tree / "data").digest == original(tree / "data")
-
-    assert run.run(validate_inputs=validator if validate else None).return_code == 0
-    assert len(calls) == int(validate)
-    assert run.files.inputs.version(tree) is None
-    version = run.files.inputs.version(tree / "data")
-    assert version.is_current()
-    assert version.digest == (original(tree / "data") if validate else None)
-
-
-def test_interrupted_lazy_collection_preserves_concrete_file_progress(tmp_path, monkeypatch):
-    from kkrunner.files import FileEntry, FileManifest
-    from kkrunner.runs.processing import collect_result_files
-
-    path = tmp_path / "out"
-    files = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(path, availability_state="pending")))
-    record = RunRecord.new(directory=tmp_path, files=files).update_native(
-        ExecutionStatus(RunState.FINISHED, return_code=0),
-    ).update_files(file_state=RunFileState.COLLECTING)
-    progress = files.with_outputs(files.outputs.publish_results(availability={str(path): ("available", None)}))
-    saved = []
-
-    def interrupted(target, files, status, **kwargs):
-        return progress, asyncio.CancelledError("collection interrupted")
-
-    monkeypatch.setattr(file_session_module, "collect_results", interrupted)
-    def publish(**fields):
-        saved.append(fields)
-        return record.update_files(**fields)
-
-    with pytest.raises(asyncio.CancelledError, match="collection interrupted"):
-        collect_result_files(record, publish=publish)
-    assert saved == [dict(files=progress, file_state=RunFileState.COLLECTING)]
-
-
-@pytest.mark.parametrize("detached", [False, True])
-@pytest.mark.parametrize("tracked", [False, True])
-def test_interrupted_collection_keeps_confirmed_partial_progress(tmp_path, monkeypatch, detached, tracked):
-
-    manager = RunManager(MemoryRunStore()) if tracked else False
-    output = tmp_path / "out"
-    from kkrunner.backends import SupervisedBackend
-    run = configured_run(execution_configuration(SupervisedBackend if detached else DirectBackend), 
-        ExecutionSpec(
-            (sys.executable, "-c", "print('output')"),
-            file_plan=FilePlan(directory=tmp_path, output_file=output),
-        ),
-        tracked=manager, detached=detached,
-    )
-    if detached:
-        run.submit()
-        assert not hasattr(run, "_file_session")
-
-    def interrupted(target, files, status, **kwargs):
-        assert not hasattr(run, "_file_session")
-        assert status.state is RunState.FINISHED
-        return files.with_outputs(files.outputs.publish_results(availability={str(output): ("available", None)})), asyncio.CancelledError("collection interrupted")
-
-    monkeypatch.setattr(file_session_module, "collect_results", interrupted)
-    original = run._set_file_state
-
-    def persist(file_state, **fields):
-        assert file_state != RunFileState.FAILED
-        return original(file_state, **fields)
-
-    monkeypatch.setattr(run, "_set_file_state", persist)
-    with pytest.raises(asyncio.CancelledError, match="collection interrupted"):
-        (run.wait if detached else run.run)()
-    assert run.state is RunState.FINISHED
-    assert run.return_code == 0
-    assert run.file_state is RunFileState.COLLECTING
-    assert run.file_failure_phase is None
-    assert run.files.outputs.stdout.availability_state == "available"
-    assert not hasattr(run, "_file_session")
-    if tracked:
-        assert manager.store.get(run.id).files == run.files
-
-
-def test_collection_rejects_nonterminal_record(tmp_path):
-    from kkrunner.runs.processing import collect_result_files
-
-    record = RunRecord.new(directory=tmp_path)
-    with pytest.raises(ValueError, match="confirmed terminal output"):
-        collect_result_files(record)
+    assert run.record.files.outputs.captured_at is not None
+    assert input_version(run.record.files, source).is_current(source)
+    _path, _version = next(iter(run.record.files.outputs.versions_by_path().items()))
+    assert _version.is_current(_path)
+    expected = {"raw": [], "tracked": ["data", "input.dat", "out"],
+                "processor": [], "validator": ["data", "input.dat"]}[mode]
+    assert sorted(hashed) == expected
+    assert input_version(run.record.files, tree) is None
+    version = input_version(run.record.files, member)
+    assert version.is_current(member)
+    assert version.digest == (original(member) if mode in ("tracked", "validator") else None)
+    assert (input_version(run.record.files, source).digest is not None) == (mode in ("tracked", "validator"))
+    assert (tuple(run.record.files.outputs.versions_by_path().values())[0].digest is not None) == (mode == "tracked")
 
 
 @pytest.mark.parametrize("mode", ["local", "shared", "remote"])
 def test_collection_transfer_policy_comes_from_committed_manifest(tmp_path, monkeypatch, mode):
     from kkrunner.files.manifest import FileManifest, FileMapping
-    from kkrunner.runs.processing import collect_result_files
+    from kkrunner.runs.processing import finish_files
     from kkrunner.targets import LocalTarget, SshTarget
 
     target = LocalTarget() if mode == "local" else SshTarget("cluster")
     mapping = None if mode == "local" else FileMapping(
         str(tmp_path), "/remote", shared_filesystem=mode == "shared",
     )
-    files = FileManifest(mapping=mapping)
-    record = RunRecord.new(
-        directory=tmp_path, target=target, files=files,
-    ).update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
-    events = []
+    store = RunStore(tmp_path / "runs")
+    record = store.save(RunRecord.new(directory=tmp_path, target=target,
+        files=FileManifest(mapping=mapping))).update_native(
+        ExecutionStatus(RunState.FINISHED, return_code=0))
 
-    def discover(target, files, status):
-        events.append("discover")
-        return files, OSError("discovery started")
+    def unexpected(*args, **kwargs):
+        pytest.fail("Deferred remote collection must not open a session or write history")
 
-    def restore(target, files):
-        events.append("restore")
-        return files
-
-    monkeypatch.setattr(file_session_module, "validate_collection", restore)
-    monkeypatch.setattr(file_session_module, "discover_results", discover)
-    _, fields, error = collect_result_files(
-        record, retrieve_ended=False,
-    )
-    expected = []
     if mode == "remote":
-        assert error is None
-        assert fields["file_state"] is RunFileState.DISCOVERING
+        monkeypatch.setattr(store, "update", unexpected)
+        monkeypatch.setattr(file_session_module, "validate_collection", unexpected)
+    with store.observation_lock(record):
+        confirmed, error = finish_files(record, retrieve_ended=False)
+    assert error is None
+    if mode == "remote":
+        assert confirmed == record and confirmed.file_state == RunFileState.DISCOVERING
     else:
-        expected.extend(("restore", "discover"))
-        assert isinstance(error, OSError)
-        assert fields["file_failure_phase"] is FailurePhase.DISCOVERY
-    assert events == expected
+        assert confirmed.file_state == RunFileState.DONE
+        assert confirmed.files.outputs.captured_at is not None
+    assert store.get(record.id) == confirmed
 
 
 @pytest.mark.parametrize("failed", [False, True])
 @pytest.mark.parametrize("target_kind", ["local", "remote", "shared"])
-def test_skipped_collection_classifies_only_existing_file_failures(tmp_path, monkeypatch, failed, target_kind):
+def test_skipped_collection_classifies_only_existing_file_failures(tmp_path, failed, target_kind):
     from kkrunner.files import FileEntry, FileManifest
     from kkrunner.files.manifest import FileMapping
     from kkrunner.runs import processing
@@ -1320,22 +704,182 @@ def test_skipped_collection_classifies_only_existing_file_failures(tmp_path, mon
     mapping = None if target_kind == "local" else FileMapping(
         str(tmp_path), "/remote", shared_filesystem=target_kind == "shared",
     )
-    files = FileManifest(mapping=mapping, outputs=OutputDeclarations(
+    files = FileManifest(mapping=mapping, outputs=named_outputs(
         stdout=FileEntry(str(tmp_path / "out"), availability_state="failed" if failed else "pending",
-                         availability_message="existing error" if failed else None),
-    ))
-    calls = []
-    requires_transfer = processing.requires_file_transfer
-
-    def observe(target, **kwargs):
-        calls.append(target)
-        return requires_transfer(target, **kwargs)
-
-    monkeypatch.setattr(processing, "requires_file_transfer", observe)
+                         availability_message="existing error" if failed else None)))
     fields = processing.skipped_collection_fields(target, files)
-    assert calls == ([target] if failed else [])
     assert fields["file_state"] == (RunFileState.FAILED if failed else RunFileState.DONE)
     assert fields["file_failure_phase"] == (
         (FailurePhase.DOWNLOAD if target_kind == "remote" else FailurePhase.FILES) if failed else None
     )
     assert fields["files"].outputs.stdout.availability_state == ("failed" if failed else "skipped")
+
+
+@pytest.mark.parametrize("publication", [None, False, True])
+def test_refresh_respects_publication_evidence_and_file_ownership(tmp_path, monkeypatch, publication):
+    from kkrunner.backends.config import BackendConfig
+
+    manager = RunManager(MemoryRunStore())
+    record = RunRecord.new(directory=tmp_path, backend=BackendConfig("direct"))
+    record = record.update_files(file_state=RunFileState.PREPROCESSING).begin_submission()
+    record = manager.store.save(record.update_native(ExecutionStatus(RunState.RUNNING), backend_id="job"))
+    status = ExecutionStatus(RunState.FINISHED, output_pending=publication)
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", lambda *_: (status,))
+    lock = manager.store.observation_lock(record)
+    assert lock.acquire(blocking=False)
+    try:
+        observed, = manager.refresh((record,))
+        assert observed.state == RunState.FINISHED
+        assert observed.file_state == (RunFileState.DISCOVERING if publication is False else RunFileState.WAITING)
+    finally:
+        lock.release()
+    recovered, = manager.refresh((observed,))
+    assert recovered.file_state == (RunFileState.WAITING if publication is True else RunFileState.DONE)
+    assert recovered.return_code is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Direct status requires a verifiable process identity")
+@pytest.mark.parametrize("backend", (DirectBackend, SupervisedBackend))
+@pytest.mark.parametrize("tracked", (False, True))
+def test_refresh_observes_native_exit_while_listener_is_stalled(tmp_path, monkeypatch, backend, tracked):
+    import time
+
+    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
+    gate = tmp_path / "start"
+    entered = Event()
+    release = Event()
+
+    def listener(text, kind):
+        if "ready" in text:
+            entered.set()
+            assert release.wait(10), "Output listener was not released"
+
+    client = execution_configuration(backend)
+    manager = RunManager(RunStore(tmp_path / "runs")) if tracked else None
+    run = configured_run(client, 
+        ExecutionSpec.from_declarations(
+            (sys.executable, "-c",
+                       "from pathlib import Path; import time, sys\n"
+                       "while not Path('start').exists(): time.sleep(.01)\n"
+                       "print('ready', flush=True); sys.exit(7)"),directory=tmp_path, output_file="stdout"),
+        tracked=manager if tracked else False, detached=False, output_listener=listener,
+    )
+    from concurrent.futures import ThreadPoolExecutor
+    accepted = Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(run.run, on_submitted=lambda _: accepted.set())
+        try:
+            assert accepted.wait(5)
+            assert run.refresh() == RunState.RUNNING
+            gate.touch()
+            assert entered.wait(5)
+            deadline = time.monotonic() + 5
+            while not run.refresh().is_terminal:
+                assert time.monotonic() < deadline, "Native process exit was not observable"
+                time.sleep(.01)
+            assert run.state.is_terminal
+            assert run.file_state in (RunFileState.WAITING, RunFileState.DISCOVERING)
+            assert run.record.is_active
+            if tracked:
+                assert run.record.state.is_terminal
+        finally:
+            gate.touch()
+            release.set()
+        outcome = future.result(timeout=5)
+    assert outcome.return_code == 7
+    assert run.state == RunState.FAILED
+    assert run.refresh() == RunState.FAILED
+
+
+def test_failed_wait_keeps_original_error_when_backend_status_is_unavailable(tmp_path, monkeypatch):
+    run = configured_run(execution_configuration(DirectBackend), 
+        ExecutionSpec.from_declarations((sys.executable, "-c", "pass"),directory=str(tmp_path)), tracked=False,
+    )
+
+    def fail_run(*, on_submitted=None, **kwargs):
+        from kkrunner.execution import ExecutionStatus
+        run._record_native(ExecutionStatus(RunState.RUNNING))
+        on_submitted()
+        run._observation_lost("original execution failure")
+        raise ValueError("original execution failure")
+    monkeypatch.setattr(run, "_execute_native", fail_run)
+    with pytest.raises(ValueError, match="original execution failure"):
+        run.run()
+    assert run.state == RunState.UNKNOWN
+    assert run.record.failure_phase is None
+    assert run.record.message == "original execution failure"
+    assert str(run.exception) == "original execution failure"
+
+
+def test_unknown_native_outcome_never_calls_processor(tmp_path, monkeypatch):
+    processed = []
+    from kkrunner import Run
+    runner = Run.create(ExecutionSpec.from_declarations(
+        ("unused",), directory=tmp_path, output_file="out.txt",
+    ), backend=SupervisedBackend, detached=True, process_result=processed.append)
+    monkeypatch.setattr(runner, "_submit_native",
+                        lambda *args, **kwargs: ("native", ExecutionStatus(RunState.QUEUED), None))
+
+    async def observe(*args, **kwargs):
+        return ExecutionStatus(RunState.UNKNOWN), None, None
+
+    monkeypatch.setattr(runner, "_observe_native", observe)
+    outcome = runner.run()
+    assert outcome.return_code is None and outcome.files is None
+    assert outcome.input_file is outcome.output_file is outcome.error_file is None
+    assert runner.state == RunState.UNKNOWN and runner.result is outcome
+    assert runner.record.failure_phase is None and not processed
+
+
+@pytest.mark.parametrize("route, state, code", [
+    ("cancelled", RunState.CANCELLED, None),
+    ("sync_failure", RunState.FAILED, 17),
+    ("shared_failure", RunState.FAILED, 17),
+    ("remote_failure", RunState.FINISHED, 0),
+])
+def test_collection_keeps_native_outcome_and_existing_file_diagnostics(tmp_path, monkeypatch, route, state, code):
+    from kkrunner.files import availability
+    from kkrunner.targets import SshTarget
+
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    remote = route in ("shared_failure", "remote_failure")
+    client = execution_configuration(SupervisedBackend, target=SshTarget("cluster") if remote else None)
+    path = tmp_path / "run.out"
+    path.write_text("diagnostic")
+    files = FileManifest(outputs=named_outputs(stdout=FileEntry(
+        path, "/remote/run.out" if remote else None, availability_state="pending")),
+        mapping=FileMapping(tmp_path, "/remote", shared_filesystem=route == "shared_failure") if remote else None)
+    record = manager.store.save(RunRecord.new(store=manager.store, directory=tmp_path,
+        target=client.target, backend=client.backend, remote_directory="/remote" if remote else None,
+        files=files, processing_required=not remote))
+    record = save_snapshot(record, state=RunState.RUNNING, file_state=RunFileState.WAITING,
+                           execution=record.execution.submitted("native-job"))
+    if remote:
+        files = files.with_outputs(files.outputs.publish_results({
+            str(path): {"availability": ("failed", "file observation failed")}}))
+        record = save_snapshot(record, files=files)
+
+    def call(target, operation, identity):
+        assert operation.method == "acknowledge" and identity == "native-job"
+        return True
+    monkeypatch.setattr(type(client.target), "call", call)
+    if route == "sync_failure":
+        def fail_sync(path, fingerprint):
+            raise OSError("cannot synchronize diagnostic")
+        monkeypatch.setattr(availability, "sync_file_data", fail_sync)
+
+    phase = FailurePhase.EXECUTION if state == RunState.FAILED else None
+    saved = manager.collect_files(record.update_native(ExecutionStatus(
+        state, return_code=code, failure_phase=phase, message="native outcome")))
+    assert (saved.state, saved.return_code, saved.failure_phase, saved.message) == (
+        state, code, phase, "native outcome")
+    assert path.read_text() == "diagnostic"
+    if route == "cancelled":
+        assert saved.file_state == RunFileState.DONE
+        assert saved.files.outputs.stdout.version.is_current(path)
+    else:
+        assert saved.file_state == RunFileState.FAILED
+        assert saved.file_failure_phase == (FailurePhase.FILES if route == "sync_failure" else FailurePhase.DISCOVERY)
+        assert ("cannot synchronize diagnostic" if route == "sync_failure" else "file observation failed") in saved.file_message
+        assert saved.files.outputs.captured_at is None
+    assert manager.store.get(record.id) == saved

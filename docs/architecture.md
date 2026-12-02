@@ -26,11 +26,12 @@ FileSpec is an immutable declaration of a pathname and filesystem policy.
 Applications own file templates, callbacks and descriptive metadata.
 FileEntry is a resolved persistent location plus transfer/publication state.
 Local file identities are absolute, lexically normalized names, never resolved
-symlink targets. FilePlan resolves relative declarations against its working
-directory; standalone FileEntry and FileVersion paths use the caller's current
-directory. Normalize before observing content or metadata, including `..`.
+symlink targets. FileManifest.from_declarations resolves relative declarations against the supplied working
+directory; standalone FileEntry paths use the caller's current directory.
+Normalize before observing content or metadata, including `..`.
 Aliases are resolved separately when checking containment and conflicts.
-A version attached to a file entry must identify exactly its local name.
+FileVersion stores only fingerprint and digest; the owning entry or observation
+supplies the path. Refresh and currentness take that path explicitly.
 
 FileManifest owns the authoritative declarations, cache baselines and captured
 versions. `input_file` identifies the main input for tracking and transfer;
@@ -92,11 +93,12 @@ client acknowledges the terminal receipt after recording file progress that
 allows it to resume without that receipt. Untracked convenience calls that
 return only the result acknowledge it after file finalization. Explicit Run
 handles retain access to the receipt through their backend reference.
-Submission receipts are acknowledged when their backend identity has been
-persisted, including after explicit submission recovery. Status polling does
-not repeat submission ACKs or reconcile historical receipts. The explicit
-reconcile_acknowledgements() method retries lost submission and outcome ACKs
-without changing recorded outcomes.
+The supervisor persists its identity and initial state in one receipt before
+launching the producer, and updates that same receipt until completion.
+Recovery uses the unique submission key to find it. Status polling does not
+reconcile historical receipts. The explicit reconcile_acknowledgements()
+method retries the final receipt acknowledgement without changing recorded
+outcomes.
 Recoverable download failures retain their backend outcome receipt until retry
 finishes; otherwise a later attach would lose authoritative backend completion. JSON writes use atomic replacement, file and directory
 fsync on POSIX; portable Windows directory durability is weaker as documented
@@ -244,25 +246,26 @@ callbacks and growing-file observation, unregistering callbacks on detach.
 
 Generic file operations and shared support do not own the run lifecycle.
 Shared execution vocabulary lives in kkrunner.execution without client
-imports. FilePlan declares files and synchronization policy. ExecutionSpec contains that FilePlan together with the command and MPI options; backends consume
+imports. FileManifest owns declarations and synchronization policy. ExecutionSpec adds the command, MPI options, directory, configured mapping and live I/O resources; backends consume
 only the target ExecutionRequest with MPI options and target paths. File reservations
 use generic path matching and the persisted transport/mapping namespace.
 The manifest and execution identity are separate models. A pre-launch manifest
-holds named and auxiliary input declarations; preprocessing replaces that collection
-with an immutable InputFiles containing only the selected literal members.
-An empty InputFiles is a materialized empty set, not an unresolved declaration.
+holds named and auxiliary input declarations; preprocessing replaces their tuple
+with the selected literal members and consumes the declarations. None denotes consumed declarations, distinct from an empty declaration tuple.
 The persisted manifest is decoded at the history boundary; runtime collections
 contain typed immutable entries and are not re-decoded during publication.
-Output discovery likewise replaces the active output declarations with OutputFiles.
+OutputFiles owns the declared roles. Discovery consumes its declarations and publishes concrete membership, including an empty selection.
 Collection and capture consume this committed membership; they cannot freeze
 an unresolved declaration set implicitly.
 Collected members are literal paths; uncollected expressions remain only as
 footprint entries. Availability and captured versions can change without
 reopening discovery. The capture timestamp belongs to OutputFiles; an
 unresolved output declaration cannot represent a captured result.
-OutputDeclarations and OutputFiles own their named stdout/stderr roles and cache
-entries directly. FileManifest has no separate stream or cache fields. Streams
-remain literal named files, including when both roles identify the same path.
+OutputFiles stores all output members in one tuple, with named stream members
+in its stable prefix. stdout_index and stderr_index select these members,
+including remote-only names; both roles may select the same immutable member.
+Discovery, mapping and publication preserve the prefix. Cache members remain
+separate because their transfer and provenance policy differs.
 Cache declarations and observations use one collection:
 exact paths own their pre-launch baselines immediately; remote-only observations
 are bound to expanded cache members at discovery, or retained for cleanup.
@@ -292,7 +295,7 @@ confirmed fingerprint in the cache. Failed content capture drops cached metadata
 A refreshed directory listing invalidates its cached fingerprint.
 `invalidate()` clears the cache.
 
-`FileVersion.state()` is the sole live currentness check. It must not be
+`FileVersion.state(path)` is the sole live currentness check. It must not be
 replaced by an observation cached for batch import.
 Each refreshed observation is independent. Callers must refresh dependent
 directory queries separately or invalidate the whole cache when a
@@ -306,21 +309,20 @@ the application, not by FileOperations.
 
 ## Portable remote file operations
 
-File metadata and discovery use the portable `query_files()` operation. A
-request contains `paths`, an optional `root`, and an optional `digest` flag.
-Without `root`, paths are literal, including wildcard characters in filenames.
-With `root`, paths are root-confined Python glob patterns (`**` is recursive),
-with duplicate matches removed. Symlinks are followed for metadata, and discovery
-rejects symlinks outside the root. Returned remote paths preserve the requested
-namespace, including symlinked roots such as macOS `/tmp`.
+Portable `query_files()` observes concrete paths only, including literal
+wildcard characters in filenames. Its optional digest selection hashes only
+the requested regular files. Observations are keyed by exact pathname, with an
+`ok`, `missing`, or `error` status in each value. Successful observations include the
+fingerprint (device, inode, mode, size, mtime and ctime in nanoseconds).
+OS errors retain their errno and message and are raised by the transport.
 
-Each result contains `path` and `status`: `ok`, `missing`, or `error`. Successful
-results include `size`, `mtime_ns` from `st_mtime_ns`, and `type` (`file`,
-`directory`, or `other`). Requested SHA-256 digests are computed only for regular
-files. Missing exact paths remain explicit; unmatched globs produce no entries.
-OS errors retain their errno and message and are raised by the transport rather
-than treated as absence. A batch is a sequence of observations, not an atomic
-snapshot of the filesystem.
+Portable `discover_members()` resolves typed file, directory, pattern and tree
+declarations into concrete membership. It confines rooted discovery, follows
+regular-file aliases within the root and rejects unsafe tree members. The
+root itself is literal. During cache baseline capture the same operation
+returns the same path-keyed observation format from its existing
+metadata, without a second target request. An observation batch is not an
+atomic filesystem snapshot.
 
 `kkrunner.files.queries` owns these filesystem operations and imports no
 transport, backend, or application code. Local and SSH targets share this
@@ -371,8 +373,8 @@ is required for reliable reattachment and completion after client loss. Detached
 execution does not provide a second Run lifecycle.
 
 Submission identity belongs to the backend, not the client RunRecord ID.
-Recoverable backends retain a submission receipt until the client durably
-acknowledges it. Direct backends cannot prove the result of an uncertain
+The supervisor retains its single receipt through final file settlement.
+Slurm recovers identities from the scheduler. Direct backends cannot prove the result of an uncertain
 submission after the connection is lost: they preserve UNKNOWN rather than
 claiming success or automatically launching again. Cross-process exclusive
 postprocessing requires the RunStore coordination available to persisted runs;
@@ -385,6 +387,10 @@ than pretending that a lost client will terminate the job.
 ## Backend identity, client attachments and Run clients
 
 A backend accepts a serializable execution request or an opaque job handle.
+The outer `backend:payload` envelope selects the backend without interpreting
+its payload. Each backend owns its native identity codec and validation;
+shared JSON/Base64 helpers know no native identity fields. Direct handles
+retain a portable, backend-local process or session representation.
 The same handle is used locally and over SSH, including PSI/J; the client does
 not unpack it into a scheduler ID and reconstruct it from transport options.
 A `Run` exposes its committed `backend_id` from RunRecord without interpreting
@@ -433,10 +439,11 @@ The backend contract and pure identity/status/recovery values live in
 `backends.contracts`. The output subscription contract lives in `client.contracts`. `targets.contracts.Operation` describes which
 backend method or standalone function to call. SSH assembles remote commands
 in its own RPC module. `targets.rpc` encodes arguments and decodes replies.
-The target-side
-`@portable` entry points (`_json_call`, `_stream_call`, `_framed_call`)
-live in the SSH transport's `bootstrap` module. Their function sources travel
-with each SSH operation and run without importing KKRunner on the target.
+The target-side `@portable` entry points (`_json_reply`, `_stream_call`,
+`_async_call`) live in the SSH transport's `bootstrap` module. Short RPCs
+install missing function sources in reusable Python sessions; live and binary
+operations send their bootstrap source with the independent SSH command.
+Portable operations run without importing KKRunner on the target.
 The SSH `source` module requires an explicit `@portable`
 marker and extracts the selected function's source and its `@depends_on`
 dependencies when building a remote command. Detailed portability validation

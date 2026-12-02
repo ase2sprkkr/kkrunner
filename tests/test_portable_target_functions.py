@@ -1,8 +1,6 @@
 """The one-source native services must run without an installed kkrunner."""
 
-import asyncio
 import json
-import os
 import subprocess
 import sys
 
@@ -11,77 +9,72 @@ import pytest
 from kkrunner.backends.support.process import prepare_mpi
 from kkrunner.targets.contracts import Operation
 from kkrunner.targets.implementations.ssh.rpc import operation_command
-from kkrunner.targets.rpc import operation_result
+from tests.transfer_helpers import LoopbackSshTransport
 from kkrunner.files.availability import prepare_target_outputs
-from kkrunner.files.queries import query_files
+from kkrunner.files.queries import discover_members, query_files
 from kkrunner.support.decorators import portable
-
-
-def _operation_script(function):
-    """Exercise the actual transported JSON operation, not a legacy wrapper."""
-    return operation_command(Operation.standalone(function), python=(sys.executable,))[-1]
-
-
-def _isolated(script, *, input=None, args=()):
-    return subprocess.run(
-        (sys.executable, "-I", "-c", script, *args), input=input,
-        capture_output=True, text=True, check=True,
-    ).stdout
 
 
 def test_portable_file_query_matches_native_batch(tmp_path):
     target = tmp_path / "data.txt"
     from hashlib import sha256
-    from kkrunner.files.versions import file_digest
+    from kkrunner.files.versions import FileVersion, file_digest
+    from kkrunner.files.transport import query_target_files
+    from kkrunner.targets import LocalTarget
 
     payload = b"some data" * 150_000
     target.write_bytes(payload)
     missing = tmp_path / "absent"
     paths = [str(target), str(missing)]
-    assert file_digest(target) == sha256(payload).hexdigest()
+    expected = sha256(payload).hexdigest()
+    assert file_digest(target) == file_digest(target, missing_ok=True) == expected
+    assert FileVersion.capture(target, require_digest=True).digest == expected
     assert file_digest(missing, missing_ok=True) is None
     with pytest.raises(FileNotFoundError):
         file_digest(missing)
-    kwargs = {"root": str(tmp_path), "digest": True}
+    kwargs = {"digest": True}
     native = query_files(paths, **kwargs)
-    assert native[0]["digest"] == file_digest(target)
-    assert native[1]["status"] == "missing"
-    isolated = _isolated(
-        _operation_script(query_files),
-        input=json.dumps({"args": [paths], "kwargs": kwargs}),
-    )
-    assert operation_result(isolated) == native
+    assert native[str(target)]["digest"] == expected
+    assert query_target_files(LocalTarget(), paths, digest=True)[str(target)]["digest"] == expected
+    assert native[str(missing)]["status"] == "missing"
+    target = LoopbackSshTransport(isolated=True)
+    assert target.call(Operation.standalone(query_files), paths, **kwargs) == native
 
 
-def test_portable_file_query_rejects_escaping_symlink(tmp_path):
+def test_portable_discovery_preserves_glob_semantics_and_confinement(tmp_path):
     root = tmp_path / "root"
-    root.mkdir()
+    for name in ("shown/one.dat", "shown/.private.dat", ".hidden/other.dat",
+                 "shown/.hidden/deep.dat", "shown/nested/two.dat", "shown/nested/.another.dat"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    args = [(pattern, "pattern") for pattern in (
+        "**/*.dat", "shown/**/*.dat", "**/.*.dat", "**/.hidden/*.dat",
+        ".hidden/*.dat", "shown/one.dat",
+    )]
+    target = LoopbackSshTransport(isolated=True)
+    operation = Operation.standalone(discover_members)
+    local = discover_members(args, root=root)
+    remote = target.call(operation, args, root=str(root))
+    assert [list(map(tuple, group)) for group in remote] == local
     (root / "outside").symlink_to(tmp_path / "elsewhere")
     (tmp_path / "elsewhere").write_text("secret")
-    payload = json.dumps({"args": [["outside"]], "kwargs": {"root": str(root)}})
-    result = subprocess.run(
-        (sys.executable, "-I", "-c", _operation_script(query_files)),
-        input=payload, text=True, capture_output=True,
-    )
-    assert result.returncode == 0
     with pytest.raises(ValueError, match="outside source root"):
-        operation_result(result.stdout)
+        target.call(operation, [["outside", "file"]], root=str(root))
 
 
 def test_portable_mpi_preparation_matches_local_execution(tmp_path):
     # The explicit executable exists on both sides; no installed MPI is needed.
     request = {
         "argv": [sys.executable], "mpi_argv": [sys.executable, "input.inp"],
+        "mpi_uses_stdin": True,
         "directory": str(tmp_path),
         "mpi": {"required": True, "launcher": [sys.executable, "--bind"], "process_count": 3},
     }
     native = prepare_mpi(request)
-    isolated = _isolated(
-        _operation_script(prepare_mpi),
-        input=json.dumps({"args": [request], "kwargs": {}}),
-    )
-    assert native["request"]["argv"] == [sys.executable, "--bind", "-np", "3", *request["mpi_argv"]]
-    assert operation_result(isolated) == native
+    isolated = LoopbackSshTransport(isolated=True).call(Operation.standalone(prepare_mpi), request)
+    assert native == ([sys.executable, "--bind", "-np", "3", *request["mpi_argv"]], True, None)
+    assert isolated == list(native)
 
 
 def test_portable_output_cleanup_preserves_wildcard_cache(tmp_path):
@@ -90,20 +83,13 @@ def test_portable_output_cleanup_preserves_wildcard_cache(tmp_path):
     stale.write_text("stale")
     request = {
         "output_file": None,
-        "protected_patterns": [str(tmp_path / "saved*.pot")],
+        "protected_declarations": [[str(tmp_path / "saved*.pot"), "pattern"]],
         "output_declarations": [[str(tmp_path / "*.pot"), "pattern"]],
     }
-    payload = json.dumps({"args": [request], "kwargs": {}})
-    assert operation_result(_isolated(_operation_script(prepare_target_outputs), input=payload)) is None
+    assert LoopbackSshTransport(isolated=True).call(Operation.standalone(prepare_target_outputs), request) is None
     assert cache.read_text() == "saved"
     assert not stale.exists()
 
-
-def test_remote_function_requires_portable_marker():
-    def nested():
-        return 1
-    with pytest.raises(TypeError, match="@portable"):
-        _operation_script(nested)
 
 @portable
 async def async_binary_operation(*, stream):
@@ -125,22 +111,6 @@ def test_binary_bootstrap_requires_synchronous_native_operation(direction):
     assert "was never awaited" not in result.stderr
 
 
-@pytest.mark.parametrize("mode", ("json", "framed", "input", "output"))
-def test_remote_bootstraps_are_source_only_and_compile(mode):
-    """Target bootstrap modules must not be imported by the remote script."""
-    from kkrunner.targets.implementations.ssh import rpc
-
-    command = rpc.operation_command(
-        Operation.standalone(query_files),
-        python=(sys.executable,),
-        submitting=True if mode == "framed" else None,
-        stream=mode if mode in ("input", "output") else None,
-    )
-    script = command[-1]
-    assert "from kkrunner." not in script
-    compile(script, f"<remote {mode}>", "exec")
-
-
 @pytest.mark.parametrize("state, code, phase, message, pending, file_error", [
     ("running", None, None, None, False, None),
     ("failed", 7, "execution", "exit 7", False, None),
@@ -155,12 +125,7 @@ def test_portable_status_encoder_matches_native_enum_reply(state, code, phase, m
     expected = status_reply(
         RunState(state), code, **dict(kwargs, failure_phase=None if phase is None else FailurePhase(phase)),
     )
-    command = operation_command(
-        Operation.standalone(status_reply), python=(sys.executable, "-I", "-S"),
-    )
-    result = subprocess.run(
-        command, input=json.dumps({"args": [state, code], "kwargs": kwargs}),
-        text=True, capture_output=True, check=True,
-    )
-    assert operation_result(result.stdout) == expected
+    assert LoopbackSshTransport(isolated=True).call(
+        Operation.standalone(status_reply), state, code, **kwargs,
+    ) == expected
     assert status_reply(state, code, **kwargs) == expected

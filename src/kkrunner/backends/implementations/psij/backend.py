@@ -14,19 +14,18 @@ from kkrunner.backends.support.messages import (
     ExecutionRequest,
     StatusReply,
     SubmissionReply,
-    normalize_request,
+    validate_request,
     status_reply,
 )
 from kkrunner.remote.handles import decode_handle, encode_handle
 
-from kkrunner.backends.support.process import mpi_launcher_arguments
+from kkrunner.backends.support.process import mpi_command
 from kkrunner.backends.support.scheduler import prepare_outputs, scheduler_payload, scheduler_status
 from kkrunner.execution import RunState
 from kkrunner.support.growing_file_tail import controlled_named_files
 
 
 _STATE_MAP = {
-    "NEW": RunState.NEW,
     "STAGE_IN": RunState.QUEUED,
     "QUEUED": RunState.QUEUED,
     "ACTIVE": RunState.RUNNING,
@@ -36,18 +35,14 @@ _STATE_MAP = {
     "CANCELED": RunState.CANCELLED,
 }
 
-def psij_status(status, *, attached=False):
-    """Interpret native PSI/J job facts consistently across all observers.
+def psij_status(status):
+    """Interpret facts for a submitted native job.
 
-    A newly attached job reports NEW before PSI/J has received its real
-    scheduler status. That is UNKNOWN, not evidence of a new submission.
-    A completed job with a nonzero exit code is an execution failure.
+    PSI/J NEW is an unobserved scheduler state, not a new KKRunner run.
     """
     if status is None:
         return status_reply(RunState.UNKNOWN)
     state = _STATE_MAP.get(status.state.name, RunState.UNKNOWN)
-    if attached and state == RunState.NEW:
-        state = RunState.UNKNOWN
     return scheduler_status(state, status.exit_code, status.message)
 
 
@@ -60,8 +55,19 @@ def _create_executor(options):
     return psij, executor
 
 
+def decode_psij_handle(value):
+    data = decode_handle(value, "psij")
+    if not isinstance(data.get("native_id"), str) or not data["native_id"]:
+        raise ValueError("Invalid remote execution id")
+    try:
+        PsijBackend.validate_options(executor_name=data.get("executor_name"), url=data.get("url"))
+    except ValueError as exc:
+        raise ValueError("Invalid remote execution id") from exc
+    return data
+
+
 def _attach_job(remote_id):
-    handle = decode_handle(remote_id, expected_kind="psij")
+    handle = decode_psij_handle(remote_id)
     psij, executor = _create_executor(handle)
     job = psij.Job()
     executor.attach(job, handle["native_id"])
@@ -69,8 +75,7 @@ def _attach_job(remote_id):
 
 
 def _job_handle(options, native_id):
-    return encode_handle({
-        "kind": "psij",
+    return encode_handle("psij", {
         "executor_name": options["executor_name"],
         "url": options["url"],
         "native_id": str(native_id),
@@ -78,7 +83,7 @@ def _job_handle(options, native_id):
 
 
 def _status_for_identity(remote_id):
-    return psij_status(_attach_job(remote_id).status, attached=True)
+    return psij_status(_attach_job(remote_id).status)
 
 
 class PsijBackend(Backend):
@@ -95,32 +100,31 @@ class PsijBackend(Backend):
             raise ValueError("PSI/J url must be a nonempty string or None")
         return {"executor_name": executor_name, "url": url}
 
-    independent_outcome = True
 
     @staticmethod
     def submit(request: ExecutionRequest) -> SubmissionReply:
         try:
-            options = PsijBackend.validate_options(**dict(request.get("backend_options") or {}))
-            request = normalize_request(request)
+            options = PsijBackend.validate_options(**(request.get("backend_options") or {}))
+            validate_request(request)
             psij, executor = _create_executor(options)
             argv, stdin, mpi = scheduler_payload(request)
             resources = launcher = None
             if mpi is not None:
-                if mpi["launcher"]:
+                if mpi.get("launcher"):
                     # This builds a future compute-node command. The submission host's
                     # PATH/filesystem cannot establish whether that payload exists.
-                    argv = [*mpi_launcher_arguments(mpi["launcher"], mpi["process_count"]), *argv]
+                    argv = mpi_command(mpi["launcher"], mpi.get("process_count"), argv)
                 else:
-                    if mpi["process_count"] is not None:
-                        resources = psij.ResourceSpecV1(process_count=mpi["process_count"])
+                    if mpi.get("process_count") is not None:
+                        resources = psij.ResourceSpecV1(process_count=mpi.get("process_count"))
                     launcher = "mpirun"
             job_spec = psij.JobSpec(
                 executable=argv[0],
                 arguments=argv[1:],
                 directory=request["directory"],
                 stdin_path=stdin,
-                stdout_path=request["output_file"],
-                stderr_path=request["error_file"],
+                stdout_path=request.get("output_file"),
+                stderr_path=request.get("error_file"),
                 resources=resources,
                 launcher=launcher,
             )
@@ -135,11 +139,12 @@ class PsijBackend(Backend):
         if native_id is None:
             raise RuntimeError("PSI/J submission did not return a native job id")
         remote_id = _job_handle(options, native_id)
-        facts = psij_status(job.status)
-        return {
-            "remote_id": remote_id,
-            **facts,
-        }
+        try:
+            facts = psij_status(job.status)
+        except Exception as exc:
+            # The accepted identity is independent of the initial observation.
+            facts = status_reply(RunState.UNKNOWN, error=f"Cannot observe submitted PSI/J job: {exc}")
+        return {"remote_id": remote_id, **facts}
 
     @staticmethod
     def status(remote_ids):
@@ -149,11 +154,11 @@ class PsijBackend(Backend):
     def cancel(remote_id: str) -> StatusReply:
         job = _attach_job(remote_id)
         job.cancel()
-        return psij_status(job.status, attached=True)
+        return psij_status(job.status)
 
     @staticmethod
     async def follow(
-        remote_id, stdout, stderr, *, stdout_offset=0, stderr_offset=0,
+        remote_id, *, emit, stdout_offset=0, stderr_offset=0,
         poll_interval=0.1, stdout_path=None, stderr_path=None, output=True, control=None,
     ):
         """Follow scheduler-owned files while PSI/J waits for completion."""
@@ -166,7 +171,7 @@ class PsijBackend(Backend):
             if finished.done():
                 return
             try:
-                facts = psij_status(status, attached=True)
+                facts = psij_status(status)
                 if RunState(facts["state"]).is_terminal:
                     finished.set_result(facts)
             except Exception as exc:
@@ -181,11 +186,12 @@ class PsijBackend(Backend):
         try:
             job.set_job_status_callback(status_changed)
             status_changed(job, job.status)
-            return await controlled_named_files(
-                finished, stdout, stderr, stdout_path=stdout_path, stderr_path=stderr_path,
+            facts = await controlled_named_files(
+                finished, emit, stdout_path=stdout_path, stderr_path=stderr_path,
                 stdout_offset=stdout_offset, stderr_offset=stderr_offset,
                 poll_interval=max(poll_interval, 1.0), output=output, control=control,
             )
+            await emit("terminal", facts)
         finally:
             finished.cancel()
             # PSI/J versions that wrap None as a callback require a callable.

@@ -5,8 +5,8 @@ import os
 from pathlib import Path
 
 
-from kkrunner.files.fingerprints import stat_identity
-from kkrunner.files.paths import open_regular_file
+from kkrunner.files.fingerprints import FileFingerprint, stat_identity
+from kkrunner.files.paths import open_regular_file, quote_pattern_root
 from kkrunner.support.decorators import depends_on, portable
 
 
@@ -73,6 +73,7 @@ def _file_kind(mode):
 
 
 @portable
+@depends_on(quote_pattern_root)
 def expand_file_patterns(sources, *, root=None):
     """Expand glob syntax, keeping an optional mapping root literal."""
     import glob
@@ -96,7 +97,7 @@ def expand_file_patterns(sources, *, root=None):
                 raise ValueError(f"File pattern {source!r} is outside source root {root}") from exc
             if relative == os.pardir or relative.startswith(os.pardir + os.sep):
                 raise ValueError(f"File pattern {source!r} is outside source root {root}")
-            rooted_pattern = os.path.join(glob.escape(os.fspath(boundary)), relative)
+            rooted_pattern = quote_pattern_root(pattern, boundary)
         if pattern not in expanded:
             expanded[pattern] = (tuple(dict.fromkeys(os.path.abspath(match) for match in
                                                     sorted(glob.glob(rooted_pattern, recursive=True))))
@@ -106,71 +107,46 @@ def expand_file_patterns(sources, *, root=None):
 
 
 @portable
-@depends_on(_sources, file_digest, _file_kind, stat_identity, expand_file_patterns)
-def query_files(sources, *, root=None, digest=False, additional_sources=None):
-    """Return one JSON-safe observation per distinct path, in first-seen order.
+@depends_on(file_digest, stat_identity)
+def file_observation(path, info, *, digest=False):
+    """Represent one filesystem observation using its existing stat evidence."""
+    import stat
 
-    Rooted queries include confined wildcard matches. SSH can execute this
-    function and its dependencies on a target without kkrunner.
+    fingerprint = stat_identity(info)
+    item = {"status": "ok", "fingerprint": list(fingerprint)}
+    if digest and stat.S_ISREG(info.st_mode):
+        item["digest"] = file_digest(path, before=fingerprint)
+    return item
+
+
+@portable
+@depends_on(_sources, file_observation)
+def query_files(sources, *, digest=False):
+    """Observe distinct literal paths in a path-keyed map, without expansion.
 
     A digest mapping selects concrete paths to hash: None means unconditional,
     an integer means only when the observed file size matches that value.
-    Paths absent from the mapping are metadata-only. A rooted query can
-    include additional sources; every observation then has a "matched" flag
-    indicating membership in the primary sources, independent of overlap.
     """
     import os
-    from pathlib import Path
-
-    sources = _sources(sources)
-
-    if additional_sources is not None and root is None:
-        raise ValueError("Additional file sources require a source root")
-    if root is None:
-        paths = (os.fsdecode(path) for path in sources)
-        real_root = None
-    else:
-        real_root = Path(os.path.abspath(os.path.expanduser(os.fspath(root)))).resolve()
-        sources = tuple(sources)
-        extra = () if additional_sources is None else tuple(_sources(additional_sources))
-        expanded = expand_file_patterns((*sources, *extra), root=root)
-        paths = dict.fromkeys((path for source in sources
-                               for path in expanded[os.fsdecode(source)]), True)
-        for source in extra:
-            for path in expanded[os.fsdecode(source)]:
-                paths.setdefault(path, False)
 
     results = {}
-    for path in paths:
+    for source in _sources(sources):
+        path = os.fsdecode(source)
         if path in results:
             continue
         try:
             info = os.stat(path)
-            if real_root is not None:
-                resolved = Path(path).resolve()
-                try:
-                    resolved.relative_to(real_root)
-                except ValueError as exc:
-                    raise ValueError(f"Expanded file {resolved} is outside source root {root}") from exc
-            kind = _file_kind(info.st_mode)
-            fingerprint = stat_identity(info)
-            item = {"path": path, "status": "ok", "size": info.st_size,
-                    "mtime_ns": info.st_mtime_ns, "type": kind,
-                    "fingerprint": list(fingerprint)}
             needs_digest = (
                 path in digest and (digest[path] is None or digest[path] == info.st_size)
                 if isinstance(digest, dict) else digest
             )
-            if needs_digest and kind == "file":
-                item["digest"] = file_digest(path, before=fingerprint)
+            item = file_observation(path, info, digest=needs_digest)
         except FileNotFoundError:
-            item = {"path": path, "status": "missing"}
+            item = {"status": "missing"}
         except OSError as exc:
-            item = {"path": path, "status": "error", "error": {"errno": exc.errno, "message": str(exc)}}
-        if additional_sources is not None:
-            item["matched"] = paths[path]
+            item = {"status": "error", "error": {"errno": exc.errno, "message": str(exc)}}
         results[path] = item
-    return list(results.values())
+    return results
 
 
 @portable
@@ -196,7 +172,7 @@ def directory_entries(root):
 
 @portable
 @depends_on(directory_entries)
-def directory_members(paths, *, root=None):
+def directory_members(paths, *, root=None, metadata=None):
     """Discover each outermost literal tree once, preserving requested membership."""
     import errno
     import os
@@ -235,11 +211,15 @@ def directory_members(paths, *, root=None):
             if not stat.S_ISDIR(info.st_mode):
                 raise ValueError(f"Declared directory is not a directory: {path}")
             members = [(path, "directory")]
-            for relative, kind, _ in directory_entries(path):
+            if metadata is not None:
+                metadata[os.fspath(path)] = info
+            for relative, kind, info in directory_entries(path):
                 member = path / relative
                 if kind not in ("file", "directory"):
                     raise ValueError(f"Invalid directory member: {member}")
                 members.append((member, kind))
+                if metadata is not None:
+                    metadata[os.fspath(member)] = info
         trees[path] = members
 
     return {value: [(os.fspath(member), kind) for member, kind in trees[path]]
@@ -247,15 +227,16 @@ def directory_members(paths, *, root=None):
 
 
 @portable
-@depends_on(directory_members, expand_file_patterns, _file_kind)
-def discover_members(declarations, *, root=None, reject_file_aliases=False):
+@depends_on(directory_members, expand_file_patterns, _file_kind, file_observation)
+def discover_members(declarations, *, root=None, reject_file_aliases=False, digest=None):
     """Resolve typed declarations into ordered lists of (absolute path, kind).
 
     The response is aligned with the request, including repeated declarations.
     A tree declaration includes its root and empty subdirectories.
     A directory checks only that literal directory, without walking it.
     Patterns select regular files; exact files are never interpreted as globs.
-    No content digest, transfer policy or persistent state belongs here.
+    When digest is a mapping, also return evidence for the selected members
+    from the same observation; only requested regular files are hashed.
     """
     import os
     from pathlib import Path
@@ -277,28 +258,37 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False):
                 path = boundary / path
         return os.fspath(path.absolute())
 
+    # Membership-only requests retain only kinds; evidence requests retain
+    # the stat observations themselves, never a parallel metadata dictionary.
+    observed = {}
     trees = directory_members(
         (literal(path) for path, kind in declarations if kind == "tree"), root=boundary,
+        metadata=observed if digest is not None else None,
     )
+    if digest is None:
+        observed.update(member for members in trees.values() for member in members)
+    observed.update((path, None) for path, members in trees.items() if not members)
     expanded = expand_file_patterns(
         (path for path, kind in declarations if kind == "pattern"), root=boundary,
     )
-    # A tree supplies non-following observations for both files and directories.
-    observed = {path: kind for members in trees.values() for path, kind in members}
     followed = {}
     resolved = {}
 
+    def kind_of(info):
+        return _file_kind(info.st_mode) if digest is not None and info is not None else info
+
     def observe(path, *, follow=False):
-        # A followed stat cannot establish that the entry itself is a directory.
-        if follow and path in followed:
-            return followed[path]
-        if path in observed and (not follow or observed[path] != "symlink"):
-            return observed[path]
+        if follow:
+            info = observe(path)
+            if kind_of(info) != "symlink":
+                return info
         observations = followed if follow else observed
-        try:
-            observations[path] = _file_kind((os.stat if follow else os.lstat)(path).st_mode)
-        except (FileNotFoundError, NotADirectoryError):
-            observations[path] = None
+        if path not in observations:
+            try:
+                info = (os.stat if follow else os.lstat)(path)
+                observations[path] = info if digest is not None else _file_kind(info.st_mode)
+            except (FileNotFoundError, NotADirectoryError):
+                observations[path] = None
         return observations[path]
 
     def resolve(path):
@@ -312,7 +302,7 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False):
         return resolved[path]
 
     def regular(path, *, pattern):
-        kind = observe(path, follow=True)
+        kind = kind_of(observe(path, follow=True))
         if real_root is not None and kind is not None:
             actual = resolve(path)
             if pattern and reject_file_aliases and kind == "file" and os.fspath(actual) != path:
@@ -332,14 +322,19 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False):
                 if ".." in relative.parts:
                     raise ValueError(f"File outside source root: {member}")
             if kind == "directory":
-                actual = observe(member)
+                actual = kind_of(observe(member))
                 if actual == "directory" and real_root is not None:
                     resolve(member)
                 members = [(member, "directory")] if actual == "directory" else []
             else:
                 members = [(member, "file")] if regular(member, pattern=False) else []
         groups[path, kind] = members
-    return [groups[key] for key in declarations]
+    members = [groups[key] for key in declarations]
+    if digest is None:
+        return members
+    return members, {path: file_observation(path, observe(path, follow=kind == "file"),
+                                            digest=path in digest)
+                     for path, kind in dict.fromkeys(member for group in members for member in group)}
 
 
 @portable
@@ -380,127 +375,114 @@ def ensure_directories(paths, *, root, create=True):
 
 
 def checked_files(results):
-    """Raise genuine filesystem errors, leaving missing entries explicit."""
-    for item in results:
+    """Decode target fingerprints and raise filesystem errors, keeping missing entries."""
+    for path, item in results.items():
         if item["status"] == "error":
             error = item["error"]
-            raise OSError(error.get("errno") or errno.EIO, error["message"], item["path"])
+            raise OSError(error.get("errno") or errno.EIO, error["message"], path)
+        if item["status"] == "ok":
+            item["fingerprint"] = FileFingerprint(*item["fingerprint"])
     return results
 
 
 @portable
-@depends_on(directory_entries, _file_kind)
-def remote_file_cleanup(paths, root=None, *, expected=None, kinds=None):
-    """Inspect or remove exact declared paths, including whole directories.
+@depends_on(directory_entries, _file_kind, stat_identity)
+def remote_file_cleanup(kinds, *, expected=None, require_all=False):
+    """Review declared objects, then optionally delete the confirmed selection.
 
-    Portable stdlib-only target operation. The client first checks that each
-    requested path is listed in the persisted FileManifest, then passes its
-    declared kind. A declared file must be a file; a declared directory must
-    be a directory. Recursive deletion requires the snapshot of every child.
-    Unexpected changes cause that directory to be skipped.
-    Errors on one target do not interrupt cleanup of other selected targets.
-    Resolve symbolic home paths on the target, retaining the original
-    declaration as the request, confirmation and reply key. Confirmation
-    uses the same named identity fields as the preview, including contents.
+    Component order keeps each subtree contiguous. Preflight is not a
+    transaction against external filesystem changes.
     """
     import os
     import shutil
+    import stat
+    from functools import cache
+    from pathlib import PurePath
 
-    if root is not None:
-        root = os.path.normpath(os.fspath(root))
-        if not os.path.isabs(root):
-            raise ValueError("Cleanup root must be absolute")
-        real_root = os.path.realpath(root)
+    def snapshot(path, kind, info):
+        return {"path": str(path), "kind": kind, "status": "ok",
+                "fingerprint": list(stat_identity(info))}
 
-    def snapshot(path, info, kind):
-        """Serialize a non-following stat observation."""
-        return {
-            "path": path, "kind": kind, "mtime_ns": info.st_mtime_ns,
-            "size": info.st_size, "device": info.st_dev, "inode": info.st_ino,
-        }
+    @cache
+    def observe(path):
+        if path.parent != path and not stat.S_ISDIR(observe(path.parent).st_mode):
+            raise ValueError(f"Not a directory or symbolic-link parent: {path.parent}")
+        return os.lstat(path)
 
-    def tree(path):
-        # Keep the existing depth-first confirmation order.
-        entries = sorted(directory_entries(path), key=lambda entry: entry[0].split(os.sep))
-        return [snapshot(os.path.join(path, name), info, kind) for name, kind, info in entries]
-
-    def snapshot_root(path):
-        info = os.lstat(path)
-        return snapshot(path, info, _file_kind(info.st_mode))
-
-    results = []
-    for given in paths:
+    results, selected = [], []
+    for given, kind in kinds.items():
         result = {"path": given}
-        try:
-            original = os.fspath(given)
-            if original == "~" or original.startswith("~/"):
-                original = os.path.expanduser(original)
-            if not os.path.isabs(original):
-                raise ValueError("Remote cleanup requires absolute paths")
-            if ".." in original.split(os.sep):
-                raise ValueError("Parent traversal is not allowed")
-            path = os.path.normpath(original)
-            if os.path.dirname(path) == path:
-                raise ValueError("Refusing to clean up the filesystem root")
-            if root is not None:
-                relative = os.path.relpath(path, root)
-                if relative in (".", "..") or relative.startswith(".." + os.sep):
-                    raise ValueError("Path outside the allowed root")
-                if os.path.commonpath((real_root, os.path.realpath(path))) != real_root:
-                    raise ValueError("Resolved path outside the allowed root")
-            else:
-                relative = path.lstrip(os.sep)
-
-            cursor = os.sep if root is None else root
-            if root is not None and os.path.islink(root):
-                raise ValueError("Cleanup root is a symbolic link")
-            for part in relative.split(os.sep):
-                cursor = os.path.join(cursor, part)
-                if os.path.islink(cursor):
-                    raise ValueError("Path or parent is a symbolic link")
-
-            try:
-                state = snapshot_root(path)
-            except FileNotFoundError:
-                result["status"] = "missing"
-                results.append(result)
-                continue
-            declared_kind = "file" if kinds is None else kinds.get(given)
-            if declared_kind not in ("file", "directory"):
-                raise ValueError("Missing or invalid declared filesystem kind")
-            if state["kind"] != declared_kind:
-                raise ValueError(
-                    f"Declared {declared_kind} is a {state['kind']}; refusing cleanup"
-                )
-            members = tree(path) if declared_kind == "directory" else []
-            result.update(state)
-            result["path"] = given
-            result["contents"] = members
-            if expected is None:
-                result["status"] = "ok"
-            else:
-                confirmed = expected.get(given)
-                if not isinstance(confirmed, dict) or any(
-                    confirmed.get(key) != result.get(key)
-                    for key in ("kind", "mtime_ns", "size", "device", "inode", "contents")
-                ):
-                    result["status"] = "changed"
-                    result["message"] = "File or directory contents changed since confirmation"
-                else:
-                    # The reviewed tree was just compared in full. Recheck
-                    # its root identity before deleting; a second tree walk
-                    # would not make deletion atomic against external writers.
-                    if snapshot_root(path) != state:
-                        result["status"] = "changed"
-                        result["message"] = "File or directory changed during cleanup"
-                    else:
-                        if state["kind"] == "directory":
-                            shutil.rmtree(path)
-                        else:
-                            os.unlink(path)
-                        result["status"] = "deleted"
-        except (OSError, ValueError) as exc:
-            result["status"] = "skipped"
-            result["message"] = str(exc)
         results.append(result)
+        original = os.fspath(given)
+        path = PurePath(os.path.expanduser(original) if original == "~" or original.startswith("~/") else original)
+        if not path.is_absolute() or ".." in path.parts or path.parent == path:
+            result.update(status="skipped", message="Absolute path required; Parent traversal and filesystem root are forbidden")
+            continue
+        if path.anchor == "//":
+            path = PurePath("/", *path.parts[1:])
+        selected.append((path, kind, result))
+
+    selected.sort(key=lambda item: item[0].parts)
+    active, members = None, {}
+    for path, kind, result in selected:
+        try:
+            if active is not None and path.is_relative_to(active):
+                entry = members.get(path)
+                if entry is None:
+                    if any(members[p]["kind"] != "directory" for p in path.parents if p in members):
+                        raise ValueError("Not a directory or symbolic-link parent")
+                    raise FileNotFoundError(path)
+            else:
+                active, members = None, {}
+                info = observe(path)
+                entry = snapshot(path, _file_kind(info.st_mode), info)
+            if kind not in ("file", "directory") or entry["kind"] != kind:
+                raise ValueError(f"Declared {kind} is a {entry['kind']}; refusing cleanup")
+            contents = []
+            if kind == "directory":
+                if active is None:
+                    try:
+                        members = {path: entry, **{
+                            path / name: snapshot(path / name, member_kind, info)
+                            for name, member_kind, info in directory_entries(str(path))}}
+                    except FileNotFoundError as exc:
+                        raise ValueError("Incomplete directory observation") from exc
+                    members = dict(sorted(members.items()))
+                    active = path
+                contents = [item for p, item in members.items() if p != path and p.is_relative_to(path)]
+            result.update(entry, path=result["path"], contents=contents)
+            if expected is not None and result != expected.get(result["path"]):
+                result.update(status="changed", message="File or directory contents changed since confirmation")
+        except FileNotFoundError:
+            result["status"] = "missing"
+        except (OSError, ValueError) as exc:
+            result.update(status="skipped", message=str(exc))
+
+    if expected is None:
+        return results
+    if require_all and any(item["status"] != "ok" for item in results):
+        for item in results:
+            if item["status"] == "ok":
+                item.update(status="skipped", message="Another selected file changed or is unavailable")
+        return results
+
+    covered = None
+    for path, kind, result in selected:
+        if result["status"] != "ok":
+            continue
+        if covered is not None and path.is_relative_to(covered):
+            if previous["status"] == "deleted":
+                result["status"] = "deleted"
+            else:
+                result.update(status="skipped", message="Containing object was not deleted")
+            continue
+        covered, previous = path, result
+        try:
+            if list(stat_identity(os.lstat(path))) != result["fingerprint"]:
+                result.update(status="changed", message="File or directory changed during cleanup")
+            else:
+                (shutil.rmtree if kind == "directory" else os.unlink)(str(path))
+                result["status"] = "deleted"
+        except (OSError, ValueError) as exc:
+            result.update(status="skipped", message=str(exc))
     return results

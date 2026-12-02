@@ -19,31 +19,27 @@ def relative_transfer_name(value, directory, path_type=PurePath):
     return path.as_posix()
 
 
-def relative_file_map(files, source_directory, destination_directory, *,
-                        source_path=PurePath, destination_path=PurePath):
-    """Map exact relative destinations to sources without resolving identities.
-
-    A single name denotes the same relative path on both sides. A pair
-    explicitly specifies a rename. Absolute paths must be within their root.
-    """
+def archive_file_maps(files, source_directory, destination_directory, *,
+                      source_path=PurePath, destination_path=PurePath):
+    """Project exact members to the sender and receiver declarations."""
     source_directory = source_path(source_directory)
     destination_directory = destination_path(destination_directory)
-
-    if isinstance(files, (str, bytes, os.PathLike)):
-        files = (files,)
-    pairs = {}
-    for value in files:
-        if isinstance(value, (str, bytes, os.PathLike)):
-            source = relative_transfer_name(value, source_directory, source_path)
-            destination = source
-        else:
-            source, destination = value
-            source = relative_transfer_name(source, source_directory, source_path)
-            destination = relative_transfer_name(destination, destination_directory, destination_path)
-        previous = pairs.setdefault(destination, source)
-        if previous != source:
+    members, digest_policy = {}, {}
+    for source, destination, digest in files:
+        source = relative_transfer_name(source, source_directory, source_path)
+        destination = relative_transfer_name(destination, destination_directory, destination_path)
+        if members.setdefault(destination, source) != source:
             raise ValueError(f"Different sources map to {destination}")
-    return pairs
+        previous = digest_policy.setdefault(destination, False)
+        if isinstance(digest, str):
+            if isinstance(previous, str) and previous != digest:
+                raise ValueError(f"Conflicting expected digests for {destination}")
+            digest_policy[destination] = digest
+        elif type(digest) is not bool:
+            raise TypeError("Transfer digest policy must be bool or an expected digest")
+        elif digest and previous is False:
+            digest_policy[destination] = True
+    return members, digest_policy
 
 
 @portable
@@ -167,7 +163,7 @@ def discard_archive(receipts):
 
 @portable
 @depends_on(transfer_path, _temporary_path, _discard_temporary, discard_archive, archive_reader, stat_identity)
-def receive_archive(directory, compression="", *, stream, names, digest=True, best_effort=False):
+def receive_archive(directory, compression="", *, stream, digest_policy, best_effort=False):
     """Receive and verify an archive, returning private staged files.
 
     No destination is replaced here. On success the caller owns the returned
@@ -181,9 +177,7 @@ def receive_archive(directory, compression="", *, stream, names, digest=True, be
     import tarfile
     from pathlib import Path
 
-    if not isinstance(digest, bool):
-        digest = set(digest)
-    expected = set(names)
+    expected = digest_policy.keys()
     receipts = {}
     root = Path(directory).resolve()
 
@@ -232,14 +226,14 @@ def receive_archive(directory, compression="", *, stream, names, digest=True, be
                     # Local staging errors can reject just this member; tarfile
                     # skips its unread payload before parsing the next header.
                     reading = False
+                    temporary = None
                     try:
                         destination = transfer_path(root, name, source=False)
-                        temporary = _temporary_path(destination)
-                        hasher = hashlib.sha256() if (digest is True or (
-                            digest is not False and name in digest
-                        )) else None
-                        with temporary.open("xb") as output:
-                            receipts[name] = (temporary, destination, None, None)
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        path = _temporary_path(destination)
+                        hasher = hashlib.sha256() if digest_policy[name] is not False else None
+                        with path.open("xb") as output:
+                            temporary = path
                             reading = True
                             with archive.extractfile(member) as incoming:
                                 while True:
@@ -258,12 +252,11 @@ def receive_archive(directory, compression="", *, stream, names, digest=True, be
                             temporary, destination, stat_identity(temporary.stat()),
                             hasher.hexdigest() if hasher is not None else None,
                         )
-                    except OSError as exc:
-                        if reading or not best_effort:
+                    except BaseException as exc:
+                        if temporary is not None:
+                            _discard_temporary(temporary)
+                        if reading or not best_effort or not isinstance(exc, OSError):
                             raise
-                        receipt = receipts.get(name)
-                        if receipt is not None:
-                            _discard_temporary(receipt[0])
                         receipts[name] = str(exc)
                 else:
                     raise RuntimeError("Incomplete file transfer")
@@ -275,31 +268,26 @@ def receive_archive(directory, compression="", *, stream, names, digest=True, be
 
 @portable
 @depends_on(_publish_staged_file, _discard_temporary, discard_archive)
-def publish_archive(receipts, *, overwrite=True, expected_digests=None, best_effort=False):
+def publish_archive(receipts, digest_policy, *, overwrite=True, best_effort=False):
     """Replace each stage with its final identity or a member error in place.
 
     A file receipt is (temporary, destination, fingerprint, digest);
     publication removes the temporary path (sets it to None).
-    Expected digests map member names to content identities.
+    String policies bind publication to an expected content identity.
     Unpublished stages are discarded even on failure; committed receipts
     remain in the map.
     """
     try:
-        expected_digests = expected_digests or {}
-        if not expected_digests.keys() <= receipts.keys():
-            raise ValueError("Expected digest for a file outside the transfer")
         # Preserve reverse-order publication.
         for name in reversed(receipts):
             receipt = receipts[name]
             if isinstance(receipt, str):
                 continue
             temporary, destination, fingerprint, digest = receipt
-            if temporary is None:
-                continue
-            expected_digest = expected_digests.get(name)
+            expected_digest = digest_policy[name]
             try:
-                if expected_digest is not None and digest != expected_digest:
-                    raise OSError(f"Historical result files have been overwritten: {destination}")
+                if isinstance(expected_digest, str) and digest != expected_digest:
+                    raise OSError(f"Transferred file differs from expected digest: {destination}")
                 final = _publish_staged_file(
                     temporary, destination, overwrite=overwrite, fingerprint=fingerprint,
                 )
@@ -310,14 +298,15 @@ def publish_archive(receipts, *, overwrite=True, expected_digests=None, best_eff
                 receipts[name] = str(exc)
             else:
                 receipts[name] = (None, destination, final, digest)
-    finally:
+    except BaseException:
         discard_archive(receipts)
-    return receipts
+        raise
 
 
 @portable
 @depends_on(receive_archive, publish_archive)
-def receive_and_publish_archive(directory, compression="", *, stream, names, digest=True):
+def receive_and_publish_archive(directory, compression="", *, stream, digest_policy, overwrite=True):
     """Remote upload orchestration: receive and publish within one RPC."""
-    receipts = receive_archive(directory, compression, stream=stream, names=names, digest=digest)
-    return {name: digest for name, (_, _, _, digest) in publish_archive(receipts).items()}
+    receipts = receive_archive(directory, compression, stream=stream, digest_policy=digest_policy)
+    publish_archive(receipts, digest_policy, overwrite=overwrite)
+    return {name: receipt[3] for name, receipt in receipts.items()}

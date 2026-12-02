@@ -1,95 +1,86 @@
 """Local file discovery shared by process and PSI/J runners.
 
-No transport or execution state lives here. The caller decides whether the
-producer's output streams are safe to consider published.
+Discovery depends only on filesystem observations. The caller decides whether
+the producer's output streams are safe to consider published.
 """
 
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import stat
 from dataclasses import replace
 from datetime import datetime, timezone
 from itertools import chain
-from functools import cache
+from functools import cache, partial
 
-from kkrunner.files.manifest import OutputFiles
 from kkrunner.files.versions import FileVersion, FileVersionCaptureError
-from kkrunner.support.durability import fsync_directory, sync_file_data
-from kkrunner.files.paths import directory_entry_path, discovered_paths
-from kkrunner.files.queries import discover_members
+from kkrunner.support.durability import sync_directories, sync_file_data
+from kkrunner.files.paths import directory_entry_path, discovered_paths, mapped_member_path
+from kkrunner.files.queries import checked_files, discover_members, expand_file_patterns
 from kkrunner.support.decorators import depends_on, portable
 
 
 def output_exclusion(files, *, remote=False):
     """Resolve protected names once for output discovery or snapshot selection."""
-    from kkrunner.files.paths import declaration_matches, local_path_identities
+    from kkrunner.files.paths import file_references, local_path_identities, local_references
 
-    exact, other = set(), []
-    for entry in chain(files.inputs, files.outputs.caches,
-                       (entry for entry in files.outputs.entries if not entry.collect)):
-        declared = entry.remote_path if remote else entry.local_path
-        if declared is None:
-            continue
-        identities = (os.path.normpath(declared),) if remote else local_path_identities(declared)
-        pattern = entry.is_pattern()
-        directory = entry.kind in ("tree", "directory")
-        if pattern or directory:
-            other.extend((identity, pattern, directory) for identity in identities)
-        else:
-            exact.update(identities)
+    protected = file_references(chain(files.inputs, files.outputs.caches, files.outputs.uncollected),
+                                remote=remote, manifest=files)
+    if not remote:
+        protected = local_references(protected, local_path_identities)
+    exact = {ref.path for ref in protected if not ref.pattern and not ref.directory}
+    other = tuple(ref for ref in protected if ref.pattern or ref.directory)
 
     def excluded(path):
-        if not exact and not other:
+        if not protected:
             return False
         candidates = (os.path.normpath(path),) if remote else local_path_identities(path)
         return not exact.isdisjoint(candidates) or any(
-            declaration_matches(candidate, identity, pattern=pattern, directory=directory)
-            for identity, pattern, directory in other for candidate in candidates
+            ref.matches(candidate) for ref in other for candidate in candidates
         )
 
     return excluded
 
 
 @portable
-@depends_on(directory_entry_path)
+@depends_on(directory_entry_path, expand_file_patterns)
 def prepare_target_outputs(request):
     """Protect target inputs and caches, then clear stale declared outputs.
 
     Standalone target-side operation with the same rules for direct-local and
     direct-SSH execution. The portable path helper is sent with the operation.
     """
-    import glob
     import os
     import shutil
     import stat
 
-    if "input_files" in request or "cache_files" in request:
-        raise ValueError("Target cleanup requires protected_files and protected_patterns")
     streams = {p for p in (request.get("output_file"), request.get("error_file")) if p}
-    if "output_files" in request or "output_directories" in request:
-        raise ValueError("Target cleanup requires typed output_declarations")
     declarations = request.get("output_declarations", ())
     if not streams and not declarations:
         return
-    protected_candidates = [path for path in (request.get("stdin"), request.get("input_file")) if path]
-    protected_candidates.extend(request.get("protected_files", ()))
-    for pattern in dict.fromkeys(request.get("protected_patterns", ())):
-        protected_candidates.extend(glob.glob(pattern, recursive=True))
-    def contains(directory, path):
-        return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)
+    protection = request.get("protected_declarations", ())
+    expanded = expand_file_patterns(path for path, kind in (*protection, *declarations) if kind == "pattern")
+    candidates = {request["stdin"]: False} if request.get("stdin") else {}
+    for path, kind in protection:
+        if kind == "pattern":
+            candidates.update((name, candidates.get(name, False)) for name in expanded[path])
+        else:
+            candidates[path] = candidates.get(path, False) or kind in ("directory", "tree")
 
-    protected = set()
-    protected_inodes = set()
-    protected_directories = set()
-    for candidate in dict.fromkeys(protected_candidates):
+    protected, protected_inodes, protected_directories = set(), set(), set()
+    for candidate, directory in candidates.items():
         real = os.path.realpath(candidate)
         protected.update((real, directory_entry_path(candidate)))
+        if directory:
+            protected_directories.add(real)
         try:
             info = os.stat(candidate)
         except FileNotFoundError:
             continue
         protected_inodes.add((info.st_dev, info.st_ino))
+        # Never clear descendants of a physically observed directory, even
+        # when a wildcard or a mismatched literal file declaration named it.
         if stat.S_ISDIR(info.st_mode):
             protected_directories.add(real)
 
@@ -101,7 +92,7 @@ def prepare_target_outputs(request):
         entry = directory_entry_path(path)
         if real in protected or entry in protected:
             return True
-        if any(contains(root, name)
+        if any(os.path.commonpath((root, name)) == root
                for root in protected_directories for name in (real, entry)):
             return True
         if not protected_inodes:
@@ -137,9 +128,9 @@ def prepare_target_outputs(request):
             if os.path.lexists(normalized) and not os.path.isdir(normalized):
                 raise ValueError("Declared directory output is not a directory: " + declaration)
             root = os.path.realpath(normalized)
-            if any(contains(root, candidate) for candidate in protected):
+            if any(os.path.commonpath((root, candidate)) == root for candidate in protected):
                 raise ValueError("Directory output contains input/cache: " + declaration)
-        matches = glob.glob(declaration, recursive=True) if wildcard else [declaration]
+        matches = expanded[declaration] if wildcard else (declaration,)
         for path in matches:
             if path in streams or (wildcard and path in removable):
                 continue
@@ -170,142 +161,251 @@ def _result_availability(kind, entry, state, required, *, remote=False):
     return state, None
 
 
-def bind_cache_baselines(entries, signatures=None):
-    """Attach target observations to named cache entries, retaining unmatched paths.
+def select_members(selected, declaration, matches, *, required, remote=False,
+                   map_other=None, by_target=False, availability=None, write=None):
+    """Apply observed membership to an ordered collection on either filesystem.
 
-    Staging supplies raw signatures; discovery consumes recorded remote-only
-    references. Only unmatched observations need a new cleanup reference.
+    The caller supplies only observations and role policy; no transfer, capture
+    or run lifecycle is involved. Literal mappings are never recomputed.
     """
-    from kkrunner.files.manifest import FileEntry
-
-    named = []
-    before = {}
-    for entry in entries:
-        if entry.local_path is None and entry.remote_baseline is not None:
-            before[entry.remote_path] = (entry.remote_baseline, entry)
+    write = declaration.write if write is None else write
+    for path, kind in matches:
+        if declaration.kind in ("file", "directory"):
+            local, target = declaration.local_path, declaration.remote_path
         else:
-            named.append(entry)
-    if signatures:
-        before.update((path, (signature, None)) for path, signature in signatures.items())
-    if not before:
-        return tuple(named)
+            local, target = discovered_paths(declaration, path, remote=remote, map_other=map_other)
+        key = target if by_target else local if local is not None else (None, target)
+        previous = selected.get(key)
+        if previous is not None:
+            if (previous.local_path, previous.remote_path, previous.kind) != (local, target, kind):
+                raise ValueError(f"Conflicting concrete member identity: {local or target}")
+            changes = dict(kind=kind, optional=previous.optional and not required,
+                           write=previous.write or write)
+            member = previous
+        else:
+            member = declaration
+            changes = dict(local_path=local, remote_path=target, kind=kind,
+                           optional=not required, write=write)
+            if availability is not None:
+                changes.update(availability_state=availability, availability_message=None)
+        selected[key] = (replace(member, **changes) if any(
+            getattr(member, name) != value for name, value in changes.items()) else member)
+        yield key
 
-    def bind(entry):
-        observation = before.pop(entry.remote_path, None) if not entry.is_pattern() else None
-        return entry if observation is None else replace(entry, remote_baseline=observation[0])
 
-    return (*map(bind, named), *(
-        reference if reference is not None else FileEntry(
-            remote_path=path, remote_baseline=signature,
-            kind="directory" if signature == ("directory",) else "file",
-        )
-        for path, (signature, reference) in before.items()
+def materialize_results(files, observations, *, remote_to_local=None, require_outputs=True):
+    """Freeze result membership; preserve literal positions and append new members."""
+    outputs = files.outputs
+    if outputs.declarations is None:
+        return files
+    remote = remote_to_local is not None
+    map_other = remote_to_local
+    if not remote and files.shared_filesystem:
+        map_other = partial(mapped_member_path, local_root=files.mapping.local_root,
+                            remote_root=files.mapping.remote_root)
+    if map_other is not None:
+        map_other = cache(map_other)
+
+    # Each role owns an ordered index of concrete members. Both literal and
+    # expanded selections must remain disjoint.
+    members = {"output": {}, "cache": {}}
+
+    def select(role, entry, matches, **policy):
+        for key in select_members(members[role], entry, matches, **policy):
+            if key in members["cache" if role == "output" else "output"]:
+                raise ValueError(f"Conflicting result roles: {key}")
+            yield key
+
+    for role, entries in (("output", outputs.entries), ("cache", outputs.caches)):
+        for entry in entries:
+            if entry.kind in ("pattern", "tree") and entry.local_path is None:
+                raise ValueError("Collectable expansions require a local destination")
+            if entry.kind == "pattern":
+                continue
+            if entry.kind == "tree":
+                entry = replace(entry, kind="directory")
+            required = not entry.optional and (role == "cache" or require_outputs)
+            for _ in select(role, entry, ((entry.local_path, entry.kind),), required=required):
+                pass
+
+    diagnostics = []
+    exclude = None
+    for role, declaration, matches in observations:
+        path = declaration.local_path
+        selected = members[role]
+        required = role == "output" and require_outputs and not declaration.optional
+        if declaration.kind in ("file", "directory"):
+            entry = selected[path]
+            state, message = _result_availability(
+                role, entry, "available" if matches else "skipped", require_outputs,
+            )
+            selected[path] = replace(entry, availability_state=state, availability_message=message)
+            continue
+
+        tree = declaration.kind == "tree"
+        candidates = matches
+        if role == "output":
+            root = (declaration.remote_path if remote else path) if tree else None
+            if any(name != root for name, _ in matches):
+                if exclude is None:
+                    exclude = cache(output_exclusion(files, remote=remote))
+                candidates = ((name, kind) for name, kind in matches if name == root or not exclude(name))
+
+        collected = available = False
+        for key in select(role, declaration, candidates, required=required,
+                remote=remote, map_other=map_other if declaration.remote_path is not None else None,
+                availability="pending" if remote else "available", write=False):
+            collected = True
+            if not remote and (selected[key].availability_state == "available" or tree and key == path):
+                available = True
+
+        if remote and matches:
+            result = None  # Remote members still require local publication.
+        elif matches and not collected:
+            result = ("skipped", None)  # Only protected members matched.
+        else:
+            result = _result_availability(
+                role, declaration, "available" if available else "skipped",
+                require_outputs, remote=remote,
+            )
+        if result is not None and result[0] == "failed":
+            if remote:
+                raise FileNotFoundError(result[1])
+            diagnostics.append(replace(declaration, availability_state="failed",
+                                       availability_message=result[1]))
+            if tree:
+                selected.pop(path)
+        elif tree:
+            state, message = result if result is not None else (
+                declaration.availability_state, declaration.availability_message,
+            )
+            selected[path] = replace(selected[path], availability_state=state,
+                                     availability_message=message)
+
+    return replace(files, outputs=replace(
+        outputs, declarations=None,
+        members=tuple(members["output"].values()),
+        caches=tuple(members["cache"].values()),
+        failed_declarations=(*outputs.failed_declarations, *diagnostics),
     ))
 
 
-def record_result_patterns(files, observations, *, remote_to_local=None, require_outputs=True):
-    """Freeze concrete results and decide requiredness before synchronization.
+def observe_members(requests, *, target=None, root=None, reject_file_aliases=False, digest=None):
+    """Fill an ordered request map, optionally retaining evidence from the same observation."""
+    if not requests:
+        return {} if digest is not None else None
+    options = {} if digest is None else {"digest": digest}
+    if target is None:
+        reply = discover_members(requests, root=root, reject_file_aliases=reject_file_aliases, **options)
+    else:
+        from kkrunner.targets.contracts import Operation
 
-    Successful wildcard declarations are replaced by their concrete members.
-    Directory roots remain concrete entries, and absent roots are never created.
-    Required declarations promote every selected member to required, independent
-    of declaration order. Failed local expansions produce separate diagnostics;
-    a failed remote discovery rejects the entire plan before publication.
+        reply = target.call(Operation.standalone(discover_members), list(requests), root=root, **options)
+    observations, evidence = (reply, None) if digest is None else reply
+    if target is not None:
+        from kkrunner.files.paths import FileReference
+        from posixpath import isabs, normpath
+
+        # A reply cannot acquire access outside the declarations that were
+        # reserved. Check the existing lexical reference semantics, not the
+        # filesystem again, before publishing any concrete membership.
+        for (path, syntax), members in zip(requests, observations, strict=True):
+            reference = FileReference(path, syntax == "pattern", syntax == "tree",
+                                      root if syntax == "pattern" else None)
+            if any(not isabs(name) or normpath(name) != name or not reference.matches(name)
+                   or kind not in (("file", "directory") if syntax == "tree" else
+                                   ("file",) if syntax == "pattern" else (syntax,))
+                   for name, kind in members):
+                raise ValueError(f"Discovery returned a member outside its declaration: {path}")
+    requests.update(zip(requests, observations, strict=True))
+    return checked_files(evidence) if evidence is not None else None
+
+
+def materialize_inputs(manifest, *, remote_target=None, separate=False, observations=None):
+    """Freeze input and cache members once, after preprocessing.
+
+    The ordered mapping is keyed by execution pathname. Requiredness
+    is combined across overlapping declarations. Declaration syntax no
+    longer determines delivery grouping.
     """
-    remote = remote_to_local is not None
-    # A glob expression is not an identity: another glob can match a literal
-    # pathname containing exactly the same characters.
-    known = {entry.local_path: entry for _, entries in files.outputs.result_groups()
-             for entry in entries if entry.kind != "pattern"}
-    map_other = cache(remote_to_local) if remote else None
-    exclude = None
-    members = {"output": [], "cache": []}
-    replacements = {}
-    diagnostics = []
-    required_paths = set()
+    from kkrunner.files.manifest import FileSyncPolicy
 
-    def declaration_key(role, entry):
-        # Availability may have been updated since the discovery request.
-        # Literal members and declarations can share the same spelling.
-        return role, entry.local_path, entry.remote_path, entry.kind
+    if manifest.input_declarations is None:
+        raise ValueError("Input declarations have already been materialized")
+    is_local = remote_target is None
+    policy = manifest.input_sync if separate else FileSyncPolicy.NEVER
+    local_root = None if is_local else Path(manifest.mapping.local_root)
 
-    for kind, declaration, matches in observations:
-        pattern = declaration.local_path
-        matched = collected = False
-        local_available = False
-        is_directory = declaration.kind == "tree"
-        for path, member_kind in matches:
-            matched = True
-            if kind == "output" and (not is_directory or path != (
-                    declaration.remote_path if remote else declaration.local_path)):
-                if exclude is None:
-                    exclude = cache(output_exclusion(files, remote=remote))
-                if exclude(path):
-                    continue
-            collected = True
-            local, target = discovered_paths(declaration, path, remote=remote, map_other=map_other)
-            previous = known.get(local)
-            if previous is None:
-                previous = replace(declaration, local_path=local, remote_path=target,
-                                   kind=member_kind, remote_baseline=None,
-                                   availability_state="pending" if remote else "available",
-                                   availability_message=None, optional=kind == "cache" or declaration.optional,
-                                   write=False)
-                known[local] = previous
-                members[kind].append(previous)
-            elif ("directory" if previous.kind == "tree" else previous.kind) != member_kind:
-                raise ValueError(f"Conflicting result member kinds: {local}")
-            if kind == "output" and not declaration.optional:
-                required_paths.add((local, path))
-            if not remote and (previous.availability_state == "available" or is_directory and local == pattern):
-                local_available = True
+    declarations = [
+        (role, entry)
+        for role, entries in (
+            ("input", manifest.inputs),
+            ("cache", () if is_local else manifest.outputs.caches),
+        )
+        for entry in entries if entry is not None
+    ]
+    remote_root = None if is_local else manifest.mapping.remote_root
+    map_source = None if is_local else cache(manifest.mapping.map_remote)
 
-        if remote and matched:
-            # A present directory root still needs local publication.
-            result = None
-        elif matched and not collected:
-            # Excluded matches are not missing mandatory outputs.
-            result = ("skipped", None)
-        else:
-            state = "available" if local_available else "skipped"
-            result = _result_availability(kind, declaration, state, require_outputs, remote=remote)
-            if remote and result[0] == "failed":
-                raise FileNotFoundError(result[1])
+    def local_request(entry):
+        path = (os.fspath(map_source(entry.remote_path))
+                if entry.kind == "pattern" and map_source is not None else entry.local_path)
+        return path, entry.kind
 
-        # Retire the expansion. Missing required roots and patterns are
-        # diagnostics, not concrete members to be observed again or removed.
-        if result is not None and result[0] == "failed":
-            diagnostics.append(replace(declaration, availability_state="failed",
-                                       availability_message=result[1]))
-            replacement = None
-        else:
-            replacement = None
-            if is_directory:
-                state, message = result if result is not None else (
-                    declaration.availability_state, declaration.availability_message,
-                )
-                replacement = replace(declaration, kind="directory",
-                                      availability_state=state, availability_message=message)
-                if result is not None and not remote:
-                    known[pattern] = replacement
-        replacements[declaration_key(kind, declaration)] = replacement
+    local = observations
+    if local is None:
+        local = dict.fromkeys(local_request(entry) for _, entry in declarations
+                             if not separate or entry.kind == "pattern" or (
+                                 entry.kind == "tree" and policy != FileSyncPolicy.NEVER))
+        observe_members(local, root=local_root, reject_file_aliases=not is_local)
+    remote = dict.fromkeys((entry.remote_path, entry.kind) for _, entry in declarations
+                           if separate and entry.kind == "tree")
+    observe_members(remote, target=remote_target, root=remote_root)
 
-    def resolved_entries(role, entries):
-        selected = (replacements.get(declaration_key(role, entry), entry) for entry in entries)
-        for entry in chain(selected, members[role]):
-            if entry is None:
-                continue
-            source = entry.remote_path if remote else entry.local_path
-            if role == "output" and entry.optional and (entry.local_path, source) in required_paths:
-                entry = replace(entry, optional=False)
-            yield entry
+    map_other = None if is_local else cache(partial(
+        mapped_member_path, local_root=local_root, remote_root=remote_root,
+    ))
 
-    caches = resolved_entries("cache", files.outputs.caches)
-    outputs = tuple(resolved_entries("output", files.outputs.entries))
-    return replace(files, outputs=OutputFiles(outputs,
-                                              bind_cache_baselines(caches) if remote else tuple(caches),
-                                              stdout=files.outputs.stdout, stderr=files.outputs.stderr,
-                                              failed_declarations=(*files.outputs.failed_declarations, *diagnostics)))
+    plan = {}
+    input_targets = set()
+
+    def select(entry, role, required, matches, *, on_target=False):
+        for path in select_members(
+                plan, entry, matches, required=required, remote=on_target,
+                by_target=not is_local, map_other=map_source if on_target else map_other,
+                availability="pending" if separate else "available"):
+            if role == "input":
+                input_targets.add(path)
+
+    for role, entry in declarations:
+        syntax = entry.kind
+        required = role == "input" and (
+            not entry.optional or (not entry.is_pattern() and
+                entry.local_path in (manifest.input_path, manifest.stdin_path))
+        )
+        if syntax in ("file", "directory"):
+            if separate or local.get(local_request(entry)):
+                select(entry, role, required, ((entry.local_path, syntax),))
+            elif required and not is_local:
+                raise FileNotFoundError(f"Shared input {entry.kind} does not exist: {entry.local_path}")
+            continue
+        local_members = local.get(local_request(entry), ())
+        remote_members = remote.get((entry.remote_path, syntax), ())
+        if required and not is_local and (not separate or policy != FileSyncPolicy.NEVER):
+            if syntax == "tree" and (
+                    not (local_members or remote_members)
+                    or policy == FileSyncPolicy.ALWAYS and not local_members):
+                raise FileNotFoundError(f"Required input directory does not exist: {entry.local_path}")
+            if syntax == "pattern" and not local_members:
+                raise FileNotFoundError(f"Local input pattern did not match any files: {entry.local_path}")
+
+        # Destination-only directory members survive ALWAYS as optional
+        # inputs. Local and overlapping required declarations promote them
+        # through the same selection rule.
+        for observed, on_target in ((local_members, False), (remote_members, True)):
+            member_required = required and not (on_target and separate and policy == FileSyncPolicy.ALWAYS)
+            select(entry, role, member_required, observed, on_target=on_target)
+    return plan, input_targets
 
 
 def result_discovery_plan(outputs, *, remote=False):
@@ -315,7 +415,7 @@ def result_discovery_plan(outputs, *, remote=False):
     observed at collection. On a shared filesystem discovery also observes
     pending literal files and directories.
     """
-    exact, expansions = [], []
+    declarations = []
     for role, entries in outputs.result_groups(remote=remote):
         for entry in entries:
             expanded = entry.kind in ("pattern", "tree")
@@ -324,112 +424,126 @@ def result_discovery_plan(outputs, *, remote=False):
                     continue
                 path = entry.remote_path
             else:
-                if entry.availability_state not in (None, "pending"):
+                if entry.availability_state != "pending":
                     continue
                 path = entry.local_path
-            (expansions if expanded else exact).append((role, entry, (path, entry.kind)))
-    requests = list(dict.fromkeys(request for _, _, request in chain(exact, expansions)))
-    return exact, expansions, requests
+            declarations.append((role, entry, (path, entry.kind)))
+    # Exact paths must precede expansion observations, so their confirmed
+    # availability and mapping take precedence over overlapping expressions.
+    declarations.sort(key=lambda item: item[1].kind in ("pattern", "tree"))
+    return declarations, dict.fromkeys(request for _, _, request in declarations)
 
 
-def discover_local_files(files, *, require_outputs=True):
-    """Resolve pending local declarations and retain individual wildcard matches."""
-    exact, patterns, requests = result_discovery_plan(files.outputs)
-    if not requests:
-        return files.with_outputs(files.outputs.freeze())
-    discovered = dict(zip(requests, discover_members(requests)))
+def discover_result_files(files, *, remote_target=None, require_outputs=True):
+    """Freeze result membership using local or remote filesystem observations."""
+    if files.outputs.declarations is None:
+        return files
+    declarations, requests = result_discovery_plan(files.outputs, remote=remote_target is not None)
+    mapping = files.mapping
+    root = None if mapping is None else mapping.remote_root if remote_target is not None else mapping.local_root
+    observe_members(requests, target=remote_target, root=root)
+    remote_to_local = mapping.map_remote if remote_target is not None and mapping is not None else None
 
-    # Explicit paths retain their existing priority over expanded members.
-    files = files.with_outputs(files.outputs.publish_results(availability={
-        entry.local_path: _result_availability(
-            role, entry, "available" if discovered[request] else "skipped", require_outputs,
-        )
-        for role, entry, request in exact
-    }))
-    if patterns:
-        return record_result_patterns(
-            files, ((role, entry, discovered[request]) for role, entry, request in patterns),
-            require_outputs=require_outputs,
-        )
-    return files.with_outputs(files.outputs.freeze())
-
-
-def local_manifest(files, status):
-    """Discover published streams together with the other local results."""
-    from kkrunner.execution import FailurePhase, RunState
-
-    required = status.state == RunState.FINISHED and status.return_code == 0
-    if status.failure_phase in (FailurePhase.FILES, FailurePhase.OUTPUT):
-        decision = "failed", status.message or "Output publication failed"
-    elif status.state in (RunState.FINISHED, RunState.CANCELLED) or (
-            status.state == RunState.FAILED and status.failure_phase == FailurePhase.EXECUTION):
-        return discover_local_files(files, require_outputs=required)
-    else:
-        decision = "skipped", None
-
-    return discover_local_files(
-        files.with_outputs(files.outputs.publish_results(availability={
-            path: decision for path in files.stream_paths() if path is not None
-        })),
-        require_outputs=required,
+    return materialize_results(
+        files, ((role, entry, requests[request]) for role, entry, request in declarations),
+        remote_to_local=remote_to_local, require_outputs=require_outputs,
     )
 
 
-def snapshot_paths(versions, *, sync, digest_regular_files=True):
-    """Replace the selected paths' previous versions with verified versions in place."""
-    directories = set()
+def capture_members(entries, *, sync, digest_regular_files=True, root=None, supplied=None, excluded=()):
+    """Capture a concrete batch and synchronize its verified filesystem objects."""
+    supplied = supplied or {}
+    entries = tuple(entry for entry in entries if entry.local_path is not None
+                    and entry.local_path not in excluded)
+    versions, directories = {}, set()
+    for entry in entries:
+        if entry.availability_state != "available":
+            continue
+        path = entry.local_path
+        if entry.kind == "file":
+            versions.setdefault(path, None)
+        elif entry.kind == "directory" and path not in directories:
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                raise FileVersionCaptureError(f"Expected directory at {path}")
+            directories.add(path)
+    # Receipts are scoped to one phase; imports provide only observations.
+    versions.update((entry.local_path, entry.version) for entry in entries
+                    if entry.local_path in versions and entry.version is not None)
+    directories = {name for path in directories for name in (path, os.path.dirname(path))
+                   if root is None or path != root or name == path} if sync else set()
     for path in sorted(versions):
+        receipt = versions[path]
+        if receipt is not None and digest_regular_files and receipt.digest is None:
+            raise FileVersionCaptureError(f"Published output has no content identity: {path}")
+        current = FileVersion.capture(
+            path, digest=digest_regular_files, require_digest=digest_regular_files,
+            expected=receipt if receipt is not None else supplied.get(path),
+        )
+        if current.fingerprint is None or not stat.S_ISREG(current.fingerprint.mode):
+            raise FileVersionCaptureError(f"Expected regular file at {path}")
         if sync:
-            sync_file_data(path)
+            sync_file_data(path, current.fingerprint)
             directories.add(os.path.dirname(path))
-        version = versions[path]
-        if version is None:
-            version = FileVersion.capture(path, digest=digest_regular_files,
-                                          require_digest=digest_regular_files)
-            if version.fingerprint is None or not stat.S_ISREG(version.fingerprint.mode):
-                raise FileVersionCaptureError(f"Expected regular file at {path}")
-        elif version.digest is not None:
-            current = version.current(require_digest=True)
-            if current.digest != version.digest:
-                raise FileVersionCaptureError(f"Published output changed before capture: {path}")
-            version = current
-        elif digest_regular_files or not version.is_current():
-            # A metadata-only receipt must never acquire a new content identity.
-            raise FileVersionCaptureError(f"Published output changed before capture: {path}")
-        versions[path] = version
-    for directory in sorted(directories):
-        fsync_directory(directory)
+        versions[path] = receipt if receipt is not None else current
+    if sync:
+        sync_directories(directories, root=root)
     return versions
 
 
-def capture_result_files(result_files, *, require_outputs=True):
-    """Discover and capture existing local files for an explicit import."""
-    if result_files is None or result_files.outputs.captured_at is not None:
-        return result_files
-    return snapshot_result_files(discover_local_files(result_files, require_outputs=require_outputs))
+def materialize_local_manifest(files, *, require_outputs=False):
+    """Select existing local members in one discovery batch, without capturing identities."""
+    if files.mapping is not None:
+        raise ValueError("External capture requires a local file manifest")
+    if files.input_declarations is None and files.outputs.declarations is None:
+        return files
+    declarations, requests = (result_discovery_plan(files.outputs)
+                              if files.outputs.declarations is not None else ((), {}))
+    if files.input_declarations is not None:
+        requests.update(dict.fromkeys((entry.local_path, entry.kind) for entry in files.input_declarations))
+    observe_members(requests)
+    if files.input_declarations is not None:
+        selected, inputs = materialize_inputs(files, observations=requests)
+        files = replace(files, input_declarations=None,
+                        input_members=tuple(entry for path, entry in selected.items() if path in inputs))
+    return materialize_results(files,
+        ((role, entry, requests[request]) for role, entry, request in declarations),
+        require_outputs=require_outputs)
+
+
+def capture_local_manifest(files, *, versions=None, excluded=(), require_outputs=False):
+    """Capture selected external members, without inventing execution history."""
+    if files.outputs.captured_at is not None:
+        return files
+    if any(entry.version is not None for entry in chain(files.inputs, files.outputs.entries)):
+        raise FileVersionCaptureError("External capture requires a new manifest without recorded identities")
+    files = materialize_local_manifest(files, require_outputs=require_outputs)
+    from kkrunner.files.paths import normalized_local_path
+    versions = {} if versions is None else {normalized_local_path(path): version for path, version in versions.items()}
+    excluded = {normalized_local_path(path) for path in excluded}
+    evidence = capture_members(chain(files.input_members, files.outputs.members),
+                               supplied=versions, excluded=excluded, sync=False)
+    inputs = tuple(
+        replace(entry, availability_state="skipped") if entry.local_path in excluded
+        else replace(entry, version=evidence.get(entry.local_path))
+        for entry in files.input_members
+    )
+    updates = {entry.local_path: {"version": evidence[entry.local_path]}
+               for entry in files.outputs.members if entry.local_path in evidence and entry.kind == "file"}
+    for entry in files.outputs.members:
+        if entry.local_path in excluded and entry.availability_state == "available":
+            updates[entry.local_path] = {"availability": ("skipped", None)}
+    outputs = files.outputs.publish_results(updates, captured_at=datetime.now(timezone.utc).isoformat())
+    return replace(files, input_members=inputs, outputs=outputs)
 
 
 def snapshot_result_files(result_files, *, sync=True, digest_regular_files=True):
     """Capture resolved files without discovering declarations again."""
-    if result_files.outputs.captured_at is not None or result_files.outputs.first_failed_file is not None:
+    outputs = result_files.outputs
+    if outputs.captured_at is not None or outputs.first_failed_file is not None:
         return result_files
-    if not isinstance(result_files.outputs, OutputFiles):
+    if outputs.declarations is not None:
         raise ValueError("File capture requires materialized output membership")
-    # Only the concrete entries selected by discovery or transfer belong to
-    # this calculation, regardless of which filesystem they came from.
-    versions = {}
-    for entry in result_files.outputs.collected():
-        path = entry.local_path
-        if path is None or entry.availability_state != "available":
-            continue
-        if entry.kind == "file":
-            versions[path] = None
-        elif entry.kind == "directory" and not stat.S_ISDIR(os.lstat(path).st_mode):
-            raise FileVersionCaptureError(f"Expected directory at {path}")
-    # The last receipt for a selected lexical path is authoritative, even
-    # when another entry for that path supplied its available state.
-    for entry in result_files.outputs.collected():
-        if entry.version is not None and entry.local_path in versions:
-            versions[entry.local_path] = entry.version
-    snapshot_paths(versions, sync=sync, digest_regular_files=digest_regular_files)
-    return result_files.with_outputs(result_files.outputs.publish_results(versions=versions, captured_at=datetime.now(timezone.utc).isoformat()))
+    versions = capture_members(outputs.members, sync=sync, digest_regular_files=digest_regular_files,
+                               root=result_files.mapping.local_root if result_files.mapping is not None else None)
+    return result_files.with_outputs(outputs.publish_results({path: {"version": version} for path, version in versions.items()},
+                                                captured_at=datetime.now(timezone.utc).isoformat()))

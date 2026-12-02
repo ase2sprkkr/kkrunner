@@ -47,59 +47,59 @@ def validate_executable(executable, *, directory=None):
 
 
 @portable
-def mpi_launcher_arguments(launcher, process_count):
-    """Materialize an explicit launcher without consulting the host."""
+def mpi_command(launcher, process_count, argv):
+    """Build the final MPI command without consulting the host."""
     import os
 
-    arguments = list(launcher)
-    if process_count is not None:
-        option = "-n" if os.path.basename(os.fspath(arguments[0])) == "srun" else "-np"
-        arguments.extend((option, str(process_count)))
-    return arguments
+    if process_count is None:
+        return [*launcher, *argv]
+    option = "-n" if os.path.basename(launcher[0]) == "srun" else "-np"
+    return [*launcher, option, str(process_count), *argv]
 
 
 @portable
-@depends_on(validate_executable, mpi_launcher_arguments)
+def select_payload(request):
+    """Select the requested command and stdin policy before host-specific MPI resolution."""
+    mpi = request.get("mpi")
+    parallel = request.get("mpi_argv")
+    if parallel is not None and mpi and (mpi.get("required") or mpi.get("autodetect")):
+        return parallel, request["mpi_uses_stdin"], mpi
+    return request["argv"], True, None
+
+
+@portable
+@depends_on(validate_executable, mpi_command, select_payload)
 def prepare_mpi(request):
-    """Resolve MPI and check the selected process command on its host."""
+    """Return argv, whether to use stdin, and an optional warning on the execution host."""
     import errno
     import os
-    import shutil
 
-    prepared = dict(request)
-    result = {"request": prepared, "warning": None, "use_stdin": True}
-    # Without a parallel command, MPI settings do not participate in launch.
-    mpi = (request.get("mpi") or {}) if request.get("mpi_argv") is not None else {}
-    launcher = tuple(mpi.get("launcher") or ())
-    if not launcher and (mpi.get("required") or mpi.get("autodetect")):
+    argv, use_stdin, mpi = select_payload(request)
+    directory = request.get("directory")
+    warning = None
+    launcher = mpi.get("launcher") if mpi is not None else None
+    if launcher:
+        validate_executable(launcher[0], directory=directory)
+    elif mpi is not None:
         affinity = getattr(os, "sched_getaffinity", None)
-        serial = (mpi.get("autodetect") and not mpi.get("required")
-                  and affinity is not None and len(affinity(0)) == 1)
-        if not serial:
-            if os.environ.get("SLURM_NODELIST") and shutil.which("srun"):
-                launcher = ("srun",)
-            else:
-                for candidate in ("mpirun", "mpirun.opmpirun", "mpirun.mpich", "mpiexec"):
-                    if shutil.which(candidate):
-                        launcher = (candidate,)
-                        break
-    if not launcher:
+        if mpi.get("required") or affinity is None or len(affinity(0)) != 1:
+            candidates = ("srun",) if os.environ.get("SLURM_NODELIST") else ()
+            for candidate in (*candidates, "mpirun", "mpirun.opmpirun", "mpirun.mpich", "mpiexec"):
+                try:
+                    validate_executable(candidate, directory=directory)
+                except (FileNotFoundError, PermissionError):
+                    continue
+                launcher = (candidate,)
+                break
+    if mpi is not None and not launcher:
         if mpi.get("required"):
             raise FileNotFoundError(errno.ENOENT, "MPI was requested but no MPI launcher was found")
-        if mpi.get("autodetect") and mpi.get("warning", True):
-            result["warning"] = "MPI autodetection did not find an MPI launcher; the calculation will run without MPI."
-        validate_executable(request["argv"][0], directory=request.get("directory"))
-        return result
+        if mpi.get("warning", True):
+            warning = "MPI autodetection did not find an MPI launcher; the calculation will run without MPI."
+        argv, use_stdin = request["argv"], True
     # MPI can hide an exec failure behind launcher-specific diagnostics.
-    # Validate the selected payload before handing it to the launcher.
-    validate_executable(launcher[0], directory=request.get("directory"))
-    validate_executable(request["mpi_argv"][0], directory=request.get("directory"))
-    launcher = mpi_launcher_arguments(launcher, mpi.get("process_count"))
-    prepared["argv"] = [*launcher, *request["mpi_argv"]]
-    if not request.get("mpi_uses_stdin", True):
-        prepared["stdin"] = None
-        result["use_stdin"] = False
-    return result
+    validate_executable(argv[0], directory=directory)
+    return (mpi_command(launcher, mpi.get("process_count"), argv) if launcher else argv), use_stdin, warning
 
 
 @portable
@@ -184,28 +184,28 @@ async def start_piped_process(argv, *, cwd, stdin, merge_stderr=False, limit=655
 @portable
 @depends_on(stop_process_group, finish_owned_task, process_exit_reply)
 async def collect_piped_process(process, exited, stop_requested, emit, *,
-                                on_exit=None, on_output_error=None, chunk_size=65536):
+                                on_started=None, on_exit=None, chunk_size=65536):
     """Own the two pipe readers, native exit and at most one group stop.
 
-    The caller owns the control channel. The stop future's boolean result
+    The caller owns the control channel. Notify acceptance under this ownership
+    before starting the pipe readers, so a failed notification cannot orphan
+    the child or send output before acceptance. The stop future's boolean result
     distinguishes cancellation from other reasons to terminate the group.
     Classify native exit once and notify on_exit with the facts before
     draining descendants' remaining output. Return those facts after drainage.
-    Without an output-error handler, a failed pipe or sink fails execution.
-    Otherwise report the first output error, stop the group and drain surviving
-    pipes; output failure takes precedence over cancellation before native exit.
+    A failed producer pipe or sink requests group termination and records a
+    separate file diagnostic. It never replaces a confirmed native exit.
+    Producer output failure takes precedence over cancellation before exit.
     """
     import asyncio
+    import inspect
 
-    output_failed = False
+    file_error = None
 
     def report_error(exc):
-        nonlocal output_failed
-        if on_output_error is None:
-            raise exc
-        if not output_failed:
-            output_failed = True
-            on_output_error(exc)
+        nonlocal file_error
+        if file_error is None:
+            file_error = f"Failed to write process output: {exc}"
             if not stop_requested.done():
                 stop_requested.set_result(False)
 
@@ -231,6 +231,10 @@ async def collect_piped_process(process, exited, stop_requested, emit, *,
     pumps = []
     stopping = None
     try:
+        if on_started is not None:
+            notification = on_started()
+            if inspect.isawaitable(notification):
+                await notification
         for kind, source in (("out", process.stdout), ("err", process.stderr)):
             if source is not None:
                 pumps.append(asyncio.create_task(pump(source, kind)))
@@ -241,7 +245,7 @@ async def collect_piped_process(process, exited, stop_requested, emit, *,
                 exited.result()
                 result = process_exit_reply(
                     process.returncode,
-                    cancelled=stopping is not None and stop_requested.result() and not output_failed,
+                    cancelled=stopping is not None and stop_requested.result() and file_error is None,
                 )
                 if on_exit is not None:
                     on_exit(result)
@@ -254,17 +258,19 @@ async def collect_piped_process(process, exited, stop_requested, emit, *,
                 pending.add(stopping)
             if stopping in done:
                 stopping.result()
-        return result
+        return result if file_error is None else dict(result, file_error=file_error)
     except BaseException:
-        # Keep draining during termination. Native exit is independent of
-        # pipe EOF, even if a failed reader left a full pipe behind.
-        if stopping is None and (not exited.done() or any(not task.done() for task in pumps)):
-            stopping = asyncio.create_task(stop_process_group(process.pid, exited))
-        if stopping is not None:
-            await finish_owned_task(stopping)
+        # Normal completion has already retrieved every pump result.
+        # Keep draining during termination, then retire the remaining readers.
+        try:
+            if stopping is None and (not exited.done() or not pumps or any(not task.done() for task in pumps)):
+                stopping = asyncio.create_task(stop_process_group(process.pid, exited))
+            if stopping is not None:
+                await finish_owned_task(stopping)
+        finally:
+            for task in pumps:
+                if not task.done():
+                    task.cancel()
+            if pumps:
+                await finish_owned_task(asyncio.gather(*pumps, return_exceptions=True))
         raise
-    finally:
-        for task in pumps:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*pumps, return_exceptions=True)

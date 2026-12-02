@@ -4,44 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from kkrunner.files.streams import _close_distinct, deliver_output, open_new_output, validate_offsets
 from kkrunner.support.durability import fsync_directory
-from kkrunner.support.growing_file_tail import read_output_chunks
+from kkrunner.support.growing_file_tail import output_remaining, read_output_chunks
 from kkrunner.remote.stream import (
-    MAX_CHUNK as _CHUNK, STREAM_MAGIC, StreamProtocolError, encode_frame, read_frames,
+    MAX_CHUNK as _CHUNK, STREAM_MAGIC, encode_frame,
 )
 
 CANCEL_ACK = b'{"accepted":true}\n'
 _HIGH = 512 * 1024
 _LOW = 128 * 1024
 _MAX_REQUEST = 4096
-
-
-class SupervisorConnectionError(ConnectionError):
-    """Socket I/O failed, independently of the client's output consumer."""
-
-
-async def receive(reader):
-    """Receive supervisor frames, distinguishing a lost socket from invalid data."""
-    frames = read_frames(reader)
-    try:
-        async for kind, offset, payload in frames:
-            if kind == "started":
-                raise StreamProtocolError("Unexpected supervisor start frame")
-            yield kind, offset, payload
-            if kind == "terminal":
-                return
-        raise SupervisorConnectionError("Supervisor stream ended without terminal frame")
-    except StreamProtocolError as exc:
-        raise ValueError(str(exc)) from exc
-    except (asyncio.IncompleteReadError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
-        raise SupervisorConnectionError(str(exc)) from exc
-    finally:
-        await frames.aclose()
 
 
 @dataclass(eq=False)
@@ -94,8 +73,8 @@ class SupervisorStreams:
         data = bytes(data)
         offset = self._sizes[kind]
         spool = self._spools.get(kind)
-        if spool is not None and spool.write(data) != len(data):
-            raise OSError("Incomplete process output write")
+        if spool is not None:
+            await deliver_output(spool, data)
         self._sizes[kind] += len(data)
         wire = None
         drain_writer = None
@@ -109,17 +88,16 @@ class SupervisorStreams:
                 follower.wake.set()
                 continue
             try:
-                if not follower.owner and writer.transport.get_write_buffer_size() >= _HIGH:
+                if follower.owner or writer.transport.get_write_buffer_size() < _HIGH:
+                    if wire is None:
+                        wire = encode_frame(kind, data, offset=offset)
+                    writer.write(wire)
+                    if writer.transport.get_write_buffer_size() < _HIGH:
+                        continue
+                if follower.owner:
+                    drain_writer = writer
+                else:
                     writer.transport.abort()
-                    continue
-                if wire is None:
-                    wire = encode_frame(kind, data, offset=offset)
-                writer.write(wire)
-                if writer.transport.get_write_buffer_size() >= _HIGH:
-                    if follower.owner:
-                        drain_writer = writer
-                    else:
-                        writer.transport.abort()
             except OSError:
                 writer.transport.abort()
         if drain_writer is not None:
@@ -140,7 +118,8 @@ class SupervisorStreams:
     def _register_follower(self, connection, offsets, *, output):
         validate_offsets(self.channels, offsets)
         cursors = {}
-        for kind, offset in offsets.items():
+        for kind in self.channels:
+            offset = offsets[kind]
             size = self._sizes[kind]
             # from_bytes=None means observe only newly arriving bytes.
             offset = size if offset is None else offset
@@ -152,31 +131,31 @@ class SupervisorStreams:
                     raise ValueError("Offset is beyond the spool")
                 cursors[kind] = offset
         connection.writer.transport.set_write_buffer_limits(high=_HIGH, low=_LOW)
-        connection.writer.write(STREAM_MAGIC)
         connection.offsets = cursors
         connection.enabled = output
 
     async def attach_initial(self, connection, *, owner, output=True):
         """Install the inherited connection before the calculation can launch."""
+        try:
+            # Before handing the socket to asyncio, detect a peer that has
+            # already gone away without waiting for a read-ready callback.
+            if not connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                raise BrokenPipeError()
+        except BlockingIOError:
+            pass
+        except OSError:
+            connection.close()
+            if owner:
+                self.request_stop()
+            return
         reader, writer = await asyncio.open_unix_connection(sock=connection)
         follower = _Connection(writer, owner=owner)
         try:
-            self._register_follower(
-                follower, dict.fromkeys(self.channels, 0), output=output,
-            )
-        except OSError:
-            # Losing the initial socket is observer loss, not launch failure.
-            pass
+            self._register_follower(follower, dict.fromkeys(self.channels, 0), output=output)
+            self._start_connection(reader, writer, connection=follower)
         except BaseException:
-            writer.close()
+            writer.transport.abort()
             raise
-        else:
-            if not reader.at_eof() and not writer.is_closing():
-                self._start_connection(reader, writer, connection=follower)
-                return
-        writer.transport.abort()
-        if owner:
-            self.request_stop()
 
     def _start_connection(self, reader, writer, *, connection=None):
         # A connection accepted just before server.close() can arrive here
@@ -223,6 +202,7 @@ class SupervisorStreams:
                 if command != "observe" or type(output) is not bool:
                     raise ValueError("Invalid supervisor observation request")
                 self._register_follower(follower, request.get("offsets"), output=output)
+                writer.write(STREAM_MAGIC)
             # Detached clients can disconnect while a calculation is silent.
             # Observe EOF for *every* follower so an idle socket does not
             # remain registered until the next output or terminal event.
@@ -235,6 +215,8 @@ class SupervisorStreams:
                         raise ValueError("Unknown supervisor control command")
                     follower.wake.set()
 
+            # Only named streams have file cursors.
+            paths = {kind: self.channels[kind] for kind in follower.offsets}
             disconnect_watch = asyncio.create_task(read_control())
 
             def on_disconnect(task):
@@ -249,17 +231,17 @@ class SupervisorStreams:
             while True:
                 if disconnect_watch.done():
                     return
-                if follower.enabled and any(offset < self._sizes[kind] for kind, offset in follower.offsets.items()):
+                if follower.enabled and output_remaining(follower.offsets, self._sizes):
                     await writer.drain()
                     if not follower.enabled or disconnect_watch.done():
                         continue
                     # No await during iteration: published sizes and open
                     # sources are stable until this batch is sent.
                     copied = False
-                    for kind, data in read_output_chunks(
-                        self.channels, follower.offsets, self._spools, max_sizes=self._sizes, chunk_size=_CHUNK,
+                    for kind, offset, data in read_output_chunks(
+                        paths, follower.offsets, self._spools, max_sizes=self._sizes, chunk_size=_CHUNK,
                     ):
-                        writer.write(encode_frame(kind, data, offset=follower.offsets[kind]))
+                        writer.write(encode_frame(kind, data, offset=offset))
                         copied = True
                     if not copied:
                         raise RuntimeError("Supervisor spool truncated")
@@ -267,6 +249,10 @@ class SupervisorStreams:
                 if self._terminal is not None:
                     # Observation facts belong to this connection, not the
                     # durable native outcome shared by all clients.
+                    # Flush the last buffered bytes while the disconnect
+                    # watcher still owns EOF detection. The ordinary high-water
+                    # drain may return before close() has flushed the socket.
+                    writer.transport.set_write_buffer_limits(high=0, low=0)
                     writer.write(encode_frame(
                         "terminal", dict(self._terminal, output_drained=follower.enabled),
                     ))
@@ -310,24 +296,19 @@ class SupervisorStreams:
         _close_distinct(self._spools.values())
 
 
-async def follow_socket(path, offsets, stdout, stderr, *, paths,
-                        connection=None, output=True, control=None):
-    """Deliver FOLLOW output and commit its cursors after successful writes."""
-    sinks = {"out": stdout, "err": stderr}
+async def relay_observation(path, offsets, write, *, connection=None, output=True, control=None):
+    """Own the supervisor socket while the invocation forwards its body."""
     try:
         reader, writer = await asyncio.open_unix_connection(path, sock=connection)
     except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError,
-            ConnectionAbortedError, BrokenPipeError) as exc:
-        raise SupervisorConnectionError(str(exc)) from exc
+            ConnectionAbortedError, BrokenPipeError):
+        return None
     relay = None
     try:
         if connection is None:
-            try:
-                request = {"command": "observe", "offsets": offsets, "output": output}
-                writer.write(json.dumps(request).encode() + b"\n")
-                await writer.drain()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
-                raise SupervisorConnectionError(str(exc)) from exc
+            request = {"command": "observe", "offsets": offsets, "output": output}
+            writer.write(json.dumps(request).encode() + b"\n")
+            await writer.drain()
         if control is not None:
             async def forward_control():
                 try:
@@ -337,43 +318,21 @@ async def follow_socket(path, offsets, stdout, stderr, *, paths,
                 finally:
                     writer.close()
             relay = asyncio.create_task(forward_control())
-        frames = receive(reader)
-        try:
-            while True:
-                try:
-                    kind, offset, data = await frames.__anext__()
-                except SupervisorConnectionError:
-                    # A normally returned relay means control EOF. Its task
-                    # already records the distinction from a failed relay.
-                    if (relay is None or not relay.done() or relay.cancelled()
-                            or relay.exception() is not None):
-                        raise
-                    # We deliberately closed this observation. It establishes
-                    # neither successful execution nor a terminal receipt.
-                    from kkrunner.backends.support.messages import status_reply
-                    from kkrunner.execution import RunState
-                    return status_reply(RunState.UNKNOWN)
-                if kind == "terminal":
-                    if control is None:
-                        data.pop("output_drained", None)
-                    return data
-                previous = offsets[kind]
-                if (previous is not None and offset != previous
-                        and not (control is not None and paths[kind] is None and offset > previous)):
-                    raise ValueError("Supervisor FOLLOW offset mismatch")
-                await deliver_output(sinks[kind], data)
-                offsets[kind] = offset + len(data)
-        finally:
-            await frames.aclose()
+        while chunk := await reader.read(_CHUNK):
+            await write(chunk)
+    except (asyncio.IncompleteReadError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+        return None
     finally:
         if relay is not None:
             relay.cancel()
-            await asyncio.gather(relay, return_exceptions=True)
-        if not writer.is_closing():
-            writer.close()
+        # Observation has ended. Pending subscription commands have no
+        # consumer; do not wait for the peer to drain them before closing.
+        writer.transport.abort()
         try:
+            if relay is not None:
+                await asyncio.gather(relay, return_exceptions=True)
             await writer.wait_closed()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # Cleanup must preserve a received terminal result or the original
-            # protocol/delivery failure when the supervisor closes its socket.
             pass
+        except OSError:
+            logging.getLogger(__name__).warning("Supervisor socket cleanup failed", exc_info=True)

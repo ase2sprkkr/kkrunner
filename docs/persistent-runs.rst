@@ -44,7 +44,23 @@ reservations. It does not query their backends or implicitly recover them.
 To reconcile stale tracked runs, call ``manager.refresh()`` explicitly (or
 pass the conflicting store-bound run records), then retry the operation.
 Create a fresh Run for a rejected submission. Temporary file reservations
-are released by their owners and cannot be refreshed.
+normally expire with their owners and cannot be refreshed. A new tracked Run
+reserves preprocessing paths before any application callback or staging;
+the separate ``RunRecord.begin_submission()`` transaction establishes the
+native submission boundary immediately before contacting the backend.
+
+A reservation is a read/write projection of the current file snapshot, not
+another stored record. Staging and result discovery freeze declaration
+membership; the selected names must remain within the original lexical
+scope. This is a contract of the staging and discovery operations, not a
+separate conflict scan on every record update. Collection releases producer-only names and writes, and processing
+retains only the selected local inputs, results and caches (including
+aliases on a shared filesystem). These ordinary phase changes do not reserve
+again. A historical retry which reactivates file access must check and
+publish its new reservation under the store transaction. Conflict checks do
+not enumerate wildcard members or query remote symbolic-link aliases.
+Save-only preprocessing protects local names, using the configured literal
+mapping root when present, without contacting the target.
 
 Result processing
 -------------------
@@ -64,7 +80,7 @@ its missing result processor. The command is not submitted again:
    import sys
    import tempfile
    from pathlib import Path
-   from kkrunner import ExecutionSpec, FilePlan, ProcessingPending, RunManager, RunStore
+   from kkrunner import ExecutionSpec, ProcessingPending, RunManager, RunStore
    from kkrunner.backends import SupervisedBackend
    from kkrunner import Run
 
@@ -72,9 +88,9 @@ its missing result processor. The command is not submitted again:
    directory = Path(workspace.name)
    manager = RunManager(RunStore(directory / "runs"))
    run = Run.create(
-       ExecutionSpec(
+       ExecutionSpec.from_declarations(
            [sys.executable, "-c", "print(43)"],
-           file_plan=FilePlan(directory=directory, output_file="stdout.txt"),
+           directory=directory, output_file="stdout.txt",
        ), backend=SupervisedBackend, tracked=manager,
        processing_required=True,
    )
@@ -126,7 +142,19 @@ A verified direct-process termination can have no recoverable OS exit code.
 ``finished`` with ``return_code=None`` therefore does not assert exit code zero.
 An already known exit code is retained when a later observation only establishes
 liveness. Application readers may still parse historical OUT files without a
-known OS outcome.
+known OS outcome. The processing claim selects the confirmed native snapshot
+for that attempt. If cancellation is already confirmed at the claim, the file
+state becomes ``done`` directly and the processor is not invoked. A later
+native refinement is independent of an already claimed attempt: it updates the
+record without restarting the processor or rewriting its returned snapshot.
+``postprocessed`` describes the completed application attempt, not the native
+exit classification. If a processing claim is interrupted, the stored state
+remains authoritative: an unpublished claim leaves the previous state intact,
+while a published claim retains its reservation in ``postprocessing``.
+The caller can explicitly retry either case without running the native job
+again. An interruption during the processor likewise retains the confirmed
+claim, whereas an ordinary processor exception publishes a failed attempt.
+No compensating record update is attempted.
 
 Unknown backend names and transport kinds remain readable execution metadata.
 Their local files and captured versions can be browsed, but target operations
@@ -148,22 +176,46 @@ Malformed records still raise ``CorruptRunRecord`` by default; an explicit
   Explicit ``manager.refresh(records)`` accepts store-bound records returned by
   a store or tracked run. Use the owning store to load serialized snapshots
   before refreshing; the manager does not infer a storage namespace.
-* ``manager.complete(record, status)`` accepts an already confirmed terminal
-  ``ExecutionStatus`` and uses the same output collection as refresh, without querying
-  the backend. It respects pending publication and exclusive file ownership;
-  it does not run application postprocessing.
-* ``manager.attach(id, process_result=...)`` resumes a nonterminal run.
+* ``run.refresh()`` observes native facts and settles confirmed local or shared
+  files for both tracked and untracked runs. Like the default manager refresh,
+  it defers separate remote downloads and never invokes the application processor.
+  Serialize it with ``run()``, ``submit()``, ``wait()`` and ``close()`` on the same handle.
+  Use ``manager.collect_files(id)`` or ``run.wait()`` for explicit collection.
+* ``manager.attach(id, process_result=...)`` opens a saved execution without
+  claiming its files or contacting its backend. ``wait()`` acquires exclusive
+  file ownership, reloads the record and observes only work still needed.
+  Several handles may be opened; only one may own the files at a time.
+  The attached handle uses the record's owning store, not a RunManager.
+  Constructing a handle does not validate native observation eligibility.
+  Wait uses the current record and requires a backend reference and supported
+  native configuration only for work that still needs a native observation.
+  Confirmed collection and a ready processing attempt may be completed without
+  observing the backend.
 * ``manager.collect_files(id)`` completes confirmed output collection or
   explicitly retries a failed download under one file ownership lock.
   It does not attach to a backend job. If a processor is required, use
   ``manager.retry_postprocessing(id, processor)`` after collection.
+* ``manager.retrieve_result_files(id)`` restores missing historical copies without
+  overwriting existing files or changing captured content identities. The
+  original capture and history retain their durability contract; restored
+  local copies are repeatable filesystem operations, not a new durable capture.
+  A restored copy lost after a system crash can be retrieved again if its
+  source is still available. Actual transfer failures remain diagnostic.
 * ``manager.retry_postprocessing(id, processor)`` processes ready files or
   retries failed/interrupted processing without constructing an execution
   client or submitting the command again. Receipt cleanup can be reconciled
   separately.
+* ``manager.forget(run, force=True)`` removes history even while a live client
+  owns its files. It also accepts temporary or unreadable-record blockers from
+  ``DuplicateSubmissionError.conflicts``. An unreadable active entry blocks
+  submission even when its accesses are unknown; force removes the exact
+  selected history file, even if it has since become readable. Nothing is
+  stopped and calculation files are not deleted. Ordinary reservation checks
+  remain mandatory.
 
-Do not attach a terminal record. Load its historical application result, or use
-the explicit retry operation for a supported failure phase. A recoverable failed
+Waiting on a completed record returns its confirmed execution and file facts.
+An application result already processed by another observer must be loaded
+from history; failed or interrupted attempts require explicit retry. A recoverable failed
 download retains its backend outcome receipt until retry settles. Other terminal
 outcomes are acknowledged once their durable file snapshot or terminal file
 state is committed. A purely local processing retry need not contact the
@@ -191,17 +243,11 @@ to history; reopening moves it back before publishing a nonterminal state.
 An interrupted move may leave a terminal record in ``active/``; readers
 still classify it by its recorded state, not by its location.
 
-Existing date-only stores are migrated once, under the submission lock, on
-the first active-only query or write. The migration preserves IDs, contents
-and creation dates. It must complete successfully before conflict checks may
-skip dated history. Upgrade all clients sharing the store before using the
-new layout: older versions do not recognize ``active/``.
-
-Schema 2 is intentionally incompatible with schema 1. Before switching versions,
-finish or recover old active runs with their original KKRunner version. Then
-archive the old store or explicitly select a new empty store. Active records
-from an unsupported schema are not silently ignored during reservation checks:
-doing so could allow another calculation to overwrite their files.
+Unmarked date-only stores and unsupported record schemas are rejected; there
+is no implicit migration. Before switching incompatible versions, finish or
+recover old active runs with their original KKRunner version. Then archive
+the old store or explicitly select a new empty store. An active record with
+an unsupported schema is not silently ignored during reservation checks.
 
 Metadata is namespaced JSON data, recursively immutable after record creation.
 It cannot change run identity, choose parsers, or execute code. Put the

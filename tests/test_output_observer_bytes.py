@@ -1,5 +1,7 @@
 """Byte-output decoding and delivery for local, remote and PSI/J execution."""
 
+import asyncio
+
 from tests._helpers import native_run
 
 
@@ -18,22 +20,12 @@ from kkrunner.client.output import OutputObservers
         (b"broken:\xff", [("broken:�", "err")]),
     ],
 )
-def test_emit_bytes_decodes_nonempty_chunks(data, expected):
+@pytest.mark.parametrize("kind", ["out", "err"])
+def test_emit_bytes_decodes_nonempty_chunks(data, expected, kind):
     received = []
     observers = OutputObservers(lambda text, kind: received.append((text, kind)))
-    observers.emit_bytes(data, "err")
-    assert received == expected
-
-
-@pytest.mark.parametrize("kind", ("out", "err"))
-def test_observed_output_delivers_decoded_bytes(kind):
-    received = []
-    job = native_run(detached=True)
-    job.add_output_listener(lambda text, stream: received.append((text, stream)))
-    job._output_observers.emit_bytes("výstup".encode("utf8"), kind)
-    job._output_observers.emit_bytes(b"message:\xff", kind)
-    job._output_observers.emit_bytes(b"", kind)
-    assert received == [("výstup", kind), ("message:�", kind)]
+    observers.emit_bytes(data, kind)
+    assert received == [(text, kind) for text, _ in expected]
 
 
 def test_observer_failure_does_not_prevent_other_byte_listeners():
@@ -64,6 +56,8 @@ def test_removing_output_listener_does_not_remove_other_listeners():
 
     observers.add(removed)
     observers.add(kept)
+    observers.add(kept)
+    observers.remove(kept)
     observers.remove(removed)
     observers.remove(removed)
     observers.emit_bytes(b"first", "out")
@@ -182,19 +176,6 @@ def test_listener_changes_apply_to_next_delivery():
     ]
 
 
-def test_duplicate_listener_removal_removes_one_registration():
-    received = []
-    observers = OutputObservers()
-    listener = lambda text, kind: received.append(text)
-    observers.add(listener)
-    observers.add(listener)
-    observers.remove(listener)
-    observers.emit_bytes(b"once", "out")
-    assert received == ["once"]
-    observers.remove(listener)
-    assert not observers.enabled
-
-
 def test_flush_uses_updated_listener_registrations_between_streams():
     received = []
     observers = OutputObservers()
@@ -223,3 +204,71 @@ def test_split_utf8_and_incomplete_eof_are_independent_per_channel():
     observers.finish_bytes()
     observers.finish_bytes()
     assert seen == [("out:", "out"), ("err:", "err"), ("€", "out"), ("�", "err")]
+
+
+@pytest.mark.parametrize("path, initial, source_offset, rejected", [
+    ("named", 3, 3, False), ("named", 3, 5, True),
+    (None, 3, 5, False), (None, 3, 1, True),
+    ("named", None, 7, False), ("named", 3, None, False),
+    ("named", None, None, False),
+])
+@pytest.mark.parametrize("sink_fails", [False, True])
+def test_client_cursor_commits_only_after_receiver_accepts_chunk(path, initial, source_offset, rejected, sink_fails):
+    from kkrunner.targets import LocalTarget
+    from kkrunner.targets.contracts import Operation
+
+    async def check():
+        options = dict(stdout_path=path, stdout_offset=initial, stderr_offset=13)
+        accepted = []
+
+        async def observe(argument, *, emit, **kwargs):
+            await emit("out", b"ok", offset=source_offset)
+            await emit("terminal", {"state": "finished", "return_code": 0})
+
+        def receive(data, kind):
+            assert options["stdout_offset"] == initial
+            if sink_fails:
+                raise OSError("receiver rejected chunk")
+            accepted.append((data, kind))
+
+        from kkrunner.client.output import output_receiver
+        call = await LocalTarget().open_call(
+            Operation.standalone(observe), None, output_receiver(receive, options),
+            submitting=False,
+        )
+        try:
+            status, delivery = await call.wait()
+            assert status.state.value == "finished" and status.return_code == 0
+            assert delivery.get("output_error") == (
+                "Output offset mismatch" if rejected else "receiver rejected chunk" if sink_fails else None
+            )
+        finally:
+            await call.close()
+        position = initial if source_offset is None else source_offset
+        assert options["stdout_offset"] == (
+            initial if rejected or sink_fails or position is None else position + 2
+        )
+        assert options["stderr_offset"] == 13
+        assert accepted == ([] if rejected or sink_fails else [(b"ok", "out")])
+
+    asyncio.run(check())
+
+
+def test_listener_warning_as_error_does_not_interrupt_other_listeners(caplog):
+    import warnings
+
+    seen = []
+    observers = OutputObservers()
+
+    def broken(*args):
+        raise RuntimeError("listener failed")
+
+    observers.add(broken)
+    observers.add(lambda text, kind: seen.append((text, kind)))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", OutputObserverWarning)
+        observers.emit_bytes(b"first", "out")
+        observers.emit_bytes(b"second", "out")
+    assert seen == [("first", "out"), ("second", "out")]
+    assert "listener failed" in caplog.text
+

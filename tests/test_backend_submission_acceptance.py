@@ -9,59 +9,6 @@ from kkrunner.backends.contracts import ObservationUnavailable, SubmissionNotSta
 from tests._helpers import native_call_run
 
 
-@pytest.mark.parametrize("backend", ["direct", "kkrunner", "psij", "slurm"])
-@pytest.mark.parametrize("facts", [
-    {"state": "running", "remote_id": "accepted"},
-    {"state": "failed", "remote_id": "accepted", "failure_phase": "execution"},
-    {"state": "failed", "failure_phase": "submission", "error": "rejected"},
-    {"state": "failed", "failure_phase": "submission"},
-    {"state": "failed", "failure_phase": "launch"},
-    {"state": "failed", "failure_phase": "execution"},
-    {"state": "failed", "failure_phase": "output"},
-    {"state": "failed"},
-    {"state": "failed", "remote_id": "accepted", "failure_phase": "launch"},
-    {"state": "failed", "remote_id": "accepted", "failure_phase": "submission"},
-    {"state": "unknown"},
-])
-def test_submission_confirmation_preserves_identity_and_certainty(backend, facts):
-    class Call:
-        async def wait(self, *, acceptance=False):
-            assert acceptance
-            return facts
-
-    class Target(TransportTarget):
-        async def open_call(self, *args, **kwargs):
-            return Call()
-
-        def call(self, *args, **kwargs):
-            return facts
-
-    def exercise():
-        binding = native_call_run(configured_backend(backend), Target())
-        options = dict(stdout_offset=None, stderr_offset=None, stdout_path=None, stderr_path=None)
-        if "remote_id" in facts:
-            identity, status, interrupted = binding._submit_native({}, lambda *_: None, submit_only=True, follow_options=options, detached=True)
-            assert identity == "accepted"
-            assert interrupted is None
-            assert status == decode_job_status(facts)
-            assert binding.backend_id is None
-            return
-        rejected = facts["state"] == "failed" and (
-            facts.get("failure_phase") in ("launch", "submission")
-        )
-        if rejected:
-            with pytest.raises(SubmissionNotStarted) as exc:
-                binding._submit_native({}, lambda *_: None, submit_only=True, follow_options=options, detached=True)
-            assert exc.value.status == decode_job_status(facts)
-            assert str(exc.value) == facts.get("error", "Backend rejected submission")
-        else:
-            with pytest.raises(ObservationUnavailable):
-                binding._submit_native({}, lambda *_: None, submit_only=True, follow_options=options, detached=True)
-        assert binding.backend_id is None
-
-    exercise()
-
-
 @pytest.mark.parametrize("accepted", [False, True])
 def test_warning_promoted_to_exception_preserves_submission_certainty(accepted):
     import warnings
@@ -71,9 +18,9 @@ def test_warning_promoted_to_exception_preserves_submission_certainty(accepted):
         async def wait(self, *, acceptance=False):
             assert acceptance
             if accepted:
-                return {"state": "running", "remote_id": "accepted", "mpi_warning": "without MPI"}
+                return {"state": "running", "remote_id": "accepted", "mpi_warning": "without MPI"}, None
             return {"state": "failed", "failure_phase": "launch", "error": "cannot launch",
-                    "mpi_warning": "without MPI"}
+                                 "mpi_warning": "without MPI"}, None
 
     class Target(TransportTarget):
         async def open_call(self, *args, **kwargs):
@@ -86,7 +33,7 @@ def test_warning_promoted_to_exception_preserves_submission_certainty(accepted):
             warnings.simplefilter("error", MpiNotFoundWarning)
             expected = ObservationUnavailable if accepted else SubmissionNotStarted
             with pytest.raises(expected) as error:
-                binding._submit_native({}, lambda *_: None, detached=True, follow_options=options)
+                binding._submit_native(binding.record, {}, follow_options=options)
         if accepted:
             assert error.value.backend_id == "accepted"
             assert isinstance(error.value.__cause__, MpiNotFoundWarning)
@@ -115,53 +62,14 @@ def test_live_submission_transport_errors_do_not_prove_rejection(backend, stage)
             return call
 
     def exercise():
-        binding = native_call_run(configured_backend(backend), Target())
+        binding = native_call_run(configured_backend(backend), Target(), detached=True)
         options = dict(stdout_offset=0, stderr_offset=0, stdout_path=None, stderr_path=None)
         with pytest.raises(OSError) as error:
-            binding._submit_native({}, lambda *_: None, detached=True, follow_options=options)
+            binding._submit_native(binding.record, {}, follow_options=options)
         assert error.value is failure
         assert binding._call is (call if stage == "acceptance" else None)
 
     exercise()
-
-
-@pytest.mark.parametrize("valid", [False, True])
-def test_direct_validates_borrowed_streams_before_opening_invocation(valid, tmp_path):
-    from io import BytesIO
-    from kkrunner import ExecutionSpec, FilePlan
-    from kkrunner.targets import LocalTarget
-
-    calls = []
-
-    class Call:
-        async def wait(self, *, acceptance=False):
-            assert acceptance
-            return {"remote_id": "accepted", "state": "running"}
-
-    class Target(LocalTarget):
-        async def open_call(self, operation, request, on_output, **options):
-            assert options["local_io"] == ({"out": stream}, None)
-            calls.append("open")
-            return Call()
-
-    with ((tmp_path / "output").open("wb") if valid else BytesIO()) as stream:
-        spec = ExecutionSpec(("true",), file_plan=FilePlan(output_file=stream))
-        run = native_call_run(configured_backend("direct"), Target(), spec=spec)
-        options = dict(stdout_offset=0, stderr_offset=None, stdout_path=None, stderr_path=None)
-        if valid:
-            identity, _, interrupted = run._submit_native(
-                {}, lambda *_: None, detached=True, follow_options=options,
-            )
-            assert identity == "accepted"
-            assert interrupted is None
-            assert calls == ["open"]
-        else:
-            with pytest.raises(SubmissionNotStarted) as error:
-                run._submit_native({}, lambda *_: None, detached=True, follow_options=options)
-            assert isinstance(error.value.__cause__, ValueError)
-            assert error.value.status.failure_phase.value == "launch"
-            assert calls == []
-        assert not stream.closed
 
 
 @pytest.mark.parametrize("backend", ["direct", "kkrunner"])
@@ -180,42 +88,21 @@ def test_interrupted_live_wait_preserves_accepted_native_reply(backend, monkeypa
     class Call:
         async def wait(self, *, acceptance=False):
             assert acceptance
-            return {"remote_id": "accepted", "state": "running"}
+            return {"remote_id": "accepted", "state": "running"}, None
 
     class Target(TransportTarget):
         async def open_call(self, *args, **kwargs):
             return Call()
 
     monkeypatch.setattr(run_module, "wait_on_client_loop", wait)
-    binding = native_call_run(configured_backend(backend), Target())
+    binding = native_call_run(configured_backend(backend), Target(), detached=True)
     identity, status, deferred = binding._submit_native(
-        {}, lambda *_: None, detached=True,
+        binding.record, {},
         follow_options=dict(stdout_offset=0, stderr_offset=0, stdout_path=None, stderr_path=None),
     )
     assert identity == "accepted"
     assert status == decode_job_status({"state": "running"})
     assert deferred is interrupt
-
-
-@pytest.mark.parametrize("reply", [[], "invalid", {"remote_id": True}, {"remote_id": 42},
-                                  {"remote_id": ""}, {"remote_id": []}])
-def test_malformed_native_identity_does_not_confirm_or_reject_submission(reply):
-    from kkrunner.client.backend_execution import confirm_submission
-
-    if isinstance(reply, dict):
-        reply = dict(reply, state="failed", failure_phase="launch")
-    with pytest.raises(ObservationUnavailable) as caught:
-        confirm_submission(reply)
-    assert caught.value.backend_id is None
-
-
-def test_valid_native_identity_survives_invalid_status():
-    from kkrunner.client.backend_execution import confirm_submission
-
-    with pytest.raises(ObservationUnavailable) as caught:
-        confirm_submission({"remote_id": "accepted"})
-    assert caught.value.backend_id == "accepted"
-    assert isinstance(caught.value.__cause__, ValueError)
 
 
 @pytest.mark.parametrize("outcome", ["accepted", "rejected", "pending"])
@@ -228,14 +115,15 @@ def test_interruption_preserves_only_already_received_submission_facts(outcome):
         facts = ({"state": "running", "remote_id": "accepted"} if outcome == "accepted"
                  else {"state": "failed", "failure_phase": "launch"})
 
-        async def invoke(started):
+        async def invoke(emit):
             await release.wait()
             if outcome == "accepted":
-                started(facts)
+                await emit("started", facts)
             waiter.cancel()
             if outcome == "rejected":
-                return facts
-            await asyncio.Future()
+                await emit("terminal", facts)
+            else:
+                await asyncio.Future()
 
         call = Call(invoke, None)
         waiter = asyncio.create_task(call.wait(acceptance=True))
@@ -246,8 +134,194 @@ def test_interruption_preserves_only_already_received_submission_facts(outcome):
                 with pytest.raises(asyncio.CancelledError):
                     await waiter
             else:
-                assert await waiter == facts
+                reply = await waiter
+                if outcome == "accepted":
+                    assert reply == (facts, None)
+                else:
+                    assert reply == ({}, decode_job_status(facts))
         finally:
             await call.close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("facts, certainty", [
+    ({"state": "running", "remote_id": "accepted"}, "accepted"),
+    *[({"state": "failed", "remote_id": "accepted", "failure_phase": phase}, "accepted")
+      for phase in ("execution", "launch", "submission")],
+    ({"state": "failed", "failure_phase": "submission", "error": "rejected"}, "rejected"),
+    *[({"state": "failed", "failure_phase": phase}, "rejected") for phase in ("submission", "launch")],
+    *[({"state": "failed", "failure_phase": phase}, "unknown") for phase in ("execution", "output")],
+    ({"state": "failed"}, "unknown"), ({"state": "unknown"}, "unknown"),
+    *[({"state": "failed", "failure_phase": "launch", "remote_id": invalid}, "unknown")
+      for invalid in (True, 42, "", [])],
+    ([], "unknown"), ("invalid", "unknown"),
+    ({"remote_id": "accepted"}, "invalid_status"),
+])
+def test_submission_confirmation_preserves_identity_and_certainty(facts, certainty):
+    from kkrunner.backends.contracts import confirm_submission
+
+    if certainty == "accepted":
+        identity, status = confirm_submission(facts)
+        assert identity == "accepted" and status == decode_job_status(facts)
+    elif certainty == "rejected":
+        with pytest.raises(SubmissionNotStarted) as exc:
+            confirm_submission(facts)
+        assert exc.value.status == decode_job_status(facts)
+        assert str(exc.value) == facts.get("error", "Backend rejected submission")
+    else:
+        with pytest.raises(ObservationUnavailable) as exc:
+            confirm_submission(facts)
+        assert exc.value.backend_id == ("accepted" if certainty == "invalid_status" else None)
+        if certainty == "invalid_status":
+            assert isinstance(exc.value.__cause__, ValueError)
+
+
+@pytest.mark.parametrize("backend, submit_only, operation", [
+    ("direct", False, "stream"), ("direct", True, "stream"),
+    ("kkrunner", False, "stream"), ("kkrunner", True, "submit"),
+    ("psij", False, "submit"), ("psij", True, "submit"),
+    ("slurm", False, "submit"), ("slurm", True, "submit"),
+])
+@pytest.mark.parametrize("certainty", ["accepted", "rejected", "unknown"])
+def test_submission_dispatch_preserves_confirmation_and_request_ownership(backend, submit_only, operation, certainty):
+    from threading import get_ident
+
+    facts = {
+        "accepted": {"state": "failed", "remote_id": "accepted", "failure_phase": "launch"},
+        "rejected": {"state": "failed", "failure_phase": "submission", "error": "rejected"},
+        "unknown": {"state": "failed", "failure_phase": "execution"},
+    }[certainty]
+    caller, calls = get_ident(), []
+    config = configured_backend(backend, options={"executor_name": "pbs"} if backend == "psij" else None)
+
+    class Call:
+        async def wait(self, *, acceptance=False):
+            assert acceptance
+            return facts, None
+
+        async def close(self):
+            pass
+
+    prepared = {"directory": "/work", "submission_key": "id",
+                "backend_options": dict(config.options), "detached": True}
+
+    def verify(op, request):
+        assert op.backend is config.implementation
+        assert request is prepared
+        calls.append(op.method)
+
+    class Target(TransportTarget):
+        async def open_call(self, op, request, on_output, **options):
+            assert get_ident() != caller and op.method == "stream"
+            assert options["output"] is (not submit_only)
+            assert not {"files", "stdin"} & options.keys()
+            verify(op, request)
+            return Call()
+
+        def call(self, op, request):
+            assert get_ident() == caller and op.method == "submit"
+            verify(op, request)
+            return facts
+
+        async def call_async(self, *args, **kwargs):
+            pytest.fail("Standalone submission must not enter asynchronous transport")
+
+    run = native_call_run(config, Target(), detached=True, submission_key="id")
+    run.add_output_listener(lambda *_: None)
+    options = dict(stdout_offset=0, stderr_offset=None, stdout_path=None, stderr_path=None)
+    def submit():
+        return run._submit_native(run.record, prepared,
+                                  submit_only=submit_only, follow_options=options)
+
+    try:
+        if certainty == "accepted":
+            identity, status, interrupted = submit()
+            assert identity == "accepted" and status == decode_job_status(facts)
+            assert interrupted is None
+        else:
+            with pytest.raises(SubmissionNotStarted if certainty == "rejected" else ObservationUnavailable):
+                submit()
+        assert calls == [operation]
+        assert run.backend_id is None
+    finally:
+        assert run._close_call() == (None, None)
+
+
+@pytest.mark.parametrize("backend, detached, write_fails", [
+    ("kkrunner", False, False), ("direct", False, False),
+    ("direct", True, False), ("direct", True, True),
+])
+def test_backend_controls_cancellation_and_retirement(backend, detached, write_fails):
+    import asyncio
+    from kkrunner.execution import RunState
+    from kkrunner.targets.calls import Call
+
+    async def exercise():
+        entered = asyncio.Event()
+        terminal = asyncio.get_running_loop().create_future()
+        controls, requests, retired = [], [], []
+        facts = {"state": "finished" if write_fails else "cancelled",
+                 "return_code": 0 if write_fails else -15, "output_drained": True}
+
+        async def send(command):
+            controls.append(command)
+            entered.set()
+            if write_fails:
+                raise OSError("control closed")
+
+        async def retire(task):
+            retired.append(task.done())
+
+        class Target(TransportTarget):
+            def call(self, operation, identity):
+                requests.append((operation.method, identity))
+                return facts
+
+        run = native_call_run(configured_backend(backend), Target(), backend_id="accepted", detached=detached)
+        async def invoke(emit):
+            await emit("terminal", await terminal)
+
+        call = Call(invoke, send, retire=retire)
+        run._call = call
+        cancel = asyncio.create_task(asyncio.to_thread(run._cancel_native, run.record))
+        try:
+            if backend == "kkrunner":
+                status, error, interrupted = await asyncio.wait_for(cancel, 5)
+                assert requests == [("cancel", "accepted")] and not controls
+            else:
+                await asyncio.wait_for(entered.wait(), 5)
+                assert controls == [b"cancel"] and not requests
+                if detached:
+                    assert not cancel.done()
+                    terminal.set_result(facts)
+                status, error, interrupted = await asyncio.wait_for(cancel, 5)
+            assert error is interrupted is None
+            if detached or backend == "kkrunner":
+                assert status.state == RunState(facts["state"])
+                assert status.return_code == facts["return_code"]
+            else:
+                assert status is None
+            assert not retired
+            if not terminal.done():
+                terminal.set_result(facts)
+            from kkrunner.client.backend_execution import follow_native
+            observed, delivery = await follow_native(
+                run.record.execution, run._output_observers.emit_bytes, subscription=run._output_observers,
+                call=call, follow_options={
+                    "stdout_path": None, "stderr_path": None,
+                    "stdout_offset": 0, "stderr_offset": None,
+                },
+            )
+            assert observed.state == RunState(facts["state"])
+            assert observed.return_code == facts["return_code"]
+            assert delivery == {"output_drained": True}
+        finally:
+            if not terminal.done():
+                terminal.set_result(facts)
+            await asyncio.gather(cancel, return_exceptions=True)
+            assert await asyncio.to_thread(run._close_call) == (None, None)
+        assert retired == [True]
+
+    from kkrunner.support.client_loop import run_on_client_loop_sync
+    run_on_client_loop_sync(exercise)

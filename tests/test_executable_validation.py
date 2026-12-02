@@ -1,7 +1,5 @@
 """Missing MPI payloads must fail before an MPI launcher obscures the error."""
 
-import asyncio
-import json
 import os
 import subprocess
 import sys
@@ -9,39 +7,41 @@ import sys
 import pytest
 
 from kkrunner.backends import SupervisedBackend
-from kkrunner.backends.config import BackendConfig
 from kkrunner.backends.contracts import SubmissionNotStarted
 from kkrunner.backends.support.process import prepare_mpi, validate_executable
 from kkrunner.targets.contracts import Operation
-from tests._helpers import native_call_run
-from kkrunner.targets import LocalTarget
-from kkrunner.targets.implementations.ssh.rpc import operation_command
-from kkrunner.targets.rpc import operation_result
+from tests.transfer_helpers import LoopbackSshTransport
 
 
 def mpi_request(directory, executable):
     return {
         "argv": [sys.executable], "mpi_argv": [str(executable)],
+        "mpi_uses_stdin": True,
         "directory": str(directory),
         "mpi": {"required": True, "launcher": [sys.executable]},
     }
 
 
-def test_missing_mpi_binary_reports_target_and_working_directory(tmp_path):
-    missing = tmp_path / "embscfMPI"
+@pytest.mark.parametrize("missing_part, invocation", [
+    ("payload", "native"), ("launcher", "native"),
+    ("payload", "portable"),
+])
+def test_missing_mpi_executable_is_reported_across_invocation_boundaries(tmp_path, missing_part, invocation):
+    missing = tmp_path / ("custom-mpirun" if missing_part == "launcher" else "embscfMPI")
+    request = mpi_request(tmp_path, sys.executable if missing_part == "launcher" else missing)
+    if missing_part == "launcher":
+        request["mpi"]["launcher"] = [str(missing)]
+    operation = Operation.standalone(prepare_mpi)
+
     with pytest.raises(FileNotFoundError, match="Executable not found") as error:
-        prepare_mpi(mpi_request(tmp_path, missing))
-    assert error.value.filename == str(missing)
+        if invocation == "native":
+            prepare_mpi(request)
+        else:
+            LoopbackSshTransport(isolated=True).call(operation, request)
+    assert str(missing) in str(error.value)
+    if invocation != "portable":
+        assert error.value.filename == str(missing)
     assert str(tmp_path) in str(error.value)
-
-
-def test_missing_explicit_mpi_launcher_is_reported_before_submission(tmp_path):
-    request = mpi_request(tmp_path, sys.executable)
-    missing = tmp_path / "custom-mpirun"
-    request["mpi"]["launcher"] = [str(missing)]
-    with pytest.raises(FileNotFoundError, match="Executable not found") as error:
-        prepare_mpi(request)
-    assert error.value.filename == str(missing)
 
 
 @pytest.mark.parametrize("relative", ["./program", "bin/program", "program"])
@@ -71,55 +71,6 @@ def test_existing_nonexecutable_file_is_reported_as_permission_error(tmp_path):
     with pytest.raises(PermissionError, match="not runnable") as error:
         prepare_mpi(mpi_request(tmp_path, target))
     assert error.value.filename == str(target)
-
-
-def test_missing_mpi_program_survives_source_delivery_without_installed_kkrunner(tmp_path):
-    missing = tmp_path / "remote-embscfMPI"
-    command = operation_command(Operation.standalone(prepare_mpi),
-                                python=(sys.executable,))
-    result = subprocess.run(
-        [sys.executable, "-I", *command[1:]],
-        input=json.dumps({"args": [mpi_request(tmp_path, missing)], "kwargs": {}}),
-        capture_output=True, text=True, check=True,
-    )
-    with pytest.raises(FileNotFoundError, match="Executable not found") as error:
-        operation_result(result.stdout)
-    assert str(missing) in str(error.value)
-
-
-def test_local_transport_preserves_missing_program_message(tmp_path):
-    operation = Operation.standalone(prepare_mpi)
-    with pytest.raises(FileNotFoundError, match="Executable not found"):
-        asyncio.run(LocalTarget().call_async(operation, mpi_request(tmp_path, "missing-program")))
-
-
-def test_client_reports_missing_mpi_program_before_launch(monkeypatch, tmp_path):
-    async def unexpected_launch(*args, **kwargs):
-        pytest.fail("A missing MPI program must not be launched")
-
-    from kkrunner.backends.implementations.direct import backend as direct_backend
-    monkeypatch.setattr(direct_backend, "start_piped_process", unexpected_launch)
-    def unexpected_rpc(*args, **kwargs):
-        pytest.fail("Direct MPI preparation must not issue another RPC")
-
-    monkeypatch.setattr(LocalTarget, "call", unexpected_rpc)
-    monkeypatch.setattr(LocalTarget, "call_async", unexpected_rpc)
-    execution = native_call_run(BackendConfig("direct"), LocalTarget())
-    missing = tmp_path / "embscfMPI"
-    request = mpi_request(tmp_path, missing)
-    stale = tmp_path / "old.out"
-    stale.write_text("previous result")
-    request["output_declarations"] = [[str(stale), "file"]]
-    try:
-        with pytest.raises(SubmissionNotStarted, match="Executable not found") as error:
-            execution._submit_native(
-                request, lambda *_args: None, detached=False,
-                follow_options=dict(stdout_offset=0, stderr_offset=0, stdout_path=None, stderr_path=None),
-            )
-        assert str(missing) in str(error.value)
-        assert stale.read_text() == "previous result"
-    finally:
-        execution._close_call()
 
 
 @pytest.mark.parametrize("use_mpi", [False, True])

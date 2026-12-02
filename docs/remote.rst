@@ -10,7 +10,7 @@ No separate agent endpoint or persistent agent service is required.
 .. code-block:: python
 
    from pathlib import Path
-   from kkrunner import ExecutionSpec, FilePlan, RunManager, RunStore
+   from kkrunner import ExecutionSpec, RunManager, RunStore
    from kkrunner.backends import SupervisedBackend
    from kkrunner import Run
    from kkrunner import FileMapping
@@ -20,12 +20,10 @@ No separate agent endpoint or persistent agent service is required.
    directory.mkdir(exist_ok=True)
    manager = RunManager(RunStore(directory / "runs"))
    target = SshTarget("user@cluster")
-   spec = ExecutionSpec(
+   spec = ExecutionSpec.from_declarations(
        ["python3", "-c", "print(42)"],
-       file_plan=FilePlan(
-           directory=directory, output_file="stdout.txt",
-           mapping=FileMapping(local_root=directory, remote_root="/absolute/remote/work"),
-       ),
+       directory=directory, output_file="stdout.txt",
+       mapping=FileMapping(local_root=directory, remote_root="/absolute/remote/work"),
    )
    run = Run.create(spec, backend=SupervisedBackend, target=target, tracked=manager)
    run.run()
@@ -53,11 +51,11 @@ connection:
        remote_root="/absolute/remote/work",
        filesystem_id="cluster-home",
    )
-   # Pass mapping=mapping when constructing FilePlan.
+   # Pass mapping=mapping when constructing ExecutionSpec.
 
 A consistent ``FileMapping.filesystem_id`` declares that aliases or shared mounts name the
 same target filesystem, independently of backend and SSH options. Workspace
-mapping belongs to each run's ``FilePlan.mapping``. The target directory and complete
+mapping belongs to each run's ``ExecutionSpec.mapping``. The target directory and complete
 file footprint are resolved before reservation; uploads, output opening and
 submission start after reservation. Declare every read, write and cache;
 undeclared executable side effects cannot be protected by file reservations.
@@ -76,10 +74,13 @@ clients using identical transport settings, irrespective of execution backend.
 The sessions are independent of persistent run records and require only
 Python on the remote machine. Long-lived streaming FOLLOW/execution observers
 and bulk shell-based transfers continue using independent SSH commands; they
-do not consume RPC worker capacity. Set ``pool_size=0`` to use one-shot RPCs,
-or configure ``pool_size`` and ``pool_idle_seconds`` on ``SshTarget``.
-Portable code is immutable for the lifetime of a pool: restart the pool after
-reloading code. Closing the client or transport closes its shared pool.
+do not consume RPC worker capacity. Configure the positive concurrency limit
+``pool_size`` and ``pool_idle_seconds`` on ``SshTarget``.
+Portable code is immutable for the lifetime of a session: close the pool after
+reloading code. Explicitly closing the transport closes its shared pool;
+closing an individual client does not. The first RPC response confirms that
+a new interpreter is usable; there is no separate startup timeout. An explicit
+``rpc_timeout`` bounds the complete synchronous RPC wait.
 
 The SSH transport selects native portable direct methods or generates an
 import-only wrapper for managed backend methods, then transfers the
@@ -99,7 +100,7 @@ stdout/stderr use nonblocking descriptor writes so output backpressure cannot
 stall its cancellation reader. Pending output may continue draining after
 calculation termination.
 
-File-layer operations are asynchronous and transfer exact files. Wildcards are
+File-layer operations are synchronous and transfer exact files. Wildcards are
 expanded on the source side and paths remain relative to the selected root.
 Durable run completion, synchronization and receipt acknowledgements remain
 client responsibilities. See :doc:`persistent-runs` for recovery requirements.
@@ -107,18 +108,23 @@ client responsibilities. See :doc:`persistent-runs` for recovery requirements.
 Exact batch transfers
 ---------------------
 
-File-layer batch functions take exact relative paths, or explicit
-source/destination pairs, with one directory per filesystem. For example::
+File-layer batch functions take one iterable of
+(source, destination, digest policy) tuples, with one directory
+per filesystem. The paths are exact, not patterns. For example::
 
     from kkrunner.files.transport import put_files
 
-    await put_files(
-        target, ["TAU/a.dat", "TAU/b.dat", ("input.pot", "start.pot")],
+    put_files(
+        target, [("TAU/a.dat", "TAU/a.dat", False),
+                 ("TAU/b.dat", "TAU/b.dat", False),
+                 ("input.pot", "start.pot", True)],
         source_directory="/home/user/project",
         destination_directory="/scratch/project",
     )
 
-The same contract applies to ``get_files()``. The file context expands patterns;
+False omits hashing; True requests the content digest. For ``get_files()``
+a SHA-256 digest string requires matching contents before publication.
+The file layer expands patterns;
 targets never expand them a second time. SSH streams the compact file list
 through standard input, not command-line arguments, and sends one archive per
 batch. Each received file is staged on its destination filesystem and published

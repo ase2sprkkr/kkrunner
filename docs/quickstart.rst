@@ -49,11 +49,11 @@ no observer is attached.
 
    import tempfile
    from pathlib import Path
-   from kkrunner import ExecutionSpec, FilePlan, Run
+   from kkrunner import ExecutionSpec, Run
 
    with tempfile.TemporaryDirectory() as directory:
-       job = Run.create(ExecutionSpec([sys.executable, "-c", "print(42)"],
-                        file_plan=FilePlan(directory=directory, output_file="stdout.txt")),
+       job = Run.create(ExecutionSpec.from_declarations([sys.executable, "-c", "print(42)"],
+                        directory=directory, output_file="stdout.txt"),
                         backend="kkrunner")
        job.submit()
        print(job.wait().return_code)
@@ -74,19 +74,24 @@ Prepare a Run
 
 :class:`~kkrunner.ExecutionSpec` describes a command and its files.
 :class:`~kkrunner.Run` coordinates a backend job; ``run()`` submits and waits,
-while ``submit()`` followed by ``wait()`` separates those steps.
+while ``submit()`` followed by ``wait()`` separates those steps. A Run handles
+one accepted observation. Once it settles (even with an error or interrupted
+observation), its result and exception belong to that attempt. Repeating
+``run()`` or ``wait()`` is rejected; attach a fresh tracked observer or use
+the explicit historical file operations. A rejected ownership claim does not
+consume the observer. Refresh updates recorded facts, not its returned result.
 
 .. testcode::
 
    import sys
    import tempfile
    from pathlib import Path
-   from kkrunner import ExecutionSpec, FilePlan, Run
+   from kkrunner import ExecutionSpec, Run
 
    workspace = tempfile.TemporaryDirectory()
-   spec = ExecutionSpec(
+   spec = ExecutionSpec.from_declarations(
        [sys.executable, "-c", "print(42)"],
-       file_plan=FilePlan(directory=workspace.name, output_file="stdout.txt"),
+       directory=workspace.name, output_file="stdout.txt",
    )
    runner = Run.create(spec)
    outcome = runner.run()
@@ -117,8 +122,10 @@ can be used when a file belongs elsewhere. A single path is accepted for
 as a process count, a launcher or an explicit MpiSpec.
 
 ``outcome`` is an immutable snapshot of confirmed execution facts and captured
-named paths. Stopping observation before execution ends returns native facts
-without result paths. It contains no application-specific parsed result. Required
+named paths. The original immutable file manifest is available as
+``outcome.files``, including to the result processor before parsing. It is not
+a copy of the file membership. Stopping observation before execution ends
+returns native facts without a file snapshot. Required
 outputs must exist after a successful command; declare optional outputs with
 :class:`~kkrunner.FileSpec` as described in :doc:`files`.
 

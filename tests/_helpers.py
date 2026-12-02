@@ -13,6 +13,11 @@ def execution_configuration(backend=None, *, target=None, backend_options=None):
                            target=configured_target(target))
 
 
+def reserve_submitting(manager, record):
+    """Prepare a fixture at the real post-preprocessing submission boundary."""
+    return manager.reserve(record).begin_submission()
+
+
 def configured_run(config, spec, **options):
     from kkrunner import Run
     return Run.create(spec, backend=config.backend, target=config.target, **options)
@@ -27,16 +32,6 @@ def cancel_execution(execution):
     from kkrunner.client.backend_execution import cancel_native
 
     return cancel_native(execution)
-
-
-def restored_configuration(target, backend):
-    from kkrunner.backends.config import BackendConfig
-    from kkrunner.targets import target_from_dict
-    if isinstance(target, dict):
-        target = target_from_dict(target)
-    if isinstance(backend, dict):
-        backend = BackendConfig(**backend)
-    return execution_configuration(backend, target=target)
 
 
 def native_call_run(backend, target, *, spec=None, submission_key=None, backend_id=None, detached=False):
@@ -89,14 +84,17 @@ def attached_file_fixture(target, files):
     return file_fixture(target, files)
 
 
-def mapped_file_session(client, plan):
+def mapped_file_session(client, spec):
     """Prepare a mapped manifest for direct staging and collection tests."""
-    from kkrunner import ExecutionSpec
+    from dataclasses import replace
     from kkrunner.client.file_session import map_submission
 
-    run = configured_run(client, ExecutionSpec(("true",), file_plan=plan))
-    directory, files = map_submission(client.target, run.files, run.execution.directory, run._submission_mapping)
-    return directory, file_fixture(client.target, files)
+    run = configured_run(client, spec)
+    directory, files = map_submission(client.target, run.record.files, run.record.execution.directory,
+                                      spec.mapping, run._submission_root)
+    session = file_fixture(client.target, files)
+    session.record = replace(run.record, files=files, execution=replace(run.record.execution, directory=directory))
+    return directory, session
 
 
 def native_run(operations=None, files=None, *, client=None, record=None, initial_status=None,
@@ -113,7 +111,7 @@ def native_run(operations=None, files=None, *, client=None, record=None, initial
     if files is None and record is None:
         spec = ExecutionSpec(("true",)) if spec is None else spec
         declared = configured_run(client, spec)
-        files = declared.execution.directory, file_fixture(client.target, declared.files)
+        files = declared.record.execution.directory, file_fixture(client.target, declared.record.files)
     if record is None:
         directory, files = files
         record = RunRecord.new(
@@ -127,9 +125,9 @@ def native_run(operations=None, files=None, *, client=None, record=None, initial
                              execution=record.execution.submitted(backend_id))
             if initial_status is None:
                 initial_status = ExecutionStatus(RunState.UNKNOWN)
-    mapping = None if spec is None else spec.file_plan.mapping.canonicalized(client.target)
-    run = Run(record=record, spec=spec, submission_mapping=mapping,
-              initial_status=initial_status, **options)
+    if initial_status is not None:
+        record = record.update_native(initial_status)
+    run = Run(record=record, spec=spec, **options)
     if operations is not None:
         inject_native_operations(run, operations)
     return run
@@ -137,21 +135,27 @@ def native_run(operations=None, files=None, *, client=None, record=None, initial
 
 def inject_native_operations(run, operations):
     """Replace only the native I/O operations provided by a test double."""
-    for name, method in (("submit", "_submit_native"), ("_observe", "_observe_native"),
+    for name, method in (("submit", "_submit_native"),
                          ("cancel", "_cancel_native"), ("close", "_close_call")):
         if hasattr(operations, name):
             def invoke(*args, _name=name, **kwargs):
                 return getattr(operations, _name)(*args, **kwargs)
             setattr(run, method, invoke)
+    if hasattr(operations, "_observe"):
+        from copy import copy
+        from dataclasses import replace
 
+        execution = run.record.execution
+        target = copy(execution.target)
+        original_follow = target.follow
 
-def create_native_run_parts(client, spec, *, submission_key=None):
-    from dataclasses import replace
+        async def follow(operation, identity, on_output, *, subscription=None, **options):
+            if operation.method == "follow":
+                return await operations._observe(run.record, follow_options=options)
+            return await original_follow(operation, identity, on_output, subscription=subscription, **options)
 
-    run = configured_run(client, spec)
-    if submission_key is not None:
-        run._record = replace(run.record, execution=replace(run.execution, submission_key=submission_key))
-    return run, file_fixture(client.target, run.files)
+        object.__setattr__(target, "follow", follow)
+        run._record = replace(run.record, execution=replace(execution, target=target))
 
 
 def prepare_native_submission(job, request):
@@ -162,73 +166,25 @@ def prepare_native_submission(job, request):
     return request
 
 
-def open_native_run_parts(endpoint, execution, manifest, *, output_listener=None):
-    from dataclasses import replace
-    from kkrunner import RunFileState
+def project_request(spec, directory, files, *, selected, backend=None, detached=False, submission_key=None):
+    """Project a complete request for a direct native-boundary test."""
     from kkrunner.runs.records import RunRecord
 
-    from kkrunner.client.backend_execution import status_executions
-
-    status, = status_executions(execution)
-    record = RunRecord.new(directory=execution.directory, target=execution.target,
-                           backend=execution.backend, files=manifest, detached=True)
-    record = replace(record, execution=execution, file_state=RunFileState.WAITING)
-    return native_run(initial_status=status, client=endpoint, record=record,
-                      output_listener=output_listener)
-
-
-def open_native_run(endpoint, record, **options):
-    return open_native_run_parts(endpoint, record.execution, record.files, **options)
+    record = RunRecord.new(directory=directory, files=files, backend=backend,
+                           submission_key=submission_key, detached=detached)
+    return spec.to_request(record, selected=selected)
 
 
 def local_execution_request(spec):
     """Prepare a local wire request from the same manifest as staging."""
-    from kkrunner.client.execution_request import require_named_files, target_request
-    from kkrunner.files.manifest import FileManifest
     from kkrunner.runs.model import WorkingDirectory
+    from kkrunner.files.availability import materialize_inputs
 
-    from kkrunner.client.file_session import _resolve_inputs
-    from kkrunner.targets import LocalTarget
-
-    directory = WorkingDirectory(spec.file_plan.directory)
-    files = FileManifest.from_plan(spec.file_plan, directory=directory.local)
-    require_named_files(spec.file_plan, files)
-    plan, _ = _resolve_inputs(LocalTarget(), files)
-    return target_request(spec, directory, files, selected_entries=plan.values())
-
-
-def use_test_native(monkeypatch, client):
-    """Inject native operation fakes for one saved backend/target configuration."""
-    from kkrunner.client import backend_execution as native
-
-    def matches(execution):
-        return execution.target == client.target and execution.backend == client.backend
-
-    status, recover, acknowledge = native.status_executions, native.recover_submission, native.acknowledge_native
-
-    def query(*executions):
-        if hasattr(client, "status") and executions and all(matches(execution) for execution in executions):
-            return client.status(*executions)
-        return status(*executions)
-
-    def recovery(execution, **options):
-        if (hasattr(client, "recover_submission") and matches(execution) and execution.available
-                and execution.submission_key is not None
-                and hasattr(execution.backend.implementation, "recover")):
-            return client.recover_submission(execution, **options)
-        return recover(execution, **options)
-
-    def receipt(execution, operation):
-        if hasattr(client, operation) and matches(execution):
-            identity = execution.submission_key if operation == "acknowledge_submission" else execution.backend_id
-            if identity is None or not execution.available or not hasattr(execution.backend.implementation, operation):
-                return False
-            return getattr(client, operation)(execution)
-        return acknowledge(execution, operation)
-
-    monkeypatch.setattr(native, "status_executions", query)
-    monkeypatch.setattr(native, "recover_submission", recovery)
-    monkeypatch.setattr(native, "acknowledge_native", receipt)
+    directory = WorkingDirectory(spec.directory)
+    files = spec.files
+    spec.require_named_files()
+    plan, _ = materialize_inputs(files)
+    return project_request(spec, directory, files, selected=plan)
 
 
 def save_snapshot(record, **fields):
@@ -251,16 +207,20 @@ def drive_native(job, *, request=None, submit_only=False):
 def discover_fixture(fixture, status):
     from kkrunner.client.file_session import discover_results
 
-    fixture.files, error = discover_results(fixture.target, fixture.files, status)
+    from kkrunner.execution import RunState
+
+    fixture.files, error = discover_results(
+        fixture.target, fixture.files, require_outputs=status.state == RunState.FINISHED and status.return_code == 0,
+    )
     if error is not None:
         raise error
     return fixture.files
 
 
-def collect_fixture(fixture, status, **kwargs):
+def collect_fixture(fixture, **kwargs):
     from kkrunner.client.file_session import collect_results
 
-    fixture.files, error = collect_results(fixture.target, fixture.files, status, **kwargs)
+    fixture.files, error = collect_results(fixture.target, fixture.files, **kwargs)
     if error is not None:
         raise error
     return fixture.files
@@ -268,4 +228,125 @@ def collect_fixture(fixture, status, **kwargs):
 
 def discover_and_collect(fixture, status, **kwargs):
     discover_fixture(fixture, status)
-    return collect_fixture(fixture, status, **kwargs)
+    return collect_fixture(fixture, **kwargs)
+
+
+def input_versions(files):
+    """Read the recorded versions directly from the actual input members."""
+    return tuple(entry.version for entry in files.inputs if entry.version is not None)
+
+
+def input_version(files, path):
+    """Select the recorded member at an absolute lexical test pathname."""
+    from os import fspath
+
+    return next((entry.version for entry in files.inputs
+                 if entry.local_path == fspath(path) and entry.version is not None), None)
+
+def named_outputs(entries=(), caches=(), *, stdout=None, stderr=None, concrete=False, **options):
+    """Build test fixtures with a named prefix and optional ordinary members."""
+    from kkrunner.files import OutputFiles
+
+    streams = []
+    indices = []
+    for entry in (stdout, stderr):
+        if entry is None:
+            indices.append(None)
+            continue
+        if entry not in streams:
+            streams.append(entry)
+        indices.append(streams.index(entry))
+    members = (*streams, *(entry for entry in entries if entry not in streams))
+    groups = (dict(declarations=None, members=members) if concrete
+              else dict(declarations=members))
+    return OutputFiles(**groups, caches=caches,
+                       stdout_index=indices[0], stderr_index=indices[1], **options)
+
+
+def selected_outputs(outputs):
+    """Construct a test fixture at the concrete membership boundary."""
+    from dataclasses import replace
+    return replace(outputs, declarations=None, members=outputs.entries)
+
+
+def ordinary_outputs(outputs):
+    """Select non-stream results in assertions specifically about that role."""
+    return tuple(entry for entry in outputs.entries
+                 if entry is not outputs.stdout and entry is not outputs.stderr)
+
+
+def capture_output_fixture(files, *, require_outputs=True):
+    """Build a historical output checkpoint from the actual discovery/capture phases."""
+    from kkrunner.files.availability import discover_result_files, snapshot_result_files
+
+    return snapshot_result_files(discover_result_files(files, require_outputs=require_outputs), sync=False)
+
+
+async def follow_backend(backend, identity, stdout, stderr, **options):
+    """Observe through the actual client recovery and invocation boundary."""
+    import asyncio
+    from types import SimpleNamespace
+    from kkrunner.client.backend_execution import follow_saved_execution
+    from kkrunner.targets import LocalTarget
+
+    target = LocalTarget()
+    execution = SimpleNamespace(backend=SimpleNamespace(implementation=backend, name=backend.name),
+                                target=target, backend_id=identity, available=True)
+    sinks = {"out": stdout, "err": stderr}
+    return await asyncio.to_thread(
+        follow_saved_execution, execution, lambda data, kind: sinks[kind].write(data),
+        follow_options=dict(dict(stdout_path=None, stderr_path=None,
+                                 stdout_offset=0, stderr_offset=0), **options),
+    )
+
+
+def emit_to(stdout, stderr):
+    from kkrunner.files.streams import deliver_output
+    sinks = {"out": stdout, "err": stderr}
+
+    async def emit(kind, data, *, offset=None):
+        await deliver_output(sinks[kind], data)
+
+    return emit
+
+
+async def capture_stream(operation, argument, stdout=None, stderr=None, *, started=None, **options):
+    """Observe producer messages directly; client receipt semantics have their own tests."""
+    from kkrunner.remote.stream import FrameDecoder
+    from kkrunner.backends.contracts import ObservationUnavailable
+    from kkrunner.targets.contracts import Operation
+
+    sink = emit_to(stdout, stderr)
+    terminal = None
+
+    async def emit(kind, data, *, offset=None):
+        nonlocal terminal
+        if kind == "started":
+            if started is not None:
+                started(data)
+        elif kind == "terminal":
+            terminal = data
+        else:
+            await sink(kind, data)
+
+    if Operation.standalone(operation).framed:
+        decoder = FrameDecoder(emit)
+        await operation(argument, write=decoder.write, **options)
+        decoder.finish()
+    else:
+        await operation(argument, emit=emit, **options)
+    if terminal is None:
+        raise ObservationUnavailable("Execution stream ended without terminal frame")
+    return terminal
+
+
+async def read_frames(source, *, inherited=False):
+    """Decode a stream or the inherited body of an already started stream."""
+    from kkrunner.remote.stream import FrameDecoder, MAX_CHUNK, STREAM_MAGIC
+    decoder = FrameDecoder(None)
+    if inherited:
+        list(decoder.feed(STREAM_MAGIC))
+    while chunk := await source.read(MAX_CHUNK):
+        for kind, offset, data in decoder.feed(chunk):
+            yield kind, offset, data
+    decoder.finish()

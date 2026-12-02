@@ -1,7 +1,8 @@
+from kkrunner.runs.records import RunRecord
+from ._helpers import input_versions
 from tests._helpers import execution_configuration, configured_run
 
-from kkrunner import FilePlan
-from kkrunner.files import OutputDeclarations
+from kkrunner.files import OutputFiles
 import os
 import stat
 from pathlib import Path
@@ -14,7 +15,7 @@ from kkrunner.execution import ExecutionStatus
 import kkrunner.files.availability as run_files_module
 import kkrunner.runs.records as records_module
 import kkrunner.support.durability as durability
-from kkrunner.client import LocalTarget
+from kkrunner.targets import LocalTarget
 from kkrunner.files.manifest import FileEntry, FileManifest
 from kkrunner.runs.base import RunState
 from kkrunner.runs.manager import RunManager
@@ -51,39 +52,65 @@ def test_durable_write_orders_file_fsync_before_publication_and_directory_fsync(
     durability.durable_write_json(path, {"state": "running"})
     preparation = [] if existing else [("fsync", "directory")]
     assert events == preparation + [("fsync", "file"), ("replace", "state.json"), ("fsync", "directory")]
+    assert path.read_text() == '{"state": "running"}'
     assert list(tmp_path.iterdir()) == [path]
 
 
-def test_durable_write_creates_missing_parent_directories(tmp_path):
+@pytest.mark.parametrize("chmod_supported", [True, False])
+def test_durable_write_creates_private_file_and_missing_parents(tmp_path, monkeypatch, chmod_supported):
+    if not chmod_supported:
+        def fail_chmod(*args, **kwargs):
+            raise OSError("chmod unsupported")
+        monkeypatch.setattr(durability.os, "chmod", fail_chmod)
     path = tmp_path / "state" / "receipts" / "state.json"
-    durability.durable_write_json(path, {"state": "running"})
+    previous_umask = os.umask(0)
+    try:
+        durability.durable_write_json(path, {"state": "running"})
+    finally:
+        os.umask(previous_umask)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert path.read_text() == '{"state": "running"}'
 
 
-def test_durable_write_replaces_existing_snapshot(tmp_path):
-    path = tmp_path / "receipt.json"
-    durability.durable_write_json(path, {"state": "running"})
-    durability.durable_write_json(path, {"state": "finished"})
-    assert path.read_text() == '{"state": "finished"}'
+@pytest.mark.parametrize("stage, existing", [
+    ("file_fsync", True), ("replace", True),
+    ("directory_fsync", True), ("directory_fsync", False),
+])
+def test_durable_write_propagates_failure_at_publication_boundary(tmp_path, monkeypatch, stage, existing):
+    path = tmp_path / "state.json"
+    if existing:
+        path.write_text("old")
+    unlink = Path.unlink
+
+    def remove(self, *args, **kwargs):
+        if self.parent == tmp_path:
+            assert self.exists(), "publication already consumed this name"
+        return unlink(self, *args, **kwargs)
+
+    def fail(*args):
+        raise OSError(stage + " failed")
+
+    monkeypatch.setattr(Path, "unlink", remove)
+    if stage == "file_fsync":
+        monkeypatch.setattr(durability.os, "fsync", fail)
+    elif stage == "replace":
+        monkeypatch.setattr(durability.os, "replace", fail)
+    else:
+        real_fsync_directory = durability.fsync_directory
+
+        def fail_after_publication(directory):
+            if path.exists():
+                fail(directory)
+            real_fsync_directory(directory)
+
+        monkeypatch.setattr(durability, "fsync_directory", fail_after_publication)
+    with pytest.raises(OSError, match=stage + " failed"):
+        durability.durable_write_text(path, "new")
+    assert path.read_text() == ("new" if stage == "directory_fsync" else "old")
     assert list(tmp_path.iterdir()) == [path]
 
 
-def test_durable_write_propagates_directory_barrier_failure(tmp_path, monkeypatch):
-    path = tmp_path / "state.json"
-    path.write_text("old")
-
-    def fail_directory_fsync(_directory):
-        raise OSError("directory fsync failed")
-
-    monkeypatch.setattr(durability, "fsync_directory", fail_directory_fsync)
-    with pytest.raises(OSError, match="directory fsync failed"):
-        durability.durable_write_text(path, "new")
-    assert path.read_text() == "new"
-    assert not tuple(tmp_path.glob(".*.tmp"))
-
-
-@pytest.mark.parametrize("nested", (False, True))
-@pytest.mark.parametrize("already_exists", (False, True))
+@pytest.mark.parametrize("already_exists, nested", [(True, False), (False, True), (False, False)])
 def test_durable_mkdir_syncs_parent_directory_entries(tmp_path, monkeypatch, already_exists, nested):
     directory = tmp_path / "one"
     if already_exists:
@@ -114,7 +141,7 @@ def test_run_store_uses_durable_json_writer(tmp_path, monkeypatch):
     monkeypatch.setattr(records_module, "durable_write_json", tracked_write)
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
-    record = manager.new_record(directory=tmp_path, metadata={"test": {"task": "SCF"}}, processing_required=True)
+    record = RunRecord.new(store=manager.store, directory=tmp_path, metadata={"test": {"task": "SCF"}}, processing_required=True)
     store.save(record)
     assert len(calls) == 1
     assert calls[0][0].name == f"{record.id}.json"
@@ -139,138 +166,30 @@ def test_run_store_uses_durable_json_writer(tmp_path, monkeypatch):
     assert store.get(record.id) == running
 
 
-def test_reservation_does_not_sync_application_inputs(tmp_path, monkeypatch):
-    input_file = tmp_path / "input.inp"
-    input_file.write_text("input")
-    store = RunStore(tmp_path / "runs")
-    manager = RunManager(store)
-    record = manager.new_record(
-        directory=tmp_path,
-        target=LocalTarget(),
-        files=FileManifest(inputs=(FileEntry(local_path=str(input_file)),)),
-        metadata={"test": {"task": "SCF"}},
-        processing_required=True,
-    )
-    events = []
-    monkeypatch.setattr(run_files_module, "sync_file_data", lambda path: events.append(("sync", Path(path).name)))
-    reserved = manager.reserve(record)
-    # Assert the observable persisted state, not the internal method used
-    # to publish it. Reserving a pathname must not flush its contents.
-    assert reserved.state == RunState.SUBMITTING
-    assert store.get(record.id) == reserved
-    assert events == []
-
-
-@pytest.mark.parametrize("durable", [False, True])
-def test_file_publication_syncs_outputs_before_durable_record(tmp_path, monkeypatch, durable):
-    from kkrunner import MemoryRunStore
-    output_file = tmp_path / "output.out"
-    output_file.write_text("result")
-    store = RunStore(tmp_path / "runs") if durable else MemoryRunStore()
-    manager = RunManager(store)
-    record = manager.new_record(
-        directory=tmp_path,
-        files=FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output_file)))),
-        metadata={"test": {"task": "SCF"}},
-        processing_required=True,
-    )
-    store.save(record)
-    record = save_snapshot(record, state=RunState.RUNNING)
-    events = []
-    monkeypatch.setattr(run_files_module, "sync_file_data", lambda path: events.append(("sync", Path(path).name)))
-    real_update = store.update
-
-    def tracked_update(current, updater):
-        def observe(latest):
-            updated = updater(latest)
-            if updated.files.outputs.captured_at is not None:
-                events.append(("capture", "committed"))
-            return updated
-        return real_update(current, observe)
-
-    monkeypatch.setattr(store, "update", tracked_update)
-    finalized = manager.complete(record, ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert finalized.state == RunState.FINISHED
-    assert events[0] == (("sync", "output.out") if durable else ("capture", "committed"))
-    if durable:
-        assert events[1] == ("capture", "committed")
-    else:
-        assert not any(event[0] == "sync" for event in events)
-    assert len(finalized.files.outputs.versions_by_path()) == 1
-
-
-def test_durable_write_propagates_file_fsync_errors(tmp_path, monkeypatch):
-    path = tmp_path / "state.json"
-    path.write_text("old")
-
-    def fail_file_fsync(_descriptor):
-        raise OSError("file fsync failed")
-
-    monkeypatch.setattr(durability.os, "fsync", fail_file_fsync)
-    with pytest.raises(OSError, match="file fsync failed"):
-        durability.durable_write_text(path, "new")
-    assert path.read_text() == "old"
-    assert not tuple(tmp_path.glob(".*.tmp"))
-
-
-def test_durable_write_propagates_replace_errors(tmp_path, monkeypatch):
-    path = tmp_path / "state.json"
-    path.write_text("old")
-
-    def fail_replace(_source, _destination):
-        raise OSError("replace failed")
-
-    monkeypatch.setattr(durability.os, "replace", fail_replace)
-    with pytest.raises(OSError, match="replace failed"):
-        durability.durable_write_text(path, "new")
-    assert path.read_text() == "old"
-    assert not tuple(tmp_path.glob(".*.tmp"))
-
-
-def test_durable_replace_syncs_both_parent_directories(tmp_path, monkeypatch):
-    source_dir = tmp_path / "source"
-    destination_dir = tmp_path / "dest"
-    source_dir.mkdir()
-    destination_dir.mkdir()
-    source = source_dir / "file"
-    destination = destination_dir / "file"
-    source.write_text("new")
-    visited = []
-
-    monkeypatch.setattr(durability, "fsync_directory", lambda directory: visited.append(Path(directory)))
-    durability.durable_replace(source, destination)
-    assert destination.read_text() == "new"
-    assert not source.exists()
-    assert visited == [destination_dir, source_dir]
-
-
-@pytest.mark.parametrize("failed_parent", ["source", "dest"])
-def test_durable_replace_propagates_directory_sync_error(tmp_path, monkeypatch, failed_parent):
+@pytest.mark.parametrize("failed_parent", [None, "source", "dest"])
+def test_durable_replace_publishes_before_syncing_both_parent_directories(tmp_path, monkeypatch, failed_parent):
     source_dir, destination_dir = tmp_path / "source", tmp_path / "dest"
     source_dir.mkdir()
     destination_dir.mkdir()
     source, destination = source_dir / "file", destination_dir / "file"
     source.write_text("new")
+    visited = []
 
     def sync(directory):
-        if directory.name == failed_parent:
+        assert destination.read_text() == "new" and not source.exists()
+        visited.append(Path(directory))
+        if Path(directory).name == failed_parent:
             raise OSError("directory sync failed")
 
     monkeypatch.setattr(durability, "fsync_directory", sync)
-    with pytest.raises(OSError, match="directory sync failed"):
+    if failed_parent is None:
         durability.durable_replace(source, destination)
+        assert visited == [destination_dir, source_dir]
+    else:
+        with pytest.raises(OSError, match="directory sync failed"):
+            durability.durable_replace(source, destination)
     assert destination.read_text() == "new"
     assert not source.exists()
-
-
-def test_private_mode_remains_enforced_with_permissive_umask(tmp_path):
-    path = tmp_path / "private.json"
-    previous_umask = os.umask(0)
-    try:
-        durability.durable_write_json(path, {"private": True})
-    finally:
-        os.umask(previous_umask)
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize("tracked", ["untracked", "memory", "disk"])
@@ -282,29 +201,48 @@ def test_run_syncs_file_provenance_only_for_durable_history(tmp_path, monkeypatc
     source = tmp_path / "input.txt"
     output = tmp_path / "output.txt"
     source.write_text("input")
-    synced = []
-    monkeypatch.setattr(run_files_module, "sync_file_data", lambda path: synced.append(Path(path)))
+    events = []
+    monkeypatch.setattr(run_files_module, "sync_file_data",
+                        lambda path, fingerprint: events.append(("sync", Path(path))))
     manager = {
         "untracked": False,
         "memory": RunManager(MemoryRunStore()),
         "disk": RunManager(RunStore(tmp_path / "runs")),
     }[tracked]
-    run = configured_run(execution_configuration(), 
-        ExecutionSpec(
-            (sys.executable, "-c", "print('output')"),
-            file_plan=FilePlan(directory=tmp_path, input_files=(source,), output_file=output),
-        ),
-        tracked=manager,
+    if manager:
+        update = manager.store.update
+
+        def tracked_update(current, updater):
+            def observe(latest):
+                updated = updater(latest)
+                if latest.files.outputs.captured_at is None and updated.files.outputs.captured_at is not None:
+                    events.append(("capture", output))
+                return updated
+            return update(current, observe)
+
+        monkeypatch.setattr(manager.store, "update", tracked_update)
+
+    def preprocess():
+        assert not events, "The reservation must not synchronize file contents"
+
+    run = configured_run(execution_configuration(),
+        ExecutionSpec.from_declarations(
+            (sys.executable, "-c", "print('output')"),directory=tmp_path, input_files=(source,), output_file=output),
+        tracked=manager, preprocess=preprocess,
     )
     assert run.run().return_code == 0
     assert output.read_text() == "output\n"
-    assert synced == ([source, output] if tracked == "disk" else [])
-    assert len(run.files.inputs.versions) == 1
-    assert len(run.files.outputs.versions_by_path()) == 1
+    expected = [("sync", source), ("sync", output)] if tracked == "disk" else []
+    if manager:
+        expected.append(("capture", output))
+    assert events == expected
+    assert run.record.durable is (tracked == "disk")
+    assert len(input_versions(run.record.files)) == 1
+    assert len(run.record.files.outputs.versions_by_path()) == 1
 
 
-@pytest.mark.parametrize("missing_ok", [False, True])
-def test_durable_unlink_removes_name_before_directory_barrier(tmp_path, monkeypatch, missing_ok):
+@pytest.mark.parametrize("case", ["required", "optional", "barrier-failure"])
+def test_durable_unlink_removes_name_before_directory_barrier(tmp_path, monkeypatch, case):
     path = tmp_path / "receipt.json"
     path.write_text("receipt")
     synced = []
@@ -312,29 +250,22 @@ def test_durable_unlink_removes_name_before_directory_barrier(tmp_path, monkeypa
     def sync(directory):
         assert not path.exists()
         synced.append(directory)
+        if case == "barrier-failure":
+            raise FileNotFoundError("directory disappeared")
 
     monkeypatch.setattr(durability, "fsync_directory", sync)
-    assert durability.durable_unlink(path, missing_ok=missing_ok)
-    assert synced == [tmp_path]
-    if missing_ok:
-        assert not durability.durable_unlink(path, missing_ok=True)
+    if case == "barrier-failure":
+        with pytest.raises(FileNotFoundError, match="directory disappeared"):
+            durability.durable_unlink(path, missing_ok=True)
     else:
-        with pytest.raises(FileNotFoundError):
-            durability.durable_unlink(path)
-    assert synced == [tmp_path]
-
-
-def test_durable_unlink_propagates_directory_barrier_failure(tmp_path, monkeypatch):
-    path = tmp_path / "receipt.json"
-    path.touch()
-
-    def fail(directory):
-        raise FileNotFoundError("directory disappeared")
-
-    monkeypatch.setattr(durability, "fsync_directory", fail)
-    with pytest.raises(FileNotFoundError, match="directory disappeared"):
-        durability.durable_unlink(path, missing_ok=True)
+        assert durability.durable_unlink(path, missing_ok=case == "optional")
+        if case == "optional":
+            assert not durability.durable_unlink(path, missing_ok=True)
+        else:
+            with pytest.raises(FileNotFoundError):
+                durability.durable_unlink(path)
     assert not path.exists()
+    assert synced == [tmp_path]
 
 
 def test_capture_syncs_file_contents_and_each_parent_once(tmp_path, monkeypatch):
@@ -347,28 +278,68 @@ def test_capture_syncs_file_contents_and_each_parent_once(tmp_path, monkeypatch)
         path.write_text(path.name)
     events = []
     monkeypatch.setattr(run_files_module, "sync_file_data",
-                        lambda path: events.append(("file", Path(path))))
-    monkeypatch.setattr(run_files_module, "fsync_directory",
+                        lambda path, fingerprint: events.append(("file", Path(path))))
+    monkeypatch.setattr(durability, "fsync_directory",
                         lambda path: events.append(("directory", Path(path))))
-    names = tuple(map(str, paths)) + (str(paths[0]),)
+    names = dict.fromkeys((*map(str, paths), str(paths[0])))
     versions = snapshot_paths(names, sync=True)
-    assert {version.path for version in versions.values()} == set(paths)
+    assert set(versions) == set(map(str, paths))
     assert events == ([("file", path) for path in sorted(paths)] +
-                      [("directory", tmp_path), ("directory", nested)])
+                      [("directory", nested), ("directory", tmp_path)])
 
     def fail(directory):
         raise OSError("directory sync failed")
 
-    monkeypatch.setattr(run_files_module, "fsync_directory", fail)
+    monkeypatch.setattr(durability, "fsync_directory", fail)
     with pytest.raises(OSError, match="directory sync failed"):
-        snapshot_paths(names, sync=True)
+        snapshot_paths(dict.fromkeys(names), sync=True)
+
+
+@pytest.mark.parametrize("when", ["before", "during", "fifo"])
+def test_capture_synchronizes_only_the_verified_file(tmp_path, monkeypatch, when):
+    from kkrunner.files import FileVersion
+    from kkrunner.files.availability import snapshot_paths
+
+    path = tmp_path / "output"
+    path.write_bytes(b"published")
+    previous = FileVersion.capture(path, require_digest=True)
+    replacement = tmp_path / "replacement"
+    if when == "fifo":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("FIFO unavailable")
+        os.mkfifo(replacement)
+    else:
+        replacement.write_bytes(b"published")
+    real_sync = run_files_module.sync_file_data
+    real_fsync = os.fsync
+    synced = []
+
+    def synchronize(path, fingerprint):
+        assert fingerprint == previous.fingerprint
+        if when in ("before", "fifo"):
+            replacement.replace(path)
+        real_sync(path, fingerprint)
+
+    def fsync(fd):
+        synced.append(fd)
+        real_fsync(fd)
+        if when == "during":
+            replacement.replace(path)
+
+    monkeypatch.setattr(run_files_module, "sync_file_data", synchronize)
+    monkeypatch.setattr(os, "fsync", fsync)
+    versions = {str(path): previous}
+    with pytest.raises((OSError, ValueError), match="changed|regular file"):
+        snapshot_paths(versions, sync=True)
+    assert versions[str(path)] is previous
+    assert len(synced) == (1 if when == "during" else 0)
 
 
 def test_durable_write_does_not_remove_unowned_temporary_file(tmp_path, monkeypatch):
     from uuid import UUID
 
     identity = UUID(int=1)
-    monkeypatch.setattr(durability, "uuid4", lambda: identity)
+    monkeypatch.setattr("uuid.uuid4", lambda: identity)
     path = tmp_path / "state.json"
     temporary = path.with_name(f".{path.name}.{identity.hex}.tmp")
     temporary.write_text("another writer's data")
@@ -376,52 +347,6 @@ def test_durable_write_does_not_remove_unowned_temporary_file(tmp_path, monkeypa
         durability.durable_write_text(path, "new")
     assert temporary.read_text() == "another writer's data"
     assert not path.exists()
-
-
-def test_durable_write_does_not_clean_consumed_temporary_name_on_barrier_failure(tmp_path, monkeypatch):
-    path = tmp_path / "state.json"
-    unlink = Path.unlink
-
-    def remove(self, *args, **kwargs):
-        if self.parent == tmp_path:
-            assert self.exists(), "publication already consumed this name"
-        return unlink(self, *args, **kwargs)
-
-    def fail_directory(directory):
-        if directory == path.parent:
-            raise OSError("directory barrier failed")
-
-    monkeypatch.setattr(Path, "unlink", remove)
-    monkeypatch.setattr(durability, "fsync_directory", fail_directory)
-    with pytest.raises(OSError, match="directory barrier failed"):
-        durability.durable_write_text(path, "new")
-    assert path.read_text() == "new"
-    assert list(tmp_path.iterdir()) == [path]
-
-
-@pytest.mark.parametrize("kind", ["local", "ssh", "old-target"])
-def test_store_save_validates_target_once_before_creating_history(tmp_path, monkeypatch, kind):
-    from kkrunner.runs import RunRecord
-    import kkrunner.targets as targets
-
-    store = RunStore(tmp_path / "runs")
-    settings = {"kind": kind}
-    if kind != "local":
-        settings["host"] = "cluster"
-    target = targets.target_from_dict(settings)
-    record = RunRecord.new(directory=tmp_path, target=target)
-    validate = targets.require_persistable_target
-    calls = []
-
-    def checked(target):
-        calls.append(target)
-        assert not store.directory.exists()
-        return validate(target)
-
-    monkeypatch.setattr(targets, "require_persistable_target", checked)
-    saved = store.save(record)
-    assert calls == [record.execution.target]
-    assert store.get(saved.id) == saved
 
 
 def test_store_rejects_custom_target_even_with_serialization_override(tmp_path):

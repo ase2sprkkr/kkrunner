@@ -8,8 +8,8 @@ import subprocess
 from uuid import uuid4
 
 from kkrunner.backends.contracts import Backend, SubmissionNotStarted
-from kkrunner.backends.support.messages import normalize_request, status_reply, validate_status_ids
-from kkrunner.backends.support.process import mpi_launcher_arguments
+from kkrunner.backends.support.messages import validate_request, status_reply, validate_status_ids
+from kkrunner.backends.support.process import mpi_command
 from kkrunner.backends.support.scheduler import prepare_outputs, scheduler_payload
 from kkrunner.execution import RunState
 from kkrunner.remote.handles import decode_handle, encode_handle
@@ -18,7 +18,20 @@ from . import scheduler
 
 
 def _handle(native_id, cluster, name):
-    return encode_handle({"kind": "slurm", "native_id": native_id, "cluster": cluster, "name": name})
+    return encode_handle("slurm", {"native_id": native_id, "cluster": cluster, "name": name})
+
+
+def decode_slurm_handle(value):
+    data = decode_handle(value, "slurm")
+    native_id, name, cluster = data.get("native_id"), data.get("name"), data.get("cluster")
+    if not (isinstance(native_id, str) and re.fullmatch(r"[1-9][0-9]*", native_id)
+            and isinstance(name, str) and re.fullmatch(r"kkrunner:[0-9a-f]{32}", name)):
+        raise ValueError("Invalid remote execution id")
+    try:
+        SlurmBackend.validate_options(cluster=cluster)
+    except ValueError as exc:
+        raise ValueError("Invalid remote execution id") from exc
+    return cluster, (native_id, name)
 
 
 def _submission(request, options, name):
@@ -29,7 +42,7 @@ def _submission(request, options, name):
         raise ValueError("Select one Slurm cluster using the backend cluster option")
     argv, stdin, mpi = scheduler_payload(request)
     if mpi is not None:
-        argv = [*mpi_launcher_arguments(mpi["launcher"] or ["srun"], mpi["process_count"]), *argv]
+        argv = mpi_command(mpi.get("launcher") or ("srun",), mpi.get("process_count"), argv)
     # Slurm interprets percent substitutions in I/O filename patterns.
     def filename(path):
         return (path or "/dev/null").replace("%", "%%")
@@ -37,11 +50,11 @@ def _submission(request, options, name):
         "sbatch", cluster, "--parsable", "--open-mode=append",
         "--chdir=" + request["directory"],
         "--input=" + filename(stdin),
-        "--output=" + filename(request["output_file"]),
-        "--error=" + filename(request["error_file"]),
+        "--output=" + filename(request.get("output_file")),
+        "--error=" + filename(request.get("error_file")),
         "--job-name=" + name,
     )
-    count = mpi["process_count"] if mpi is not None else 1
+    count = mpi.get("process_count") if mpi is not None else 1
     if count is not None:
         args += (f"--ntasks={count}",)
     script = "#!/bin/sh\nexec " + shlex.join(argv) + "\n"
@@ -53,7 +66,6 @@ class SlurmBackend(Backend):
 
     name = "slurm"
     default_detached = True
-    independent_outcome = True
 
     @classmethod
     def validate_options(cls, *, cluster=None, **options):
@@ -67,8 +79,8 @@ class SlurmBackend(Backend):
     @staticmethod
     def submit(request):
         try:
-            options = SlurmBackend.validate_options(**dict(request.get("backend_options") or {}))
-            request = normalize_request(request)
+            options = SlurmBackend.validate_options(**(request.get("backend_options") or {}))
+            validate_request(request)
             name = scheduler.submission_marker(request.get("submission_key") or uuid4().hex)
             args, script = _submission(request, options, name)
             prepare_outputs(request)
@@ -92,8 +104,7 @@ class SlurmBackend(Backend):
         validate_status_ids(remote_ids)
         keys, groups = [], {}
         for ref in remote_ids:
-            handle = decode_handle(ref, expected_kind="slurm")
-            cluster, identity = handle.get("cluster"), (handle["native_id"], handle["name"])
+            cluster, identity = decode_slurm_handle(ref)
             keys.append((cluster, identity))
             groups.setdefault(cluster, set()).add(identity)
         observed = {cluster: scheduler.statuses(ids, cluster) for cluster, ids in groups.items()}
@@ -101,8 +112,7 @@ class SlurmBackend(Backend):
 
     @staticmethod
     def cancel(remote_id):
-        handle = decode_handle(remote_id, expected_kind="slurm")
-        cluster, identity = handle.get("cluster"), (handle["native_id"], handle["name"])
+        cluster, identity = decode_slurm_handle(remote_id)
         try:
             scheduler._scheduler_output(scheduler.scheduler_command(
                 "scancel", cluster, "--ctld", "--job-name=" + identity[1], identity[0],

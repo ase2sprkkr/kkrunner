@@ -2,7 +2,8 @@
 
 import glob
 import os
-import posixpath
+import re
+from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from pathlib import Path, PurePath, PurePosixPath
@@ -11,30 +12,24 @@ from kkrunner.support.decorators import portable
 
 
 
-def normalized_local_path(path):
-    """Absolute lexical file identity, without resolving filesystem aliases."""
-    return os.path.abspath(os.path.expanduser(os.fsdecode(path)))
+def normalized_local_path(path, directory=None):
+    """Resolve a declared local name lexically, without following aliases."""
+    return os.path.abspath(os.path.join(directory or "", os.path.expanduser(os.fsdecode(path))))
 
 
 def file_path(value, directory=None, *, required=False):
-    """Resolve a named file or path without performing any file I/O."""
+    """Resolve a named file or declaration without file I/O."""
     if value is None:
         return None
-    if not isinstance(value, (str, bytes, os.PathLike)):
-        value = getattr(value, "name", value)
-    if isinstance(value, int):
-        if required:
-            raise ValueError("A named file or path is required")
-        return None
     try:
-        path = os.fspath(value)
-    except TypeError as exc:
+        if isinstance(value, (str, bytes, os.PathLike)):
+            return normalized_local_path(value, directory)
+        # Borrowed handles name literal files, not shell declarations.
+        return os.path.abspath(os.path.join(directory or "", os.fsdecode(value.name)))
+    except (AttributeError, TypeError) as exc:
         if required:
             raise ValueError("A named file or path is required") from exc
         return None
-    if directory is not None and not os.path.isabs(path):
-        path = os.path.join(directory, path)
-    return os.path.abspath(path)
 
 
 @portable
@@ -83,6 +78,11 @@ def relative_local_path(path, resolved_root):
         ) from exc
 
 
+def mapped_member_path(path, local_root, remote_root):
+    """Project a selected local member name without following symbolic links."""
+    return str(PurePosixPath(remote_root).joinpath(*Path(path).relative_to(local_root).parts))
+
+
 def discovered_paths(declaration, path, *, remote=False, map_other=None):
     """Map a discovered name using its declared tree roots or workspace mapping."""
     path = os.fspath(path)
@@ -103,29 +103,31 @@ def discovered_paths(declaration, path, *, remote=False, map_other=None):
             None if target is None else os.fspath(target))
 
 
-def has_file_magic(path):
-    """Return whether *path* contains shell-style wildcard characters."""
+def has_file_magic(path, *, literal_root=None):
+    """Return whether a pathname contains wildcard syntax outside its literal root."""
+    if literal_root is not None:
+        try:
+            path = Path(os.fsdecode(path)).relative_to(literal_root)
+        except ValueError:
+            pass
     return glob.has_magic(os.fspath(path))
 
 
-def rooted_literal_pattern(path, root):
-    """Quote a concrete target name for a rooted query, leaving the root literal."""
-    if not posixpath.isabs(path):
-        return glob.escape(path)
-    return posixpath.join(root, glob.escape(posixpath.relpath(path, root)))
+@portable
+def quote_pattern_root(path, root):
+    """Treat a committed mapping root literally, leaving its suffix a glob."""
+    import glob
+    import os
 
-
-def expand_local_candidates(path):
-    """Enumerate path candidates; preserve exact names even when absent.
-
-    No root validation or symlink resolution happens here. The operation
-    consuming the paths is responsible for enforcing its own safety policy.
-    """
-    path = os.fspath(path)
-    if has_file_magic(path):
-        return tuple(sorted(glob.glob(path, recursive=True)))
-    return (path,)
-
+    if root is None:
+        return path
+    root = os.fspath(root)
+    prefix = root.rstrip(os.sep) + os.sep
+    if path == root:
+        return glob.escape(root)
+    if path.startswith(prefix):
+        return glob.escape(prefix) + path[len(prefix):]
+    return path
 
 
 def path_matches(path, pattern, *, include_hidden=False, prefix=False):
@@ -213,9 +215,78 @@ def paths_overlap(first, second, *, first_pattern=None, second_pattern=None,
 
     # A recursive wildcard may match zero path components. The literal
     # prefix before the first wildcard is still a necessary prefix.
-    def prefix(pattern):
-        return pattern[:min(pattern.find(c) for c in "*?[" if c in pattern)]
-
-    a, b = prefix(first), prefix(second)
+    a, _ = _split_glob_prefix(first)
+    b, _ = _split_glob_prefix(second)
     return a.startswith(b) or b.startswith(a)
 
+
+def _split_glob_prefix(pattern, *, complete_components=False):
+    """Decode literal glob tokens, stopping at the first wildcard."""
+    end = re.match(r"(?:[^*?\[]|\[[*?\[]\])*", pattern).end()
+    if complete_components and end < len(pattern):
+        end = pattern.rfind(os.sep, 0, end) + 1
+    return re.sub(r"\[([*?\[])\]", r"\1", pattern[:end]), pattern[end:]
+
+
+@dataclass(frozen=True)
+class FileReference:
+    """An ephemeral filesystem reference, with its declaration semantics."""
+
+    path: str
+    pattern: bool = False
+    directory: bool = False
+    pattern_root: str | None = None
+
+    def matches(self, path):
+        """Whether a concrete discovery candidate belongs to this declaration."""
+        return declaration_matches(path, quote_pattern_root(self.path, self.pattern_root),
+                                   pattern=self.pattern, directory=self.directory)
+
+    def overlaps(self, other):
+        return paths_overlap(
+            quote_pattern_root(self.path, self.pattern_root),
+            quote_pattern_root(other.path, other.pattern_root),
+            first_pattern=self.pattern, second_pattern=other.pattern,
+            first_directory=self.directory, second_directory=other.directory,
+        )
+
+
+def reference_projector(manifest, *, remote, local_root=None):
+    mapping = manifest.mapping if manifest is not None else None
+    root = local_root if mapping is None else mapping.remote_root if remote else mapping.local_root
+
+    def project(entry):
+        path = entry.remote_path if remote else entry.local_path
+        if path is None:
+            return None
+        pattern = entry.is_pattern()
+        return FileReference(path, pattern, entry.kind in ("directory", "tree"),
+                             root if pattern else None)
+
+    return project
+
+
+def file_references(entries, *, remote=False, manifest=None):
+    """Project all names on one filesystem without expanding declarations."""
+    project = reference_projector(manifest, remote=remote)
+    return frozenset(ref for entry in entries if (ref := project(entry)) is not None)
+
+
+def local_references(references, identities):
+    """Expand lexical local references with resolved names, never glob members."""
+    selected = set()
+    for ref in references:
+        selected.add(ref)
+        root, suffix = ref.path, ""
+        if ref.pattern:
+            # Resolve only the literal path, never a pathname containing glob
+            # expressions. The resolved prefix may itself contain metacharacters.
+            root, suffix = _split_glob_prefix(
+                quote_pattern_root(ref.path, ref.pattern_root), complete_components=True,
+            )
+            root = os.path.normpath(root)
+        for path in identities(root):
+            if path != root:
+                selected.add(replace(ref, path=os.path.join(path, suffix) if suffix else path,
+                                     pattern_root=path if ref.pattern else None))
+    return selected

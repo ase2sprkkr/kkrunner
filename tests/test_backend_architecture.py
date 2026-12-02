@@ -1,9 +1,9 @@
 """Behavioral checks for backend/location independence and portable direct I/O."""
 
-from tests._helpers import restored_configuration, execution_configuration, configured_run
-from kkrunner.client.backend_execution import status_executions
+from tests._helpers import capture_stream
 
-from kkrunner import FilePlan
+from tests._helpers import execution_configuration, configured_run
+
 import asyncio
 import json
 import os
@@ -12,47 +12,55 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict
+from kkrunner.runs.records import RunRecord
 
 import psutil
 import pytest
 
 from kkrunner import ExecutionSpec, Run
 from kkrunner.backends import DirectBackend, PsijBackend, SupervisedBackend, SlurmBackend
-from kkrunner.client import LocalTarget, SshTarget
-from kkrunner.files import FileMapping
+from kkrunner.targets import LocalTarget, SshTarget
+from .transfer_helpers import LoopbackSshTransport
+from kkrunner.files import FileManifest, FileMapping
 from kkrunner.backends.config import BackendConfig
 from kkrunner.targets.contracts import Operation
-from kkrunner.targets.implementations.ssh.rpc import operation_command
-from kkrunner.targets.rpc import operation_payload
+from kkrunner.targets.implementations.ssh.rpc import live_payload, operation_command
 
 
-class LoopbackSshTransport(SshTarget):
-    """Execute the actual SSH payload locally, without replacing its protocol."""
-
-    def __init__(self):
-        super().__init__("loopback", python_command=(sys.executable,))
-
-    def _command(self, argv, cwd=None):
-        assert cwd is None
-        return argv
-
-
-@pytest.mark.parametrize("backend", (DirectBackend, SupervisedBackend, PsijBackend, SlurmBackend))
-@pytest.mark.parametrize("location", ("local", "ssh"))
-def test_backend_and_location_round_trip_independently(backend, location):
-    transport = LocalTarget() if location == "local" else SshTarget("example")
-    client = execution_configuration(backend, target=transport)
-    config = (client.target.to_dict(), asdict(client.backend))
-    restored = restored_configuration(*json.loads(json.dumps(config)))
-
-    assert client.target.kind == location
-    assert client.backend.name == backend.name
-    assert restored.backend.name == backend.name
-    assert restored.backend.options == client.backend.options
-    assert restored.backend.implementation.default_detached == backend.default_detached
+@pytest.mark.parametrize("backend, options, location", [
+    (DirectBackend, {}, "local"), (SupervisedBackend, {}, "ssh"), (SlurmBackend, {}, "ssh"),
+    (PsijBackend, {}, "local"), (PsijBackend, {"executor_name": "SLURM"}, "ssh"),
+    (PsijBackend, {"executor_name": "pbs"}, "ssh"),
+    (PsijBackend, {"executor_name": "slurm", "url": "remote://pbs"}, "local"),
+])
+def test_backend_and_location_round_trip_independently(tmp_path, backend, options, location):
+    target = LocalTarget() if location == "local" else SshTarget("example")
+    config = BackendConfig(backend.name, options)
+    record = RunRecord.new(directory=tmp_path, target=target, backend=config,
+                           remote_directory=None if target.is_local else "/work",
+                           files=FileManifest(mapping=None if target.is_local else FileMapping(tmp_path, "/work")))
+    restored = RunRecord.from_dict(json.loads(json.dumps(record.to_dict()))).execution
+    assert restored.backend == config
     assert restored.backend.implementation is backend
-    assert restored.target == client.target
+    assert restored.target == target
+
+
+@pytest.mark.parametrize("tracked, backend", [(False, None), (True, SupervisedBackend)])
+def test_process_backend_selection_is_explicit(tmp_path, monkeypatch, tracked, backend):
+    from kkrunner import RunManager, MemoryRunStore
+
+    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
+    manager = RunManager(MemoryRunStore()) if tracked else False
+    spec = ExecutionSpec.from_declarations((sys.executable, "-c", "print('ok')"),directory=tmp_path, output_file="stdout")
+    run = Run.create(spec, tracked=manager, backend=backend)
+    expected = DirectBackend if backend is None else SupervisedBackend
+    assert run.record.execution.backend == BackendConfig(expected.name)
+    assert run.record.execution.target == LocalTarget()
+    assert run.run().return_code == 0
+    assert (tmp_path / "stdout").read_text().strip() == "ok"
+    assert run.record.execution.backend.implementation is expected
+    if tracked:
+        assert manager.store.get(run.id).execution.backend.implementation is expected
 
 
 @pytest.mark.parametrize("backend", (DirectBackend, SupervisedBackend))
@@ -62,14 +70,12 @@ def test_same_ssh_endpoint_runs_selected_backend(tmp_path, monkeypatch, backend)
     local.mkdir()
 
     client = execution_configuration(backend, target=LoopbackSshTransport())
-    spec = ExecutionSpec(
+    spec = ExecutionSpec.from_declarations(
         (sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"),
-        file_plan=FilePlan(
         directory=str(local),
         output_file="stdout",
         error_file="stderr",
         mapping=FileMapping(local_root=str(local), remote_root=str(remote)),
-    ),
     )
     run = configured_run(client, spec, tracked=False)
     assert run.run().return_code == 0
@@ -97,16 +103,18 @@ def test_cancel_stops_calculation_while_remote_output_is_blocked(tmp_path, descr
     )
     command = operation_command(
         Operation.for_backend(DirectBackend, "stream"),
-        python=(sys.executable, "-I"), submitting=True,
+        python=(sys.executable, "-I"),
     )
-    payload = operation_payload(({
-        "argv": [sys.executable, "-u", "-c", code], "directory": str(tmp_path),
+    payload = live_payload(({
+        "argv": [sys.executable, "-u", "-c", code], "directory": str(tmp_path), "detached": False,
     },), {})
-    process = subprocess.Popen((*command, payload), stdin=subprocess.PIPE,
+    process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     child_pid = None
     readers = []
     try:
+        process.stdin.write(payload)
+        process.stdin.flush()
         deadline = time.monotonic() + 5
         pid_file = tmp_path / "pid"
         while child_pid is None:
@@ -151,20 +159,6 @@ def test_cancel_stops_calculation_while_remote_output_is_blocked(tmp_path, descr
         process.stderr.close()
 
 
-def test_native_scheduler_status_contains_only_execution_facts(monkeypatch):
-    from kkrunner.backends.implementations.slurm import scheduler
-
-    name = scheduler.submission_marker("run-42")
-    monkeypatch.setattr(scheduler, "_scheduler_output",
-                        lambda argv: f"42|{name}|COMPLETED|7:0|2026-01-01T00:00:00\n" if argv[0] == "sacct" else "")
-    status = scheduler.statuses([("42", name)])[("42", name)]
-    assert status["state"] == "failed"
-    assert status["return_code"] == 7
-    assert "files" not in status
-    assert "execution" not in status
-    assert "backend_id" not in status
-
-
 def test_local_direct_preserves_client_streams_and_working_directory(tmp_path):
     from io import BytesIO
 
@@ -172,65 +166,14 @@ def test_local_direct_preserves_client_streams_and_working_directory(tmp_path):
     output, error = BytesIO(), BytesIO()
 
     async def execute():
-        return await DirectBackend.stream(
-            {"argv": [sys.executable, "-c", "print('local')"], "directory": str(tmp_path)},
+        return await capture_stream(DirectBackend.stream,
+            {"argv": [sys.executable, "-c", "print('local')"], "directory": str(tmp_path), "detached": False},
             stdout=output, stderr=error, control=asyncio.StreamReader(),
         )
 
     assert asyncio.run(execute())["state"] == "finished"
     assert output.getvalue() == b"local\n"
     assert (os.getcwd(), sys.stdout, sys.stderr, os.get_blocking(1), os.get_blocking(2)) == before
-
-
-def test_native_psij_status_contains_only_execution_facts(monkeypatch):
-    from types import SimpleNamespace
-    from kkrunner.remote.handles import encode_handle
-
-    native_status = SimpleNamespace(state=SimpleNamespace(name="COMPLETED"), exit_code=7, message="native")
-    from kkrunner.backends.implementations.psij import backend as psij_backend
-    monkeypatch.setattr(psij_backend, "_attach_job", lambda identity: SimpleNamespace(status=native_status))
-    remote_id = encode_handle({"kind": "psij", "executor_name": "pbs", "url": None, "native_id": "42"})
-    facts = PsijBackend.status([remote_id])[0]
-    assert facts["state"] == "failed"
-    assert facts["return_code"] == 7
-    assert facts["error"] == "native"
-    assert "files" not in facts
-    assert "execution" not in facts
-
-
-def test_status_checks_validated_backend_options_without_revalidation(tmp_path, monkeypatch):
-    from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
-
-    client = execution_configuration(PsijBackend, backend_options={"executor_name": "pbs"})
-    directory = WorkingDirectory(str(tmp_path))
-    matching = ExecutionMetadata(
-        client.target, directory, backend_id="job-1",
-        backend=BackendConfig("psij", {"executor_name": "pbs"}),
-    )
-    different = ExecutionMetadata(
-        client.target, directory, backend_id="job-2",
-        backend=BackendConfig("psij", {"executor_name": "slurm"}),
-    )
-    calls = []
-
-    def invoke(self, operation, tokens):
-        calls.append((operation.method, tokens))
-        return [{"state": "running"} for _ in tokens]
-
-    def validate(*args, **kwargs):
-        pytest.fail("Already validated backend options must not be revalidated")
-
-    monkeypatch.setattr(type(client.target), "call", invoke)
-    monkeypatch.setattr(PsijBackend, "validate_options", classmethod(validate))
-
-    with pytest.raises(ValueError, match="different transport or backend"):
-        status_executions(matching, different)
-    assert calls == []
-    first, = status_executions(matching)
-    assert first.state.value == "running"
-    assert matching.backend_id == "job-1"
-    assert not hasattr(first, "backend_id")
-    assert calls == [("status", ["job-1"])]
 
 
 def test_local_history_metadata_does_not_load_ssh_implementation():
@@ -261,21 +204,3 @@ else:
     raise AssertionError("Custom targets must not become persistable")
 """
     subprocess.run((sys.executable, "-c", code), check=True)
-
-
-@pytest.mark.parametrize("reply", [{}, {"remote_id": "job"}, None])
-def test_native_status_requires_explicit_state(tmp_path, monkeypatch, reply):
-    from kkrunner.backends.contracts import decode_job_status
-    from kkrunner.execution import RunState
-    from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
-
-    client = execution_configuration(DirectBackend)
-    execution = ExecutionMetadata(client.target, WorkingDirectory(str(tmp_path)),
-                                  backend=client.backend, backend_id="job")
-    monkeypatch.setattr(type(client.target), "call", lambda *args: [reply])
-    with pytest.raises(ValueError, match="Invalid backend status reply"):
-        decode_job_status(reply)
-    with pytest.raises(ValueError, match="Invalid backend status reply"):
-        status_executions(execution)
-    assert decode_job_status({"state": "unknown"}).state == RunState.UNKNOWN
-

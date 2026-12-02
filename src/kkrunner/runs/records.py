@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import date, datetime, timezone
 from uuid import uuid4
@@ -17,7 +18,7 @@ if TYPE_CHECKING:
     from kkrunner.runs.stores import RunStoreProtocol
 
 from kkrunner.files.manifest import FileManifest
-from kkrunner.execution import ExecutionStatus, FailurePhase, RunFileState, RunState, merge_terminal_outcome
+from kkrunner.execution import FailurePhase, RunFileState, RunState, merge_terminal_outcome
 from kkrunner.runs.metadata import freeze_metadata
 from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
 from kkrunner.support.durability import (
@@ -25,7 +26,7 @@ from kkrunner.support.durability import (
 )
 from kkrunner.support.file_locks import FileLock
 
-_RUN_RECORD_SCHEMA_VERSION = 18
+_RUN_RECORD_SCHEMA_VERSION = 26
 
 
 class ActiveRunDeletionError(RuntimeError):
@@ -35,25 +36,27 @@ class ActiveRunDeletionError(RuntimeError):
 class CorruptRunRecord(RuntimeError):
     """A persisted run record cannot be decoded or validated."""
 
-    def __init__(self, path, message):
+    def __init__(self, path, message, *, store=None):
+        self.store = store
         self.path = Path(path)
+        self.key = ("corrupt-record", self.path)
         super().__init__(f"Corrupt run record {self.path}: {message}")
 
 
+def _run_day(run_id):
+    return f"{run_id[:4]}-{run_id[4:6]}-{run_id[6:8]}"
+
+
 def validate_run_id(run_id):
-    """Validate a dated run ID and return its sole permitted history bucket."""
-    match = re.fullmatch(r"([0-9]{4})([0-9]{2})([0-9]{2})-[A-Za-z0-9_-]+", run_id) if isinstance(run_id, str) else None
-    if match is not None:
-        try:
-            return date(*(int(part) for part in match.groups())).isoformat()
-        except ValueError:
-            pass
-    raise ValueError("Run id must be a dated filename component (YYYYMMDD-<suffix>)")
+    """Validate an external ID and return its date shard."""
+    if not isinstance(run_id, str) or not re.fullmatch(r"[0-9]{8}-[A-Za-z0-9_-]+", run_id):
+        raise ValueError("Run id must be a dated filename component (YYYYMMDD-<suffix>)")
+    return date.fromisoformat(_run_day(run_id)).isoformat()
 
 
 @dataclass(frozen=True)
 class RunRecord:
-    """Identity, file manifest and lifecycle of one calculation, optionally stored."""
+    """Typed calculation snapshot; create with new() or decode with from_dict()."""
 
     id: str
     state: RunState
@@ -77,42 +80,21 @@ class RunRecord:
     store: Optional[RunStoreProtocol] = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
-        day = validate_run_id(self.id)
-        for name in ("created_at", "updated_at", "finished_at"):
-            value = getattr(self, name)
-            if value is None and name == "finished_at":
-                continue
-            if not isinstance(value, str):
-                raise TypeError(f"{name} must be an ISO timestamp")
-            try:
-                timestamp = datetime.fromisoformat(value)
-            except ValueError as exc:
-                raise ValueError(f"Invalid {name} timestamp: {value!r}") from exc
-            if name == "created_at" and timestamp.date().isoformat() != day:
-                raise ValueError("Run id date must match created_at")
-        if self.return_code is not None and type(self.return_code) is not int:
-            raise TypeError("return_code must be an integer or None")
-        if self.message is not None and not isinstance(self.message, str):
-            raise TypeError("message must be a string or None")
         object.__setattr__(self, "metadata", freeze_metadata(self.metadata))
-        if type(self.detached) is not bool:
-            raise TypeError("detached must be a bool")
-        if type(self.processing_required) is not bool:
-            raise TypeError("processing_required must be a bool")
-        if self.project_id is not None:
-            object.__setattr__(self, "project_id", str(self.project_id))
-        if not isinstance(self.execution, ExecutionMetadata):
-            raise TypeError("execution must be ExecutionMetadata")
-        if not isinstance(self.files, FileManifest):
-            raise TypeError("files must describe a FileManifest")
-        if not isinstance(self.state, RunState) or not isinstance(self.file_state, RunFileState):
-            raise TypeError("RunRecord requires typed native and file states")
-        if self.file_message is not None and not isinstance(self.file_message, str):
-            raise TypeError("file_message must be a string or None")
-        for phase in (self.failure_phase, self.file_failure_phase):
-            if phase is not None and not isinstance(phase, FailurePhase):
-                raise TypeError("RunRecord requires typed failure phases")
 
+    def validate_file_namespace(self):
+        """Validate the stored namespace structurally, without filesystem I/O."""
+        target = self.execution.target
+        if target.is_local or not target.available:
+            return
+        mapping = self.files.mapping
+        if (mapping is None or not os.path.isabs(mapping.local_root or "")
+                or os.path.normpath(mapping.local_root) != mapping.local_root
+                or not posixpath.isabs(mapping.remote_root or "")
+                or not posixpath.isabs(self.execution.directory.remote or "")
+                or posixpath.normpath(mapping.remote_root) != mapping.remote_root
+                or posixpath.normpath(self.execution.directory.remote) != self.execution.directory.remote):
+            raise ValueError("Remote reservation requires a committed file mapping and working directory")
 
     @classmethod
     def from_dict(cls, data, *, store=None):
@@ -137,7 +119,34 @@ class RunRecord:
         for name in ("failure_phase", "file_failure_phase"):
             if data.get(name) is not None:
                 data[name] = FailurePhase(data[name])
-        return cls(**data, store=store)
+        record = cls(**data, store=store)
+        day = validate_run_id(record.id)
+        for name in ("created_at", "updated_at", "finished_at"):
+            value = getattr(record, name)
+            if value is None and name == "finished_at":
+                continue
+            if not isinstance(value, str):
+                raise TypeError(f"{name} must be an ISO timestamp")
+            try:
+                timestamp = datetime.fromisoformat(value)
+            except ValueError as exc:
+                raise ValueError(f"Invalid {name} timestamp: {value!r}") from exc
+            if name == "created_at" and timestamp.date().isoformat() != day:
+                raise ValueError("Run id date must match created_at")
+        if record.return_code is not None and type(record.return_code) is not int:
+            raise TypeError("return_code must be an integer or None")
+        if record.message is not None and not isinstance(record.message, str):
+            raise TypeError("message must be a string or None")
+        if type(record.detached) is not bool:
+            raise TypeError("detached must be a bool")
+        if type(record.processing_required) is not bool:
+            raise TypeError("processing_required must be a bool")
+        if record.file_message is not None and not isinstance(record.file_message, str):
+            raise TypeError("file_message must be a string or None")
+        if record.project_id is not None and not isinstance(record.project_id, str):
+            raise TypeError("project_id must be a string or None")
+        record.validate_file_namespace()
+        return record
 
     @classmethod
     def new(
@@ -160,6 +169,12 @@ class RunRecord:
         from kkrunner.targets import LocalTarget
 
         now = _now()
+        if run_id is not None and validate_run_id(run_id) != now[:10]:
+            raise ValueError("Run id date must match created_at")
+        if type(detached) is not bool or type(processing_required) is not bool:
+            raise TypeError("detached and processing_required must be bool")
+        if submission_key is not None and (not isinstance(submission_key, str) or not submission_key):
+            raise ValueError("submission_key must be a nonempty string or None")
         if isinstance(directory, WorkingDirectory):
             if remote_directory is not None:
                 raise ValueError("Remote directory is already supplied by WorkingDirectory")
@@ -180,7 +195,7 @@ class RunRecord:
                 backend=backend or BackendConfig(),
             ),
             files=files if files is not None else FileManifest(),
-            project_id=project_id,
+            project_id=None if project_id is None else str(project_id),
             detached=detached,
             store=store,
         )
@@ -198,8 +213,8 @@ class RunRecord:
             validate_update(self, updated)
         return updated
 
-    def update_native(self, status, *, before=None, backend_id=None):
-        """Merge native facts; None status confirms identity without observing state."""
+    def update_native(self, status, *, before=None, backend_id=None, recover_unobserved=False):
+        """Merge native facts; a file owner may recover unobserved publication best effort."""
         observed = self if before is None else before
 
         def update(latest):
@@ -216,18 +231,17 @@ class RunRecord:
                 from kkrunner.runs.processing import skipped_collection_fields
 
                 changes.update(skipped_collection_fields(latest.execution.target, latest.files))
-                changes["finished_at"] = _now()
             elif latest.file_state in (RunFileState.NEW, RunFileState.WAITING):
                 # The producer supplied its final decision, not a file plan.
                 # Discovery and collection retain the same file reservation.
                 if native.is_terminal:
-                    if status.publication_observed:
+                    if status.publication_observed or (recover_unobserved and status.output_pending is None):
                         changes.update(
                             file_state=RunFileState.DISCOVERING,
                             file_failure_phase=FailurePhase.OUTPUT if status.file_error is not None else None,
                             file_message=status.file_error,
                         )
-                    elif status.output_pending:
+                    elif status.output_pending is not False:
                         changes.update(file_state=RunFileState.WAITING,
                                        file_failure_phase=None, file_message=None)
                 elif (status.file_error is not None
@@ -248,12 +262,19 @@ class RunRecord:
         """Whether native exit or producer publication is still unconfirmed."""
         return not self.state.is_terminal or self.file_state in (RunFileState.NEW, RunFileState.WAITING)
 
-    def observed_status(self):
-        """Project the committed native outcome and producer publication evidence."""
-        return ExecutionStatus.from_record(
-            self,
-            output_pending=self.state.is_terminal and self.file_state == RunFileState.WAITING,
-            file_error=self.file_message if self.file_failure_phase == FailurePhase.OUTPUT else None,
+    @property
+    def native_status_queryable(self):
+        return (self.native_observation_pending and self.execution.available
+                and self.execution.backend_id is not None
+                and self.file_state not in (RunFileState.PREPROCESSING, RunFileState.READY, RunFileState.POSTPROCESSING))
+
+    @property
+    def file_completion_pending(self):
+        return self.state.is_terminal and (
+            self.file_state.is_finalizing or (
+                self.state == RunState.CANCELLED
+                and self.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
+            )
         )
 
     def update_files(self, *, files=None, file_state=None, file_failure_phase=None,
@@ -274,15 +295,35 @@ class RunRecord:
                     file_message=None):
         """Compute the file transition without publishing it."""
         changes = {}
+        if file_state == RunFileState.COLLECTING and self.file_state == RunFileState.FAILED:
+            if not self.state.is_terminal or not self.execution.target.available:
+                raise ValueError("File collection requires a confirmed exit and an available target")
+            if self.file_failure_phase == FailurePhase.DISCOVERY:
+                raise ValueError("Result discovery failed; there is no download plan to retry")
+            if (self.file_failure_phase != FailurePhase.DOWNLOAD
+                    or self.files.outputs.captured_at is not None):
+                raise ValueError("Only failed downloads of ended jobs can be retried")
+            files = self.files.with_outputs(self.files.outputs.publish_results(retry_failed=True))
         if files is not None and self.files.outputs.captured_at is None:
             changes["files"] = files
         if file_state is not None:
+            if file_state == RunFileState.READY and not self.processing_required:
+                file_state = RunFileState.DONE
+            elif file_state == RunFileState.POSTPROCESSING:
+                if not self.processing_required or not self.state.is_terminal:
+                    raise ValueError("Processing requires an ended calculation and a declared processor")
+                if not (self.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
+                        or (self.file_state == RunFileState.FAILED
+                            and self.file_failure_phase == FailurePhase.POSTPROCESSING)):
+                    raise ValueError("Only ready, failed or interrupted postprocessing can be retried")
+                if self.files.outputs.captured_at is None:
+                    raise ValueError("Postprocessing requires captured files")
+            if (file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
+                    and self.state == RunState.CANCELLED):
+                # Decide cancellation against the latest native facts.
+                file_state = RunFileState.DONE
             changes.update(file_state=file_state, file_failure_phase=file_failure_phase,
                            file_message=file_message)
-            if not file_state.is_terminal:
-                changes["finished_at"] = None
-            elif self.is_active:
-                changes["finished_at"] = _now()
         return _changed_record(self, **changes)
 
     def begin_submission(self):
@@ -329,13 +370,7 @@ class RunRecord:
             "backend_id": execution.backend_id,
             "submission_key": execution.submission_key,
         }
-        data["files"] = asdict(
-            self.files,
-            dict_factory=lambda items: {
-                key: os.fspath(value) if isinstance(value, os.PathLike) else value
-                for key, value in items
-            },
-        )
+        data["files"] = asdict(self.files)
         return data
 
 
@@ -354,7 +389,10 @@ def _has_record_changes(record, changes):
 def _changed_record(record, **changes):
     if not _has_record_changes(record, changes):
         return record
-    return replace(record, updated_at=_now(), **changes)
+    now = _now()
+    if (state := changes.get("file_state")) is not None and state.is_terminal != record.file_state.is_terminal:
+        changes["finished_at"] = now if state.is_terminal else None
+    return replace(record, updated_at=now, **changes)
 
 
 def _native_changes(record, latest, status, *, backend_id=None):
@@ -441,7 +479,7 @@ def validate_update(latest, updated):
     if (
         updated.id != latest.id
         or updated.created_at != latest.created_at
-        or updated.metadata != latest.metadata
+        or (updated.metadata is not latest.metadata and updated.metadata != latest.metadata)
         or updated.processing_required != latest.processing_required
         or updated.project_id != latest.project_id
         or updated.detached != latest.detached
@@ -450,6 +488,13 @@ def validate_update(latest, updated):
     if (updated.execution.target != latest.execution.target
             or updated.execution.backend != latest.execution.backend):
         raise ValueError("Execution target and backend configuration cannot change")
+    if latest.store is not None and (
+        updated.execution.directory != latest.execution.directory
+        or updated.files.mapping != latest.files.mapping
+        or updated.files.input_sync != latest.files.input_sync
+        or updated.files.output_sync != latest.files.output_sync
+    ):
+        raise ValueError("Reserved filesystem namespace and synchronization policy cannot change")
     if updated.execution.submission_key != latest.execution.submission_key:
         raise ValueError("Submission key cannot change")
     if latest.execution.backend_id is not None and updated.execution.backend_id != latest.execution.backend_id:
@@ -492,7 +537,7 @@ class RunStore:
                 pass
 
     def _path(self, record):
-        directory = (self.directory / validate_run_id(record.id)
+        directory = (self.directory / _run_day(record.id)
                      if not record.is_active else self._active_directory)
         return directory / f"{record.id}.json"
 
@@ -500,7 +545,7 @@ class RunStore:
         if source == destination:
             return
         if destination.exists():
-            raise CorruptRunRecord(destination, "duplicate run identity across date shards")
+            raise CorruptRunRecord(destination, "duplicate run identity across date shards", store=self)
         durable_mkdir(destination.parent)
         durable_replace(source, destination)
 
@@ -512,10 +557,10 @@ class RunStore:
         """Locate the identity under its per-ID lock without enumerating history."""
         filename = f"{run_id}.json"
         active = self._active_directory / filename
-        historical = self.directory / validate_run_id(run_id) / filename
+        historical = self.directory / _run_day(run_id) / filename
         if active.is_file():
             if historical.is_file():
-                raise CorruptRunRecord(active, "duplicate run identity in active and dated history")
+                raise CorruptRunRecord(active, "duplicate run identity in active and dated history", store=self)
             return active
         if historical.is_file():
             return historical
@@ -535,18 +580,16 @@ class RunStore:
             with path.open() as file:
                 data = json.load(file)
             record = RunRecord.from_dict(data, store=self)
-            if record.id != path.stem or (
-                path.parent.name != "active"
-                and validate_run_id(record.id) != path.parent.name
-            ):
+            shard = path.parent.name
+            if record.id != path.stem or shard not in ("active", _run_day(record.id)):
                 raise ValueError("Run identity does not match its persistent location")
-            if record.is_active and path.parent.name != "active":
+            if record.is_active and shard != "active":
                 raise ValueError("Active run in dated history; finish or recover it using its original KKRunner version")
             return record
         except CorruptRunRecord:
             raise
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError, KeyError) as exc:
-            raise CorruptRunRecord(path, str(exc)) from exc
+            raise CorruptRunRecord(path, str(exc), store=self) from exc
 
     def _write_unlocked(self, record, *, data, previous_path=None):
         destination = self._path(record)
@@ -572,12 +615,14 @@ class RunStore:
                     raise CorruptRunRecord(
                         self.directory, "Unsupported unmarked run store; finish or recover existing "
                         "runs with their original KKRunner version and archive the old store",
+                        store=self,
                     )
                 durable_write_text(self._layout_marker, "1\n")
             yield
 
     def save(self, record: RunRecord):
         """Create a new record; existing records can change only through update()."""
+        record.validate_file_namespace()
         data = record.to_dict()
         self._ensure_layout()
         with FileLock(self._run_lock_path(record.id)):
@@ -623,7 +668,8 @@ class RunStore:
     def forget(self, run, *, force=False):
         """Forget persisted metadata, never the running process or result files.
 
-        Active or unknown jobs require force=True. Updates never recreate missing records.
+        Force permits removal of active history, including an explicitly
+        selected unreadable active file. Updates never recreate missing records.
         """
         with self.submission_lock():
             return self.forget_under_submission_lock(run, force=force)
@@ -636,6 +682,20 @@ class RunStore:
         """
         if type(force) is not bool:
             raise TypeError("force must be a bool")
+        if isinstance(run, CorruptRunRecord):
+            if not force:
+                raise ValueError("Discarding corrupt history requires force=True")
+            # The user selected this exact active history file, not a decoded run.
+            path = run.path
+            if path.parent != self._active_directory or path.suffix != ".json" or path.parent.is_symlink():
+                raise ValueError("Not an active history file in this store")
+            try:
+                lock = FileLock(self._run_lock_path(path.stem))
+            except ValueError:
+                lock = nullcontext()  # No run can own an invalid ID.
+            with lock:
+                durable_unlink(path)
+            return path
         run_id = run if isinstance(run, str) else run.id
         with self._locked_record(run_id) as (path, record):
             validate_forget(record, run, force=force)
@@ -681,9 +741,8 @@ class RunStore:
         """List run history.
 
         Strict by default: an invalid record raises CorruptRunRecord. History
-        viewers may supply on_error(exception) to report and skip individual
-        unreadable records while preserving their files unchanged. Safety-
-        critical consumers (e.g. submission conflict checks) stay strict.
+        viewers may supply on_error(exception) to report unreadable records
+        without changing their files. Reservation checks report them as blockers.
         """
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
@@ -705,7 +764,7 @@ class RunStore:
         for record in self._records_in_directory(
             self._active_directory, on_error=on_error,
         ):
-            by_day.setdefault(validate_run_id(record.id), {})[record.id] = record
+            by_day.setdefault(_run_day(record.id), {})[record.id] = record
         days = {day.name: day for day in self._day_directories()}
         records = []
         for name in sorted(days.keys() | by_day.keys(), reverse=newest):

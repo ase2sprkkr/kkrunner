@@ -41,7 +41,8 @@ The SSH transport reuses a
 bounded pool of persistent SSH/Python sessions for short RPC calls, shared
 by all targets with equal SSH configurations. Each idle session expires at
 its own deadline, managed by one process-wide sleeping timeout thread.
-Empty pools and their executors are removed automatically.
+Empty pools are removed automatically. All short SSH RPCs use this pool;
+``pool_size`` is a positive concurrency limit, not a transport selector.
 Explicit ``SshTarget.close()`` closes that configuration's shared sessions;
 it is not a client shutdown operation. Streaming operations and file
 transfers keep their own processes and stream handles.
@@ -109,8 +110,11 @@ Do not call synchronous Run lifecycle methods from an output listener on
 the internal loop. Use an application thread for such work.
 Native execution facts and producer publication evidence are held only in
 the RunRecord.
-``Run.backend_id``, ``Run.detached`` and ``Run.files`` expose the committed
-record, not a second live snapshot. Staging commits concrete inputs; discovery
+``Run.id``, ``Run.backend_id``, ``Run.detached``, ``Run.state`` and
+``Run.file_state`` provide concise lifecycle access. Read execution metadata,
+files, return code and diagnostics from one ``Run.record`` snapshot (for
+example, ``record = run.record; record.files; record.return_code``).
+Staging commits concrete inputs; discovery
 commits concrete output membership before collection. Collection publishes file
 availability and captured identities without expanding declarations again.
 A terminal native status can arrive while files are still waiting for
@@ -151,23 +155,20 @@ conflict protection without disk history.
 Execution intent and staging
 ----------------------------
 
-``ExecutionSpec.mpi`` is a :class:`~kkrunner.execution.MpiSpec`. FilePlan defines the file declarations, mapping and independent transfer
-policies. ExecutionSpec owns a FilePlan and adds the command and MPI options.
+``ExecutionSpec.mpi`` is a :class:`~kkrunner.execution.MpiSpec`. FileManifest owns the file declarations and independent transfer policies. ExecutionSpec owns the configured mapping, working directory, command, live resources and MPI options.
 For example:
 
 .. code-block:: python
 
-   from kkrunner import ExecutionSpec, FileMapping, FilePlan
+   from kkrunner import ExecutionSpec, FileMapping
    from kkrunner.execution import MpiSpec
 
-   spec = ExecutionSpec(
+   spec = ExecutionSpec.from_declarations(
        ["serial-program"],
        mpi_argv=["mpi-program"],
        mpi=MpiSpec.from_value(4),
-       file_plan=FilePlan(
-           directory="/home/user/work/run",
-           mapping=FileMapping(local_root="/home/user/work", remote_root="/scratch/runs"),
-       ),
+       directory="/home/user/work/run",
+       mapping=FileMapping(local_root="/home/user/work", remote_root="/scratch/runs"),
    )
 
 The client projects this declaration to an ``ExecutionRequest`` with target

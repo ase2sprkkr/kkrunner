@@ -1,7 +1,7 @@
 """File versions, snapshots and verified retrieval for tracked runs.
 
-Operations use an explicitly resolved record and its target. RunManager owns
-history lookup and lifecycle transitions.
+Operations use an explicitly resolved record and its target, under the
+caller's file ownership.
 """
 
 from __future__ import annotations
@@ -13,88 +13,79 @@ from subprocess import SubprocessError
 
 from kkrunner.client import backend_execution
 from kkrunner.client.file_access import download_result_files, plan_result_downloads
-from kkrunner.files.manifest import InputFiles
 from kkrunner.files.transport import requires_file_transfer
-from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunFileState, RunState
+from kkrunner.files.queries import ensure_directories
+from kkrunner.files.versions import FileState, directory_state
+from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunFileState
+from kkrunner.runs.conflicts import FileReference, FileReservation, filesystem_namespace
 from kkrunner.runs.records import _changed_record
 
 
-def receipt_ready_to_acknowledge(run):
-    """Retain receipts while output is pending or a download can be retried."""
-    if not run.state.is_terminal:
+def acknowledge_receipt(record):
+    """Best-effort final ACK once the client no longer needs the native receipt."""
+    if not record.state.is_terminal or record.file_failure_phase == FailurePhase.DOWNLOAD:
         return False
-    if not run.file_state.is_terminal and not (
-        run.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
-        and run.files.outputs.captured_at is not None
+    if not record.file_state.is_terminal and not (
+        record.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
+        and record.files.outputs.captured_at is not None
     ):
         return False
-    return run.file_failure_phase != FailurePhase.DOWNLOAD
-
-
-def acknowledge_receipts(record, *, submission=False, result=False):
-    """Reconcile eligible receipts on the calling thread, without a client loop."""
-    execution = record.execution
-    if execution.backend_id is None or not execution.available:
+    try:
+        return backend_execution.acknowledge_native(record.execution)
+    except (OSError, SubprocessError, RuntimeError, ValueError):
         return False
-    if submission:
-        try:
-            backend_execution.acknowledge_native(execution, "acknowledge_submission")
-        except (OSError, SubprocessError, RuntimeError):
-            pass
-    if result and receipt_ready_to_acknowledge(record):
-        try:
-            return backend_execution.acknowledge_native(execution, "acknowledge")
-        except (OSError, SubprocessError, RuntimeError, ValueError):
-            return False
-    return False
 
 
 def _historical_files(files, *, include_outputs=True):
-    """Select literal sources and content evidence without expanding declarations."""
+    """Select literal restoration requests and their recorded content evidence."""
     captured = files.outputs.captured_at is not None
-    paths, versions = {}, {}
+    paths, versions = {}, files.outputs.versions_by_path()
+    result_paths, existing, directories = set(), set(), {}
 
-    materialized = isinstance(files.inputs, InputFiles)
-    for entry in files.inputs:
-        if (version := entry.version) is not None:
+    for entry in files.input_members:
+        if entry.version is not None:
+            versions.setdefault(entry.local_path, entry.version)
             paths.setdefault(entry.local_path, (entry.remote_path, False))
-            if materialized:
-                versions.setdefault(entry.local_path, version)
     if not captured and not paths:
         paths.update((entry.local_path, (entry.remote_path, True))
                      for entry in files.inputs if entry.kind == "file" and entry.local_path is not None)
 
-    outputs = (entry for entry in files.outputs.collected()
-               if entry.kind == "file" and entry.local_path is not None)
+    outputs = (entry for entry in files.outputs.entries if entry.local_path is not None)
     if captured and include_outputs:
-        # Preserve historical transfer order without a second pathname map.
+        # Keep inputs in their original positions; append outputs in path order.
         outputs = sorted(outputs, key=lambda entry: Path(entry.local_path))
     for entry in outputs:
         path = entry.local_path
-        if entry.version is not None:
-            # Even excluded outputs can provide the final identity of an input.
-            versions[path] = entry.version
+        unconfirmed = entry.availability_state in ("pending", "failed")
+        if entry.kind == "directory" and captured and include_outputs:
+            if unconfirmed or (entry.availability_state == "available"
+                               and directory_state(path) is FileState.MISSING):
+                directories[path] = None
+            continue
+        if entry.kind != "file":
+            continue
+        result_paths.add(path)
         if include_outputs and (not captured or entry.version is not None):
             paths[path] = entry.remote_path, not captured
+        if (captured and include_outputs and unconfirmed
+                and (version := versions.get(path)) is not None and version.digest is not None):
+            existing.add(path)
 
     missing = {}
     for path, (remote, declared) in paths.items():
         try:
             info = os.stat(path)
-        except FileNotFoundError:
-            missing[path] = remote
-        except OSError:
-            if declared:
+        except OSError as exc:
+            if declared or isinstance(exc, FileNotFoundError):
                 missing[path] = remote
         else:
             if declared and not stat.S_ISREG(info.st_mode):
                 missing[path] = remote
 
-    result_paths = {
-        entry.local_path for _, entries in files.outputs.result_groups()
-        for entry in entries if entry.kind == "file" and entry.local_path in missing
-    } if missing else set()
-    return missing, versions, result_paths
+    existing.difference_update(missing)
+    result_paths.update(entry.local_path for entry in files.outputs.caches if entry.kind == "file")
+    result_paths.update(directories)
+    return missing, versions, result_paths, existing, directories
 
 
 def _update_file_availabilities(record, updates):
@@ -104,7 +95,7 @@ def _update_file_availabilities(record, updates):
     def update(latest):
         if latest.is_active and latest.files.outputs.captured_at is None:
             raise RuntimeError("Uncaptured file progress belongs to the collection owner")
-        files = latest.files.with_outputs(latest.files.outputs.publish_results(availability=updates))
+        files = latest.files.with_outputs(latest.files.outputs.publish_results(updates))
         return _changed_record(latest, files=files)
 
     return record.update(update)
@@ -121,38 +112,59 @@ def retrieve_result_files(record, *, reserve):
         return record
     if record.execution.backend_id is None and record.files.outputs.captured_at is None:
         return record
-    missing, versions, result_paths = _historical_files(
-        record.files, include_outputs=(record.failure_phase not in NO_EXECUTION_FAILURES
-                                       and record.file_failure_phase != FailurePhase.DISCOVERY),
+    include_outputs = (record.failure_phase not in NO_EXECUTION_FAILURES
+                       and record.file_failure_phase != FailurePhase.DISCOVERY)
+    missing, versions, result_paths, existing, directories = _historical_files(
+        record.files, include_outputs=include_outputs,
     )
-    if not missing:
+    if not missing and not directories and not existing:
         return record
 
     # Each destination has one transfer, one agreed digest and all its
     # requested aliases. Reserve all mapped requests before attempting I/O
     # on their remote sources, including sources that may have disappeared.
     try:
-        transfers, errors = plan_result_downloads(record.files.mapping, missing, versions)
+        mapping = record.files.mapping
+        if mapping is None:
+            raise ValueError("Remote file access requires a committed file mapping")
+        mapping.check_local_root()
+        transfers, errors = plan_result_downloads(mapping, missing, versions.get, existing=existing)
     except (OSError, SubprocessError) as exc:
-        transfers, errors = {}, dict.fromkeys(missing, exc)
-    updates = {path: ("failed", str(error))
+        if directories:
+            raise
+        transfers, errors = {}, dict.fromkeys((*missing, *existing), exc)
+    for path in directories:
+        Path(path).relative_to(record.files.mapping.local_root)
+    updates = {path: {"availability": ("failed", str(error))}
                for path, error in errors.items() if path in result_paths}
 
     def mark(path, state, message=None, *, version=None):
         if path in result_paths:
-            updates[path] = state, message
+            updates[path] = {"availability": (state, message)}
 
-    from contextlib import nullcontext
-    scope = (reserve(record, transfers.keys(), (remote for remote, _, _ in transfers.values()))
-             if transfers else nullcontext())
-    with scope:
+    reservation = FileReservation(
+        local=(frozenset(FileReference(path) for path, (remote, _, _) in transfers.items() if remote is None),
+               frozenset(FileReference(path) for path, (remote, _, _) in transfers.items() if remote is not None) |
+               frozenset(FileReference(path, directory=True) for path in directories)),
+        target=(frozenset(FileReference(remote) for remote, _, _ in transfers.values() if remote is not None), frozenset()),
+        namespace=filesystem_namespace(record),
+    )
+    with reserve(reservation, owner=record.store):
         try:
+            # Restore only recorded literal directories; never walk the target.
+            for path in directories:
+                try:
+                    ensure_directories((path,), root=record.files.mapping.local_root)
+                except (OSError, ValueError) as exc:
+                    mark(path, "failed", str(exc))
+                else:
+                    mark(path, "available")
             if transfers:
                 download_result_files(
                     record.execution.target, transfers,
                     source_directory=record.files.mapping.remote_root,
                     destination_directory=Path(record.files.mapping.local_root),
-                    overwrite=False, best_effort=True, mark=mark,
+                    overwrite=False, best_effort=True, digest=False, mark=mark,
                 )
         finally:
             # Commit confirmed publications before releasing file ownership,

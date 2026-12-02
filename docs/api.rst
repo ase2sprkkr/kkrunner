@@ -56,13 +56,9 @@ File declarations and materialized membership
 
    FileEntry
    FileMapping
-   FilePlan
-   InputFiles
-   OutputDeclarations
    OutputFiles
    FileManifest
    FileSyncPolicy
-   FileAvailabilityState
    FileFingerprint
    FileState
    FileVersion
@@ -92,10 +88,10 @@ Backends and their execution contracts
    ObservationUnavailable
    UnsupportedCapability
 
-Clients and targets
--------------------
+File access and targets
+-----------------------
 
-.. currentmodule:: kkrunner.client
+.. currentmodule:: kkrunner.client.file_access
 
 .. autosummary::
    :toctree: _generated

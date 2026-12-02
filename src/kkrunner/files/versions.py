@@ -35,13 +35,36 @@ def directory_state(path) -> FileState:
     return FileState.CURRENT if stat_module.S_ISDIR(mode) else FileState.OVERWRITTEN
 
 
+def current_input_file(files):
+    """Return the original primary input only while its captured identity is current."""
+    if files.input_declarations is not None or (primary := files.input) is None:
+        return None
+    path = primary.local_path
+    if primary.kind == "directory":
+        current = directory_state(path) is FileState.CURRENT and all(
+            directory_state(entry.local_path) is FileState.CURRENT
+            if entry.kind == "directory" else
+            entry.version is not None and entry.version.is_current(entry.local_path)
+            for entry in files.input_members
+            if entry.local_path is not None
+            and (entry.local_path != path or entry.kind != "directory")
+            and (entry.availability_state == "available" or entry.version is not None)
+            and Path(entry.local_path).is_relative_to(path)
+        )
+    else:
+        version = next((entry.version for entry in files.input_members
+                        if entry.local_path == path and entry.version is not None), None)
+        current = version is not None and version.is_current(path)
+    return path if current else None
+
+
 class FileVersionCaptureError(OSError):
     """A stable content identity could not be captured for an existing file."""
 
 
 @dataclass(frozen=True, eq=False)
 class FileVersion:
-    """A path together with cheap metadata and authoritative content identity.
+    """Cheap metadata and authoritative content identity, independent of pathname.
 
     ``fingerprint`` is a cheap filesystem snapshot used only as a fast path.
     For regular files captured with the default settings, ``digest`` is the
@@ -50,14 +73,8 @@ class FileVersion:
     stale.
     """
 
-    path: Path
     fingerprint: FileFingerprint | None
     digest: str | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "path", Path(normalized_local_path(self.path)))
-        if self.fingerprint is not None and not isinstance(self.fingerprint, FileFingerprint):
-            raise TypeError("FileVersion.fingerprint must be a FileFingerprint or None")
 
     @classmethod
     def from_dict(cls, data):
@@ -75,46 +92,64 @@ class FileVersion:
         cls,
         path: str | Path,
         *,
+        previous: FileVersion | None = None,
         digest: bool = True,
         require_digest: bool = False,
+        expected: FileVersion | None = None,
     ) -> "FileVersion":
-        """Capture *path*, optionally requiring a stable content digest.
+        """Capture live identity, optionally requiring existing evidence.
 
-        A digest is never associated with metadata observed before or after a
-        concurrent rewrite. Strict callers such as persistent-history capture
-        retry once on unstable observations, but fail on I/O errors or
-        nonregular filesystem objects.
+        Previous is a reuse hint; expected is a binding constraint. Only an
+        unbound strict capture retries unstable content. A metadata observation
+        can be enriched with a digest without losing its original identity.
         """
         if require_digest and not digest:
             raise ValueError("require_digest requires digest=True")
-        return cls._capture(Path(normalized_local_path(path)),
-                            digest=digest, require_digest=require_digest)
-
-    @classmethod
-    def _capture(cls, resolved, *, digest=True, require_digest=False, previous=None):
-        fingerprint = None
+        if expected is not None:
+            if previous is not None:
+                raise ValueError("Capture accepts previous or expected, not both")
+            previous = expected
+            digest = digest or expected.digest is not None
+        strict = require_digest or expected is not None
+        resolved = Path(normalized_local_path(path))
+        fingerprint = (expected.fingerprint if expected is not None
+                       and expected.digest is None and digest else None)
         try:
-            fingerprint = file_fingerprint(resolved)
+            if fingerprint is None:
+                fingerprint = file_fingerprint(resolved)
+            content_digest = None
+            if expected is not None and expected.digest is None and expected.fingerprint is None:
+                raise FileVersionCaptureError(f"No observed identity for {path}")
             if not stat_module.S_ISREG(fingerprint.mode):
-                if require_digest:
+                if strict:
                     raise FileVersionCaptureError(f"Expected file at {resolved}")
-            elif (previous is not None and fingerprint == previous.fingerprint
-                    and (not require_digest or previous.digest is not None)):
+            elif expected is not None and expected.fingerprint is not None and (
+                    fingerprint.size != expected.fingerprint.size
+                    or expected.digest is None and fingerprint != expected.fingerprint):
+                raise FileVersionCaptureError(f"File identity changed before capture: {resolved}")
+            elif (digest and previous is not None and fingerprint == previous.fingerprint
+                    and (not strict or previous.digest is not None)):
                 return previous
             elif digest:
-                for _ in range(_STABLE_CAPTURE_ATTEMPTS if require_digest else 1):
+                for _ in range(_STABLE_CAPTURE_ATTEMPTS if require_digest and expected is None else 1):
                     after, content_digest = observe_file_contents(resolved, fingerprint)
                     if content_digest is not None:
-                        return cls(path=resolved, fingerprint=fingerprint, digest=content_digest)
+                        break
+                    if expected is not None:
+                        raise FileVersionCaptureError(f"File identity changed before capture: {resolved}")
                     fingerprint = FileFingerprint(*after)
                     if not stat_module.S_ISREG(fingerprint.mode):
                         break
-                if require_digest:
+                if strict and content_digest is None:
                     raise FileVersionCaptureError(f"Cannot capture stable contents of {resolved}")
+            current = cls(fingerprint, content_digest)
+            if expected is not None and not expected.matches(current):
+                raise FileVersionCaptureError(f"File identity changed before capture: {resolved}")
+            return current
         except OSError:
-            if require_digest:
+            if strict:
                 raise
-        return cls(path=resolved, fingerprint=fingerprint)
+            return cls(fingerprint)
 
     @property
     def available(self) -> bool:
@@ -123,47 +158,37 @@ class FileVersion:
             self.fingerprint is None or stat_module.S_ISREG(self.fingerprint.mode)
         )
 
+    def matches(self, observed: FileVersion) -> bool:
+        """Whether observed evidence satisfies this identity, without I/O."""
+        if self.digest is not None:
+            return self.digest == observed.digest
+        return self.fingerprint is not None and self.fingerprint == observed.fingerprint
+
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, FileVersion):
             return NotImplemented
-        if self.path != other.path:
-            return False
         if self.digest is not None or other.digest is not None:
             return self.digest == other.digest
         return self.fingerprint == other.fingerprint
 
     def __hash__(self) -> int:
         identity = self.digest if self.digest is not None else self.fingerprint
-        return hash((self.path, identity))
+        return hash(identity)
 
-    def current(self, *, require_digest=False) -> "FileVersion":
-        """Return the current disk version, reusing an unchanged file fingerprint."""
-        return type(self)._capture(self.path, previous=self,
-                                   require_digest=require_digest)
+    def is_current(self, path: str | Path) -> bool:
+        return self.state(path) is FileState.CURRENT
 
-    def is_current(self) -> bool:
-        return self.state() is FileState.CURRENT
-
-    def state(self) -> FileState:
-        """Return the current relationship to the captured version."""
+    def state(self, path: str | Path) -> FileState:
+        """Return the current relationship of a path to the captured version."""
         try:
-            before = file_fingerprint(self.path)
-            if not stat_module.S_ISREG(before.mode):
-                return FileState.OVERWRITTEN
-            if self.fingerprint is not None:
-                if before == self.fingerprint:
-                    return FileState.CURRENT
-                if before.size != self.fingerprint.size:
-                    return FileState.OVERWRITTEN
-            if self.digest is None:
-                return FileState.OVERWRITTEN
-
-            _, digest = observe_file_contents(self.path, before)
+            self.capture(path, expected=self, digest=self.digest is not None)
         except FileNotFoundError:
             return FileState.MISSING
+        except FileVersionCaptureError:
+            return FileState.OVERWRITTEN
         except OSError:
             return FileState.UNAVAILABLE
-        return FileState.CURRENT if digest == self.digest else FileState.OVERWRITTEN
+        return FileState.CURRENT
 
 
 __all__ = [

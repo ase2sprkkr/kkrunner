@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import signal
@@ -9,15 +10,16 @@ import socket
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from uuid import uuid4
 
 from kkrunner.backends.implementations.supervised.streams import SupervisorStreams, _CHUNK
-from kkrunner.backends.implementations.supervised.mailbox import publish_state, publish_submission
+from kkrunner.backends.implementations.supervised.mailbox import publish_state, receipt_id_for_submission
 from kkrunner.remote.handles import encode_handle
 from kkrunner.support.process_identity import ProcessIdentity
 from kkrunner.execution import FailurePhase, RunState
 from kkrunner.backends.support.messages import status_reply
-from kkrunner.backends.support.process import collect_piped_process, start_piped_process, stop_process_group
+from kkrunner.backends.support.process import collect_piped_process, start_piped_process
 
 _SPEC_ENV = "KKRunner_REMOTE_PROCESS_SPEC"
 _LAUNCH_FAILURE_RETURN_CODE = 127
@@ -52,60 +54,76 @@ async def _run(spec, remote_id):
         elif not detached:
             raise ValueError("Attached supervisor requires an initial observer")
         await streams.start(spec["socket_path"])
-        running = status_reply(RunState.RUNNING)
-        publish_state(receipt_id, running)
         if initial_socket is not None:
             await streams.attach_initial(
                 initial_socket, owner=not detached, output=spec.get("initial_output", True),
             )
             initial_socket = None  # The asyncio stream now owns the socket.
-        try:
-            _send_submission(response, running, remote_id)
-        except (BrokenPipeError, ConnectionResetError):
-            if not detached:
-                raise
-            # A detached calculation does not depend on the launcher
-            # receiving its acknowledgement.
         if streams.stop_requested.done():
             outcome = status_reply(RunState.CANCELLED, -signal.SIGTERM)
             return outcome["return_code"]
-        stdin = subprocess.DEVNULL
-        if spec.get("stdin"):
-            stdin = open(spec["stdin"], "rb")
-        try:
+        def native_exit(facts):
+            nonlocal outcome
+            outcome = facts
+            try:
+                publish_state(receipt_id, dict(facts, output_pending=True), remote_id)
+            except OSError:
+                # The final receipt can still confirm this exit. A failed
+                # intermediate publication must not interrupt pipe drainage.
+                pass
+
+        with ExitStack() as launch_resources:
+            stdin = subprocess.DEVNULL
+            if spec.get("stdin"):
+                stdin = open(spec["stdin"], "rb")
+
+                def close_input():
+                    nonlocal file_error
+                    try:
+                        stdin.close()
+                    except OSError as exc:
+                        file_error = f"Failed to close process input: {exc}"
+
+                launch_resources.callback(close_input)
+
+            def accept():
+                launch_resources.close()
+                running = status_reply(RunState.RUNNING)
+                try:
+                    publish_state(receipt_id, running, remote_id)
+                except OSError:
+                    # The prelaunch receipt still identifies the accepted job.
+                    # A temporary publication failure is not a producer failure.
+                    logging.getLogger(__name__).warning("Unable to publish running supervisor state", exc_info=True)
+                try:
+                    _send_submission(response, running, remote_id)
+                except OSError:
+                    # The initial socket alone owns attached lifetime.
+                    logging.getLogger(__name__).warning("Unable to deliver supervisor acceptance", exc_info=True)
+
             process, exited = await start_piped_process(
                 spec["argv"], cwd=spec["directory"], stdin=stdin,
                 merge_stderr="err" not in streams.channels, limit=_CHUNK,
             )
-        finally:
-            # The child has its own stdin descriptor after spawn. The
-            # supervisor no longer needs its copy, even on launch failure.
-            if stdin != subprocess.DEVNULL:
-                try:
-                    stdin.close()
-                except OSError as exc:
-                    file_error = f"Failed to close process input: {exc}"
-                except Exception:
-                    if process is not None and process.returncode is None:
-                        await stop_process_group(process.pid, exited)
-                    raise
-        def report_output_error(exc):
-            nonlocal file_error
-            file_error = f"Failed to write process output: {exc}"
-
-        def native_exit(facts):
-            publish_state(receipt_id, dict(facts, output_pending=True))
-
-        outcome = await collect_piped_process(
-            process, exited, streams.stop_requested, streams.publish,
-            on_exit=native_exit, on_output_error=report_output_error, chunk_size=_CHUNK,
-        )
+            outcome = await collect_piped_process(
+                process, exited, streams.stop_requested, streams.publish,
+                on_started=accept, on_exit=native_exit, chunk_size=_CHUNK,
+            )
+        file_error = outcome.get("file_error", file_error)
     except Exception as exc:
-        outcome = status_reply(
-            RunState.FAILED, process.returncode if process is not None else _LAUNCH_FAILURE_RETURN_CODE,
-            failure_phase=FailurePhase.LAUNCH if process is None else FailurePhase.EXECUTION,
-            error=_exception_message(exc),
-        )
+        if outcome is None:
+            outcome = status_reply(
+                RunState.FAILED, process.returncode if process is not None else _LAUNCH_FAILURE_RETURN_CODE,
+                failure_phase=FailurePhase.LAUNCH if process is None else FailurePhase.EXECUTION,
+                error=_exception_message(exc),
+            )
+        elif file_error is None:
+            file_error = _exception_message(exc)
+    except BaseException:
+        # Interruption leaves any already published native exit pending.
+        # It does not confirm that all producer output has been settled.
+        outcome = None
+        raise
     finally:
         if initial_socket is not None:
             initial_socket.close()
@@ -120,7 +138,7 @@ async def _run(spec, remote_id):
             if outcome is not None:
                 if file_error is not None:
                     outcome["file_error"] = file_error
-                publish_state(receipt_id, outcome)
+                publish_state(receipt_id, outcome, remote_id)
         except OSError as exc:
             # No durable terminal receipt exists. The client must preserve its
             # active run and retry recovery, never commit FINISHED from a socket.
@@ -134,8 +152,8 @@ async def _run(spec, remote_id):
                         _send_submission(response, outcome, remote_id)
                     else:
                         response.close()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except OSError:
+                logging.getLogger(__name__).warning("Unable to deliver final supervisor acceptance", exc_info=True)
             finally:
                 await streams.finish(outcome)
     return return_code if return_code is not None else _LAUNCH_FAILURE_RETURN_CODE
@@ -155,15 +173,15 @@ def main():
                 raise RuntimeError("Unable to verify the started remote process identity")
             socket_dir = tempfile.mkdtemp(prefix="kkrunner-follow-")
             spec["socket_path"] = os.path.join(socket_dir, "socket")
-            spec["receipt_id"] = uuid4().hex
-            remote_id = encode_handle({
-                "kind": "kkrunner",
+            key = spec["submission_key"]
+            spec["receipt_id"] = uuid4().hex if key is None else receipt_id_for_submission(key)
+            remote_id = encode_handle("kkrunner", {
                 "identity": identity.to_dict(),
                 "receipt_id": spec["receipt_id"],
                 "socket_path": spec["socket_path"],
             })
-            if spec["submission_key"] is not None:
-                publish_submission(spec["submission_key"], remote_id)
+            # Identity and initial state are committed before any producer starts.
+            publish_state(spec["receipt_id"], status_reply(RunState.QUEUED), remote_id)
         except BaseException as exc:
             # No producer could have started.
             if isinstance(exc, Exception):

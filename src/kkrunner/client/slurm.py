@@ -8,17 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import os
-from functools import partial
+from contextlib import contextmanager
 from subprocess import SubprocessError
 from time import monotonic
 
-from kkrunner.backends.contracts import decode_job_status
-from kkrunner.backends.implementations.slurm.backend import SlurmBackend
-from kkrunner.backends.support.messages import status_reply
-from kkrunner.client.backend_execution import _unavailable_status_reply, _validate_status_replies
-from kkrunner.execution import RunState
-from kkrunner.remote.handles import decode_handle
-from kkrunner.support.growing_file_tail import controlled_named_files
+from kkrunner.backends.contracts import decode_status_batch
+from kkrunner.client.output import decode_delivery
+from kkrunner.backends.implementations.slurm.backend import SlurmBackend, decode_slurm_handle
+from kkrunner.backends.support.messages import status_query_error
+from kkrunner.execution import ExecutionStatus, RunState
+from kkrunner.support.growing_file_tail import observe_named_files
 from kkrunner.targets.contracts import Operation
 
 
@@ -77,12 +76,10 @@ class _Waiters:
                     try:
                         replies = await self.target.call_async(Operation.for_backend(SlurmBackend, "status"), ids)
                     except (OSError, SubprocessError) as exc:
-                        reply = _unavailable_status_reply(exc)
-                        replies = dict.fromkeys(ids, reply)
-                        observed = dict.fromkeys(ids, decode_job_status(reply))
+                        observed = dict.fromkeys(ids, ExecutionStatus(RunState.UNKNOWN, message=status_query_error(exc)))
                     else:
-                        replies = dict(zip(ids, _validate_status_replies(ids, replies)))
-                        observed = {key: decode_job_status(reply) for key, reply in replies.items()}
+                        observed = dict(zip(ids, decode_status_batch(ids, replies)))
+                        del replies
                 except Exception as exc:
                     # Invalid replies fail the whole observation; transport
                     # errors have already become UNKNOWN in the shared query.
@@ -108,22 +105,20 @@ class _Waiters:
                     if unknown is None or state.is_terminal or unknown >= 2:
                         self.pending.pop(future)
                         if not future.done():
-                            future.set_result(observed[identity] if unknown is None else replies[identity])
+                            future.set_result(observed[identity])
                     else:
                         self.pending[future] = (identity, unknown, recent)
                 observed = {identity: observed[identity] for identity, _, _ in self.pending.values()
                             if identity in observed}
-                del replies
         except BaseException as exc:
             # A failing polling task must not stop the shared event loop.
             stopped = isinstance(exc, asyncio.CancelledError)
             if stopped:
-                reply = status_reply(RunState.UNKNOWN, error="Slurm observation worker stopped")
-                status = decode_job_status(reply)
-            for future, (_, unknown, _) in self.pending.items():
+                status = ExecutionStatus(RunState.UNKNOWN, message="Slurm observation worker stopped")
+            for future in self.pending:
                 if not future.done():
                     if stopped:
-                        future.set_result(status if unknown is None else reply)
+                        future.set_result(status)
                     else:
                         future.set_exception(exc)
             if stopped:
@@ -133,12 +128,14 @@ class _Waiters:
             self.pending.clear()
 
 
-async def _observe_slurm(target, identities, unknown, recent_output=None):
+@contextmanager
+def _observe_slurm(target, identities, unknown, recent_output=None):
     if not identities:
-        return []
+        yield ()
+        return
     # Reject corrupt identities before joining a batch of unrelated jobs.
     for identity in identities:
-        decode_handle(identity, expected_kind="slurm")
+        decode_slurm_handle(identity)
     loop = asyncio.get_running_loop()
     futures = [loop.create_future() for _ in identities]
     group = _groups.get(target)
@@ -157,41 +154,50 @@ async def _observe_slurm(target, identities, unknown, recent_output=None):
                          for future, identity in zip(futures, identities))
     group.idle.set()
     try:
-        return await asyncio.gather(*futures)
+        yield futures
     finally:
         for future in futures:
             group.pending.pop(future, None)
+            future.cancel()
         if not group.pending:
             group.idle.set()
 
 
 async def status_slurm(target, identities):
     """Request decoded native facts, joining an outstanding poll where possible."""
-    return await _observe_slurm(target, identities, None)
-
-
-async def wait_slurm(target, identity, *, recent_output=None):
-    facts, = await _observe_slurm(target, [identity], 0, recent_output)
-    return facts
+    with _observe_slurm(target, identities, None) as futures:
+        return await asyncio.gather(*futures)
 
 
 async def follow_slurm(target, identity, on_output, *, subscription=None, **options):
     """Keep native scheduler coordination separate from optional file delivery."""
-    if not (options.get("stdout_path") or options.get("stderr_path")):
-        return await wait_slurm(target, identity)
-    # Named output must not be opened before validating the job identity.
-    decode_handle(identity, expected_kind="slurm")
     last_output = float("-inf")
 
-    def receive(data, kind):
+    def receive(data, kind, offset=None):
         nonlocal last_output
         if data:
             last_output = monotonic()
-        on_output(data, kind)
+        on_output(data, kind, offset)
 
-    return await target.follow(
-        Operation.standalone(controlled_named_files), None, receive, subscription=subscription,
-        completion=partial(wait_slurm, target, identity,
-                           recent_output=lambda: monotonic() - last_output < _POLL_INTERVAL),
-        **options,
-    )
+    with _observe_slurm(target, [identity], 0,
+                        lambda: monotonic() - last_output < _POLL_INTERVAL) as (native,):
+        delivery = {}
+        try:
+            if options.get("stdout_path") or options.get("stderr_path"):
+                try:
+                    _, delivery = await target.follow(
+                        Operation.standalone(observe_named_files), False, receive,
+                        subscription=subscription, completion=native, decode=decode_delivery, **options,
+                    )
+                except Exception as exc:
+                    # Output observation is optional; the scheduler still owns completion.
+                    delivery = {"output_error": str(exc) or type(exc).__name__}
+            status = await native
+        except asyncio.CancelledError as exc:
+            if native.cancelled() or not native.done() or native.exception() is not None:
+                raise
+            status = native.result()
+            if not status.state.is_terminal:
+                raise
+            delivery = {"output_error": str(exc) or "Output observation interrupted"}
+        return status, delivery

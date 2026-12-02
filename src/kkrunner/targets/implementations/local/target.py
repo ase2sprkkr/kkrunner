@@ -24,36 +24,32 @@ class LocalTarget(Target):
         if self.kind != "local":
             raise ValueError("LocalTarget.kind must be 'local'")
 
-    async def open_call(self, operation, argument, on_output, *, local_io=None,
-                        submitting=True, observe_only=False, output=True, **options):
-        from ...calls import Call, OutputSink
+    async def open_call(self, operation, argument, on_output, *,
+                        submitting=True, output=True, decode=None, **options):
+        from ...calls import Call
+        from kkrunner.remote.stream import FrameDecoder
 
-        function = operation.resolve()
+        function = operation.function
         control = asyncio.StreamReader()
-        files, stdin = (None, None) if local_io is None else local_io
 
-        async def invoke(started):
-            io = {} if files is None else {"files": files, "stdin": stdin}
-            if submitting:
-                io["started"] = started
+        async def invoke(emit):
+            if operation.framed:
+                decoder = FrameDecoder(emit)
+                await function(argument, write=decoder.write, control=control, output=output, **options)
+                decoder.finish()
             else:
-                io.update(options, output=output)
-            if not output:
-                io["output"] = False
-            return await function(
-                argument, stdout=OutputSink(on_output, "out"),
-                stderr=OutputSink(on_output, "err"), control=control, **io,
-            )
+                await function(argument, emit=emit, control=control, output=output, **options)
 
         async def send(command):
             control.feed_data(command + b"\n")
 
-        return Call(invoke, send, observe_only=observe_only, output=output, submitting=submitting)
+        return Call(invoke, send, on_output=on_output,
+                    output=output, submitting=submitting, decode=decode)
 
     def call(self, operation: Operation, *args, rpc_timeout=None, **kwargs):
         if rpc_timeout is not None:
             raise NotImplementedError("A local Python call cannot be interrupted by a transport timeout")
-        return invoke_sync(operation.resolve(), *args, **kwargs)
+        return invoke_sync(operation.function, *args, **kwargs)
 
     async def call_async(self, operation: Operation, *args, **kwargs):
         return await asyncio.to_thread(self.call, operation, *args, **kwargs)

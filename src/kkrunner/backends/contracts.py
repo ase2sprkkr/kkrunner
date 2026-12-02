@@ -7,11 +7,12 @@ operation, because the caller may have lost the submit reply and job identity.
 
 from __future__ import annotations
 
+import warnings
 from typing import (
-    Awaitable, ClassVar, Optional, Protocol,
+    ClassVar, Protocol,
 )
 
-from kkrunner.execution import ExecutionStatus, FailurePhase, RunState
+from kkrunner.execution import ExecutionStatus, FailurePhase, MpiNotFoundWarning, RunState
 
 
 class SubmissionNotStarted(RuntimeError):
@@ -28,9 +29,14 @@ def decode_job_status(reply):
     """Decode the shared JSON status reply at a backend invocation boundary."""
     if not isinstance(reply, dict) or "state" not in reply:
         raise ValueError("Invalid backend status reply")
+    for name, kind in (("return_code", int), ("output_pending", bool), ("error", str), ("file_error", str)):
+        value = reply.get(name)
+        if value is not None and type(value) is not kind:
+            raise TypeError(f"Backend status {name} must be {kind.__name__} or None")
+    phase = reply.get("failure_phase")
     status = ExecutionStatus(
-        reply["state"], return_code=reply.get("return_code"),
-        failure_phase=reply.get("failure_phase"), message=reply.get("error"),
+        RunState(reply["state"]), return_code=reply.get("return_code"),
+        failure_phase=None if phase is None else FailurePhase(phase), message=reply.get("error"),
         output_pending=reply.get("output_pending", False), file_error=reply.get("file_error"),
     )
     if status.state == RunState.SUBMITTING:
@@ -39,6 +45,13 @@ def decode_job_status(reply):
                                     FailurePhase.EXECUTION, FailurePhase.OUTPUT):
         raise ValueError("Backend reply contains a client failure phase")
     return status
+
+
+def decode_status_batch(identities, replies):
+    """Validate and decode a native status reply for each requested identity."""
+    if not isinstance(replies, (list, tuple)) or len(replies) != len(identities):
+        raise ValueError("Backend status batch cardinality mismatch")
+    return tuple(map(decode_job_status, replies))
 
 
 class UnsupportedCapability(NotImplementedError):
@@ -54,18 +67,38 @@ class ObservationUnavailable(OSError):
         self.backend_id = backend_id
 
 
-class ByteSink(Protocol):
-    """Borrowed binary output; write/flush complete before returning."""
+def decode_reply(facts):
+    """Decode native observation facts, excluding submission-only metadata."""
+    return decode_job_status(facts), {key: facts[key] for key in ("output_drained", "output_error")
+                                      if key in facts}
 
-    def write(self, data: bytes, /) -> Optional[int]: ...
-    def flush(self) -> None: ...
 
-
-class AsyncByteSink(Protocol):
-    """Borrowed binary output whose write awaits available capacity."""
-
-    def write(self, data: bytes, /) -> Awaitable[Optional[int]]: ...
-    def flush(self) -> None: ...
+def confirm_submission(facts, status=None):
+    """Classify acceptance on its owner; reuse an already decoded final status."""
+    if not isinstance(facts, dict):
+        raise ObservationUnavailable("Invalid backend submission reply")
+    token = facts.get("remote_id")
+    if token is not None and (not isinstance(token, str) or not token):
+        raise ObservationUnavailable("Backend returned an invalid execution identity")
+    if status is None:
+        try:
+            status = decode_job_status(facts)
+        except (TypeError, ValueError) as exc:
+            if token:
+                raise ObservationUnavailable(str(exc), backend_id=token) from exc
+            raise
+    if token:
+        if facts.get("mpi_warning") is not None:
+            try:
+                warnings.warn(facts["mpi_warning"], MpiNotFoundWarning, stacklevel=2)
+            except Exception as exc:
+                raise ObservationUnavailable(str(exc), backend_id=token) from exc
+        return token, status
+    if status.state == RunState.FAILED and status.failure_phase in (
+        FailurePhase.LAUNCH, FailurePhase.SUBMISSION,
+    ):
+        raise SubmissionNotStarted(status.message or "Backend rejected submission", status=status)
+    raise ObservationUnavailable("Backend returned no execution identity")
 
 
 class ControlReader(Protocol):
@@ -75,15 +108,29 @@ class ControlReader(Protocol):
 class Backend:
     """Static native operation namespace and common option validation.
 
-    Session-bound backends implement asynchronous ``stream(request, **options)``
-    for native execution. Durable backends implement submit, status and cancel,
+    Backends with a live submission operation implement asynchronous
+    ``stream(request, **options)``. Backends supporting standalone submission
+    implement synchronous ``submit(request)``; a live caller prefers stream
+    when present. Only stream_accepts_cancel backends handle explicit
+    cancellation on the submitting invocation; other cancellations use the
+    native identity. This is independent of lifetime on observer loss.
+    Only accepts_local_io backends borrow the caller's native file handles.
+    A terminal stream reply may set output_drained=True to rule out
+    additional named replay for this invocation. This is not a guarantee
+    that every byte reached a listener: live-only pipes may have skipped
+    bytes while unsubscribed. A delivery error is independent of native
+    execution and is reported as output_error.
+    Durable backends implement status and cancel,
     with recover where supported. Slurm's client-side scheduler wait uses a
     standalone output observation instead of a native follow operation.
     Receipt-owning backends expose acknowledgement operations.
     All supported backends implement status(refs) with replies in input order.
     Short operations are synchronous and exchange JSON-compatible values.
-    ``follow(ref, stdout, stderr, **options)`` is asynchronous and borrows its
-    sinks; cancelling it releases observation without cancelling execution.
+    Live operations emit application messages via emit(kind, data, offset=...)
+    and borrow a control reader. Operations providing an existing wire stream
+    declare @framed_operation and instead borrow write(bytes). Both emit
+    acceptance (for stream) and the final reply; neither returns native facts.
+    Cancelling a follow releases observation without cancelling execution.
     recover(key, request, submitted_at=...) returns a receipt, None when
     indeterminate, or raises NotImplementedError when recovery is unsupported.
     It never resubmits.
@@ -92,7 +139,8 @@ class Backend:
     """
 
     name: ClassVar[str] = ""
-    independent_outcome = False
+    stream_accepts_cancel = False
+    accepts_local_io = False
     flexible_detachment = False
     default_detached = False
 
@@ -119,7 +167,8 @@ class Backend:
 
 
 __all__ = [
-    "Backend", "ByteSink", "AsyncByteSink", "ControlReader",
+    "Backend", "ControlReader",
     "ObservationUnavailable",
     "UnsupportedCapability", "SubmissionNotStarted", "decode_job_status",
+    "decode_status_batch", "confirm_submission",
 ]

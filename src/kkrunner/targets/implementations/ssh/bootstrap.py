@@ -10,8 +10,8 @@ from kkrunner.targets.contracts import invoke_sync
 
 @portable
 @depends_on(invoke_sync)
-def _json_reply(raw, function=None, *, namespace=None):
-    """Invoke one synchronous JSON operation, optionally installing pooled definitions."""
+def _json_reply(raw, *, namespace):
+    """Install missing definitions and invoke one synchronous session request."""
     import json
     import sys
     from contextlib import redirect_stdout
@@ -19,12 +19,9 @@ def _json_reply(raw, function=None, *, namespace=None):
     payload = json.loads(raw)
     with redirect_stdout(sys.stderr):
         # A partial installation invalidates the interpreter, not the operation.
-        if namespace is not None:
-            for name, source in payload["definitions"]:
-                if not name.startswith("_kkrunner_"):
-                    raise ValueError("Invalid portable function identity")
-                exec(source, namespace, namespace)
-            function = namespace[payload["function"]]
+        for source in payload["definitions"]:
+            exec(source, namespace, namespace)
+        function = namespace[payload["function"]]
         try:
             result = invoke_sync(function, *payload["args"], **payload["kwargs"])
             return json.dumps({"version": 1, "result": result}, allow_nan=False, separators=(",", ":"))
@@ -35,15 +32,6 @@ def _json_reply(raw, function=None, *, namespace=None):
                 "errno": getattr(exc, "errno", None),
             }
             return json.dumps({"version": 1, "error": error}, separators=(",", ":"))
-
-
-@portable
-@depends_on(_json_reply)
-def _json_call(function):
-    """Target bootstrap for a completed JSON call; stdout is protocol-only."""
-    import sys
-
-    sys.stdout.write(_json_reply(sys.stdin.buffer.read(), function))
 
 
 @portable
@@ -71,81 +59,51 @@ def _stream_call(function, direction):
 
 
 @portable
-def _framed_call(function, protocol_factory, submitting):
-    """Portable invocation carrying accepted identity, output and backend status."""
+def _async_call(function):
+    """Run an asynchronous operation with a transparent duplex byte channel."""
     import asyncio
     import json
     import os
     import sys
-
-    payload = json.loads(sys.argv[1])
-    protocol = protocol_factory()
+    from contextlib import suppress
 
     async def run():
-        descriptor = sys.stdout.fileno()
-        blocking = os.get_blocking(descriptor)
-        os.set_blocking(descriptor, False)
-        lock = asyncio.Lock()
         loop = asyncio.get_running_loop()
-
-        async def write(data):
-            async with lock:
-                remaining = memoryview(data)
-                while remaining:
-                    try:
-                        count = os.write(descriptor, remaining)
-                    except BlockingIOError:
-                        ready = loop.create_future()
-
-                        def writable():
-                            loop.remove_writer(descriptor)
-                            if not ready.done():
-                                ready.set_result(None)
-
-                        loop.add_writer(descriptor, writable)
-                        try:
-                            await ready
-                        finally:
-                            loop.remove_writer(descriptor)
-                    else:
-                        remaining = remaining[count:]
-
-        class Sink:
-            def __init__(self, kind):
-                self.kind = kind
-
-            async def write(self, data):
-                await write(protocol.encode(self.kind, data))
-                return len(data)
-
-            def flush(self):
-                pass
-
-        async def started(facts):
-            await write(protocol.encode("started", facts))
-
-        # Both execution and observation receive the transport control channel.
         control = asyncio.StreamReader()
-        pipe = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
-        try:
-            transport, _ = await loop.connect_read_pipe(
-                lambda: asyncio.StreamReaderProtocol(control), pipe,
+        lock = asyncio.Lock()
+        blocking = os.get_blocking(sys.stdout.fileno())
+        with os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0) as source, \
+             os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0) as sink:
+            reader, _ = await loop.connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(control), source,
             )
-        except BaseException:
-            pipe.close()
-            os.set_blocking(descriptor, blocking)
-            raise
+            try:
+                transport, protocol = await loop.connect_write_pipe(
+                    lambda: asyncio.StreamReaderProtocol(None), sink,
+                )
+                writer = asyncio.StreamWriter(transport, protocol, None, loop)
+                # Each completed write must have left the userspace buffer.
+                transport.set_write_buffer_limits(high=0)
 
-        try:
-            await write(protocol.magic)
-            options = dict(payload["kwargs"], stdout=Sink("out"), stderr=Sink("err"), control=control)
-            if submitting:
-                options["started"] = started
-            facts = await function(*payload["args"], **options)
-            await write(protocol.encode("terminal", facts))
-        finally:
-            transport.close()
-            os.set_blocking(descriptor, blocking)
+                async def write(data):
+                    async with lock:
+                        writer.write(data)
+                        await writer.drain()
+
+                try:
+                    size = int.from_bytes(await control.readexactly(8), "big")
+                    payload = json.loads(await control.readexactly(size))
+                    await function(*payload["args"], write=write, control=control, **payload["kwargs"])
+                finally:
+                    # On cancellation discard a partial pending write rather
+                    # than waiting for a peer which has stopped reading.
+                    if not writer.is_closing():
+                        transport.abort()
+                    # A write error already belongs to the producer.
+                    with suppress(OSError):
+                        await writer.wait_closed()
+            finally:
+                reader.close()
+                os.set_blocking(sys.stdout.fileno(), blocking)
 
     asyncio.run(run())
-

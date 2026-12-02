@@ -2,7 +2,6 @@
 
 from tests._helpers import execution_configuration, configured_run
 
-from kkrunner import FilePlan
 import os
 import subprocess
 import time
@@ -13,7 +12,7 @@ import pytest
 from kkrunner import ExecutionSpec, RunState, RunStore
 
 from kkrunner.files import FileMapping
-from kkrunner.client import SshTarget
+from kkrunner.targets import SshTarget
 from kkrunner.backends import SupervisedBackend
 from kkrunner.runs.manager import RunManager
 
@@ -87,7 +86,7 @@ def test_ssh_execution_detach_and_reconnect_without_application(docker_execution
                 python_command=("/opt/venv/bin/python",),
             ),
         )
-        spec = ExecutionSpec(
+        spec = ExecutionSpec.from_declarations(
             [
                 "/opt/venv/bin/python",
                 "-c",
@@ -104,12 +103,10 @@ def test_ssh_execution_detach_and_reconnect_without_application(docker_execution
                 "Path('answer.txt').write_text('42')\n"
                 "print('done')\n",
             ],
-            file_plan=FilePlan(
             directory=local,
             output_file=local / "stdout.txt",
             output_files=(local / "answer.txt",),
             mapping=FileMapping(local_root=local, remote_root="/home/tester/jobs"),
-        ),
         )
         run = configured_run(executor, spec, tracked=manager)
         first_output = Event()
@@ -142,7 +139,7 @@ def test_ssh_execution_detach_and_reconnect_without_application(docker_execution
                 check=True,
             )
         outcome = attached.wait()
-        assert outcome.return_code == 0, (attached.state, attached.failure_message, other.store.get(run.id))
+        assert outcome.return_code == 0, (attached.state, attached.record.message, other.store.get(run.id))
         assert attached.backend_id == backend_id
         assert other.store.get(run.id).state == RunState.FINISHED
         assert (local / "answer.txt").read_text() == "42"

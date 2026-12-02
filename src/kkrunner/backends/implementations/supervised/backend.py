@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import os
 import socket
@@ -19,8 +18,7 @@ from kkrunner.backends.contracts import (
 from kkrunner.backends.implementations.supervised import mailbox
 from kkrunner.backends.implementations.supervised.streams import (
     CANCEL_ACK,
-    SupervisorConnectionError,
-    follow_socket,
+    relay_observation,
 )
 from kkrunner.backends.implementations.supervised.worker import _SPEC_ENV
 from kkrunner.backends.support.messages import (
@@ -29,13 +27,28 @@ from kkrunner.backends.support.messages import (
     RecoveryReply,
     StatusReply,
     SubmissionReply,
-    normalize_request,
+    validate_request,
     status_reply,
 )
 from kkrunner.execution import FailurePhase, MpiNotFoundWarning, RunState
 from kkrunner.files.availability import prepare_target_outputs
 from kkrunner.files.streams import select_stream_paths, validate_offsets
 from kkrunner.remote.handles import decode_handle
+from kkrunner.remote.stream import message_writer
+from kkrunner.targets.contracts import framed_operation
+from kkrunner.support.process_identity import ProcessIdentity
+
+
+def decode_supervised_handle(value):
+    data = decode_handle(value, "kkrunner")
+    try:
+        data["identity"] = ProcessIdentity.from_dict(data.get("identity"))
+    except ValueError as exc:
+        raise ValueError("Invalid remote execution id") from exc
+    if not (mailbox.valid_receipt_id(data.get("receipt_id"))
+            and isinstance(data.get("socket_path"), str) and data["socket_path"]):
+        raise ValueError("Invalid remote execution id")
+    return data
 
 
 class SupervisedBackend(Backend):
@@ -43,45 +56,39 @@ class SupervisedBackend(Backend):
 
     name = "kkrunner"
     default_detached = True
-    independent_outcome = True
     flexible_detachment = True
-
-    @staticmethod
-    def acknowledge_submission(run_id: str) -> bool:
-        return mailbox.acknowledge_submission(run_id)
 
     @staticmethod
     def submit(request: ExecutionRequest) -> SubmissionReply:
         """Launch a detached calculation without an initial observer."""
-        reply, _ = _submit(request)
-        return reply
+        return _submit(request)
 
     @staticmethod
-    async def submit_and_follow(request, *, stdout, stderr, started, output=True, control=None):
+    @framed_operation
+    async def stream(request, *, write, output=True, control=None):
         """Launch with an inherited FOLLOW connection; no later attach is needed."""
+        send = await message_writer(write)
         try:
             client, supervisor = socket.socketpair()
         except OSError as exc:
-            return dict(status_reply(RunState.FAILED, failure_phase=FailurePhase.SUBMISSION,
-                                     error=str(exc)), remote_id=None)
+            await send("terminal", dict(status_reply(RunState.FAILED, failure_phase=FailurePhase.SUBMISSION,
+                                                     error=str(exc)), remote_id=None))
+            return
         with client, supervisor:
             try:
                 # The supervisor already owns a FOLLOW endpoint before the
                 # calculation can begin.
-                reply, paths = _submit(request, initial_follower=supervisor, initial_output=output)
+                reply = _submit(request, initial_follower=supervisor, initial_output=output)
             except SubmissionNotStarted as exc:
-                return dict(status_reply(RunState.FAILED, failure_phase=FailurePhase.SUBMISSION,
-                                         error=str(exc)), remote_id=None)
-            notification = started(reply)
-            if inspect.isawaitable(notification):
-                await notification
+                await send("terminal", dict(status_reply(RunState.FAILED, failure_phase=FailurePhase.SUBMISSION,
+                                                         error=str(exc)), remote_id=None))
+                return
+            await send("started", reply)
             if reply["state"] != RunState.RUNNING.value:
-                return reply
-            offsets = dict.fromkeys(paths, 0)
-            return await follow_socket(
-                None, offsets, stdout, stderr, paths=paths,
-                connection=client, output=output, control=control,
-            )
+                await send("terminal", reply)
+                return
+            await relay_observation(None, None, write, connection=client,
+                                    output=output, control=control)
 
     @staticmethod
     def status(remote_ids):
@@ -89,8 +96,8 @@ class SupervisedBackend(Backend):
 
     @staticmethod
     def cancel(remote_id: str, timeout: float = 1.0) -> StatusReply:
-        handle = decode_handle(remote_id, expected_kind="kkrunner")
-        status = _status(handle)
+        handle = decode_supervised_handle(remote_id)
+        status = _status(handle, remote_id)
         if RunState(status["state"]).is_terminal:
             # Native termination precedes output publication. There is
             # nothing left to cancel even if the receipt is not yet ready.
@@ -110,15 +117,15 @@ class SupervisedBackend(Backend):
             error = exc
         # The worker may retire during dispatch. All handled outcomes share
         # one fresh observation; do not mask failures of a live worker.
-        status = _status(handle)
+        status = _status(handle, remote_id)
         if error is not None and not RunState(status["state"]).is_terminal:
             raise error
         return status
 
     @staticmethod
     def acknowledge(remote_id: str) -> bool:
-        handle = decode_handle(remote_id, expected_kind="kkrunner")
-        facts = _status(handle)
+        handle = decode_supervised_handle(remote_id)
+        facts = _status(handle, remote_id)
         if RunState(facts["state"]).is_terminal and not facts.get("output_pending"):
             return mailbox.remove_state(handle["receipt_id"])
         return False
@@ -127,24 +134,30 @@ class SupervisedBackend(Backend):
     def recover(
         run_id: str, backend_options: dict, *, submitted_at: str | None = None,
     ) -> RecoveryReply:
-        return mailbox.recover_submission(run_id)
+        receipt_id = mailbox.receipt_id_for_submission(run_id)
+        receipt = mailbox.read_receipt(receipt_id)
+        if receipt is None:
+            return None
+        remote_id = receipt["remote_id"]
+        if decode_supervised_handle(remote_id)["receipt_id"] != receipt_id:
+            raise ValueError("Invalid remote execution id")
+        return {"remote_id": remote_id}
 
     @staticmethod
+    @framed_operation
     async def follow(
         remote_id,
-        stdout,
-        stderr,
         *,
+        write,
         stdout_offset=0,
         stderr_offset=0,
-        poll_interval=0.1,
         stdout_path=None,
         stderr_path=None,
         output=True,
         control=None,
     ):
         """Wait for a supervisor; request output only when explicitly selected."""
-        handle = decode_handle(remote_id, expected_kind="kkrunner")
+        handle = decode_supervised_handle(remote_id)
         paths = select_stream_paths(
             {"out": stdout_path, "err": stderr_path}, include_unnamed=True,
         )
@@ -154,56 +167,22 @@ class SupervisedBackend(Backend):
         path = handle["socket_path"]
 
         validate_offsets(paths, offsets)
-        requires_live_replay = any(paths[kind] is None and offset is not None
-                                   for kind, offset in offsets.items())
-        try:
-            return await follow_socket(path, offsets, stdout, stderr, paths=paths,
-                                       output=output, control=control)
-        except SupervisorConnectionError:
-            # A completed supervisor has removed its transient socket. Replay
-            # declared spools once, without the historical polling lifecycle.
-            facts = _status(handle)
-            if not RunState(facts["state"]).is_terminal or facts.get("output_pending"):
-                raise
-            if not output:
-                return facts
-            # A launch failure has no calculation output to recover.
-            if (facts["state"] == RunState.FAILED.value
-                    and facts.get("failure_phase") == FailurePhase.LAUNCH.value
-                    and all(offset is None or (type(offset) is int and offset == 0)
-                            for offset in offsets.values())):
-                return facts
-            # A numeric cursor requests exact delivery. A disconnected live-only
-            # stream cannot be reconstructed, even if the other channel has a spool.
-            if requires_live_replay:
-                raise ValueError("Live-only output cannot be recovered after observation was lost")
-            if not any(path is not None for path in paths.values()):
-                raise ValueError("Output was live-only and cannot be reattached")
-            from kkrunner.support.growing_file_tail import controlled_named_files
-
-            # A completed named spool must exist; unlike a growing file it
-            # cannot still be awaiting creation by the calculation.
-            for path in set(paths.values()) - {None}:
-                os.stat(path)
-            return await controlled_named_files(
-                facts, stdout, stderr, stdout_path=paths["out"], stderr_path=paths.get("err"),
-                stdout_offset=offsets["out"], stderr_offset=offsets.get("err"),
-                poll_interval=poll_interval, output=output, control=control,
-            )
+        await relay_observation(path, offsets, write, output=output, control=control)
 
 
 def _status_for_identity(remote_id):
-    return _status(decode_handle(remote_id, expected_kind="kkrunner"))
+    return _status(decode_supervised_handle(remote_id), remote_id)
 
 
-def _status(handle) -> StatusReply:
+def _status(handle, remote_id) -> StatusReply:
     """Observe an already validated supervisor handle."""
     # Probe first: a confirmed dead worker cannot publish a later state.
     # An alive worker may advance during the read; either snapshot is valid.
     running = handle["identity"].is_running()
-    facts = mailbox.read_state(handle["receipt_id"])
+    receipt = mailbox.read_receipt(handle["receipt_id"])
     error = "Supervisor exited without an available output receipt" if running is False else None
-    if facts is not None:
+    if receipt is not None and receipt["remote_id"] == remote_id:
+        facts = receipt["status"]
         if RunState(facts["state"]).is_terminal:
             if error is not None and facts.get("output_pending"):
                 return dict(facts, output_pending=False, file_error=error)
@@ -214,7 +193,7 @@ def _status(handle) -> StatusReply:
     return status_reply(RunState.UNKNOWN, file_error=error)
 
 
-def _submit(request: ExecutionRequest, *, initial_follower=None, initial_output=True) -> tuple[SubmissionReply, dict[str, str | None]]:
+def _submit(request: ExecutionRequest, *, initial_follower=None, initial_output=True) -> SubmissionReply:
     """Submit one process job and receive the supervisor's native reply."""
     if os.name != "posix":
         raise SubmissionNotStarted("Managed local execution requires POSIX process groups and Unix sockets")
@@ -224,19 +203,18 @@ def _submit(request: ExecutionRequest, *, initial_follower=None, initial_output=
     # filesystem setup proves that submission never started, unlike a lost
     # reply after Popen.
     try:
-        SupervisedBackend.validate_options(**dict(request.get("backend_options") or {}))
-        request = normalize_request(request)
+        SupervisedBackend.validate_options(**(request.get("backend_options") or {}))
+        validate_request(request)
         if not request["detached"] and initial_follower is None:
             raise ValueError("Attached supervisor requires an initial observer")
-        prepared = prepare_mpi(request)
-        if prepared["warning"] is not None:
-            warnings.warn(prepared["warning"], MpiNotFoundWarning, stacklevel=2)
-        execution = prepared["request"]
+        argv, use_stdin, warning = prepare_mpi(request)
+        if warning is not None:
+            warnings.warn(warning, MpiNotFoundWarning, stacklevel=2)
         directory = Path(request["directory"])
         directory.mkdir(parents=True, exist_ok=True)
 
-        output_path = request["output_file"]
-        error_path = request["error_file"]
+        output_path = request.get("output_file")
+        error_path = request.get("error_file")
         channels = select_stream_paths(
             {"out": output_path, "err": error_path}, include_unnamed=True,
         )
@@ -250,12 +228,12 @@ def _submit(request: ExecutionRequest, *, initial_follower=None, initial_output=
 
     submission_key = request.get("submission_key")
     worker_spec = {
-        "argv": execution["argv"],
+        "argv": argv,
         "directory": os.fspath(directory),
-        "stdin": execution["stdin"],
+        "stdin": request.get("stdin") if use_stdin else None,
         "channels": channels,
         "detached": request["detached"],
-        "submission_key": submission_key if request["detached"] else None,
+        "submission_key": submission_key,
     }
     if initial_follower is not None:
         worker_spec["initial_follower_fd"] = initial_follower.fileno()
@@ -306,4 +284,4 @@ def _submit(request: ExecutionRequest, *, initial_follower=None, initial_output=
     finally:
         os.close(read_fd)
 
-    return reply, channels
+    return reply

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import posixpath
 from functools import cached_property
@@ -37,14 +38,15 @@ class Target:
         from . import target_to_dict
         return target_to_dict(self)
 
-    async def open_call(self, operation, argument, on_output, *, local_io=None,
-                        submitting=True, observe_only=False, output=True, **options):
+    async def open_call(self, operation, argument, on_output, *,
+                        submitting=True, output=True, decode=None, **options):
         """Open an invocation with explicitly requested local I/O and output.
 
         A submitting invocation publishes acceptance; a follow invocation does not.
-        Local I/O, when supplied, is an already validated (files, stdin) pair.
-        An observation-only invocation has no in-band cancellation commands;
-        closing its connection releases the observation.
+        Operation keyword arguments are passed to the implementation; live file
+        handles are only supplied to local invocations.
+        The native operation owns its control command semantics. An independent
+        reader may select its own result decoder instead of the native one.
         """
         raise NotImplementedError
 
@@ -55,13 +57,10 @@ class Target:
         if subscription is not None:
             enabled = subscription.enabled
         call = await self.open_call(
-            operation, identity, on_output, submitting=False, observe_only=True,
+            operation, identity, on_output, submitting=False,
             output=enabled, **options,
         )
-        try:
-            return await call.wait(subscription, completion=completion)
-        finally:
-            await call.close()
+        return await call.follow(subscription, completion=completion)
 
     def run(self, argv, *, cwd=None, input=None, check=True):
         raise NotImplementedError

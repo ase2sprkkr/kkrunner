@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import logging
 import warnings
 from threading import Lock
 
@@ -103,8 +104,34 @@ class OutputObservers:
                 callback(text, kind)
             except Exception as exc:
                 self.remove(callback)
-                warnings.warn(
-                    f"Output observer {callback!r} failed: {exc}",
-                    OutputObserverWarning,
-                    stacklevel=4,
-                )
+                message = f"Output observer {callback!r} failed: {exc}"
+                try:
+                    warnings.warn(message, OutputObserverWarning, stacklevel=4)
+                except OutputObserverWarning:
+                    # Warnings configured as errors must not turn a listener
+                    # failure into a producer or transport failure.
+                    logging.getLogger(__name__).warning("%s", message)
+
+
+def decode_delivery(facts):
+    """Decode the result of an independent file observation."""
+    if (not isinstance(facts, dict) or type(facts.get("output_drained")) is not bool
+            or not facts.keys() <= {"output_drained", "output_error"}
+            or ("output_error" in facts and not isinstance(facts["output_error"], str))):
+        raise ValueError("Invalid output delivery reply")
+    return None, facts
+
+
+def output_receiver(on_output, follow_options):
+    """Advance the shared byte cursor only after accepting the chunk."""
+    def receive(data, kind, offset=None):
+        key = f"std{kind}_offset"
+        previous = follow_options[key]
+        if offset is not None and previous is not None and offset != previous:
+            if follow_options.get(f"std{kind}_path") is not None or offset < previous:
+                raise ValueError("Output offset mismatch")
+        on_output(data, kind)
+        position = previous if offset is None else offset
+        if position is not None:
+            follow_options[key] = position + len(data)
+    return receive

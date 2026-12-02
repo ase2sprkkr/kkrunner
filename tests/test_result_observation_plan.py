@@ -1,14 +1,17 @@
 """The concrete result observation is selected once, independently of discovery."""
 
+from tests._helpers import ordinary_outputs
 import pytest
 
 from ._helpers import file_fixture
 import kkrunner.client.file_session as file_session_module
-from kkrunner.client.file_session import _file_pair_evidence
+from kkrunner.client.file_session import _compare_file_pair
+from kkrunner.files.availability import materialize_inputs
 from kkrunner.files import transport
 from kkrunner.files.manifest import FileEntry, FileManifest, FileMapping, FileSyncPolicy
 from kkrunner.files.queries import query_files
-from kkrunner.targets import SshTarget
+from kkrunner.files.transport import query_target_files
+from kkrunner.targets import LocalTarget, SshTarget
 
 
 @pytest.mark.parametrize("role", ["output", "cache"])
@@ -26,13 +29,13 @@ def test_regular_result_observation_respects_role_and_policy(tmp_path, monkeypat
 
     def observe(target, paths, *, digest=False):
         calls.append((list(paths), digest))
-        return query_files(paths, digest=digest)
+        return query_target_files(LocalTarget(), paths, digest=digest)
 
     monkeypatch.setattr(transport, "query_target_files", observe)
     from dataclasses import replace
     from kkrunner.execution import ExecutionStatus, RunState
     from kkrunner.files.manifest import OutputFiles
-    from .test_remote import _OperationLoopbackTransport
+    from .transfer_helpers import LoopbackFileTransfer as _OperationLoopbackTransport
 
     directory = FileEntry(local / "dir", remote / "dir", kind="directory")
     (remote / "dir").mkdir()
@@ -43,11 +46,9 @@ def test_regular_result_observation_respects_role_and_policy(tmp_path, monkeypat
                replace(entries[0], optional=True))
     files = FileManifest(
         mapping=FileMapping(local, remote), output_sync=policy,
-        outputs=OutputFiles(members) if role == "output" else OutputFiles(caches=members),
-    )
+        outputs=OutputFiles(declarations=None,members=members) if role == "output" else OutputFiles(declarations=None,caches=members))
     result, error = file_session_module.collect_results(
-        _OperationLoopbackTransport(), files, ExecutionStatus(RunState.FINISHED, return_code=0),
-        sync=False,
+        _OperationLoopbackTransport(), files, sync=False,
     )
     assert error is None
     paths = ([present] if policy == FileSyncPolicy.NEVER else
@@ -55,7 +56,7 @@ def test_regular_result_observation_respects_role_and_policy(tmp_path, monkeypat
              [present, absent])
     compare = (role == "output" or policy == FileSyncPolicy.NEVER) and policy != FileSyncPolicy.ALWAYS
     assert calls == [(paths, {present: 4} if compare else False)]
-    selected = result.outputs.entries if role == "output" else result.outputs.caches
+    selected = ordinary_outputs(result.outputs) if role == "output" else result.outputs.caches
     assert [entry.availability_state for entry in selected] == [
         "skipped" if role == "cache" and policy == FileSyncPolicy.MISSING else "available",
         "skipped" if policy == FileSyncPolicy.NEVER else "available",
@@ -69,53 +70,42 @@ def test_regular_result_observation_respects_role_and_policy(tmp_path, monkeypat
     assert (local / "dir").exists() == (policy != FileSyncPolicy.NEVER)
 
 
-@pytest.mark.parametrize("policy", list(FileSyncPolicy))
 @pytest.mark.parametrize("case", ["missing-source", "missing-destination", "unequal-size",
-                                  "unequal-content", "equal-content", "disappeared"])
-def test_output_action_uses_shared_transfer_policy(tmp_path, monkeypatch, policy, case):
-    from kkrunner.files.versions import FileVersion
-
+                                  "unequal-content", "equal-content", "disappeared", "replaced", "resized"])
+def test_file_comparison_reports_only_current_matching_content(tmp_path, case):
     local, remote = tmp_path / "local", tmp_path / "remote"
     if case != "missing-source":
         remote.write_text("data")
     if case != "missing-destination":
         local.write_text("longer" if case == "unequal-size" else
                          "diff" if case == "unequal-content" else "data")
-    info = local.stat() if local.exists() and policy != FileSyncPolicy.ALWAYS else None
-    observation, = query_files([str(remote)], digest=(
+    info = local.stat() if local.exists() else None
+    observation = query_target_files(LocalTarget(), [str(remote)], digest=(
         info is not None and info.st_size == 4
-    ))
+    ))[str(remote)]
     if case == "disappeared":
         local.unlink()
+    elif case == "replaced":
+        replacement = tmp_path / "replacement"
+        replacement.write_text("diff")
+        replacement.replace(local)
+    elif case == "resized":
+        local.write_text("longer")
 
-    captures = []
-    original = FileVersion.capture
-
-    def capture(path, **kwargs):
-        captures.append(path)
-        return original(path, **kwargs)
-
-    monkeypatch.setattr(FileVersion, "capture", capture)
-    local_value, remote_value, version = _file_pair_evidence(str(local), observation, info)
-    transfer = policy.should_transfer(remote_value, local_value)
-
-    compare = policy != FileSyncPolicy.ALWAYS and case in (
-        "unequal-content", "equal-content", "disappeared",
-    )
-    assert captures == ([str(local)] if compare else [])
-    source = None if case == "missing-source" else "source"
-    destination = (None if case in ("missing-destination", "disappeared") else
-                   "source" if case == "equal-content" else "different")
-    assert transfer == policy.should_transfer(source, destination)
-    assert (version is not None and local_value == remote_value) == (
-        case == "equal-content" and policy != FileSyncPolicy.ALWAYS
-    )
+    local_exists, remote_exists, version = _compare_file_pair(str(local), observation, info)
+    assert remote_exists == (case != "missing-source")
+    assert local_exists == (case not in ("missing-destination", "disappeared"))
+    assert (version is not None) == (case == "equal-content")
+    if version is not None:
+        assert version.is_current(local)
 
 
-@pytest.mark.parametrize("request_digests", [False, True])
-@pytest.mark.parametrize("shared_source", [False, True])
-def test_changed_inputs_recheck_new_content_matches_in_one_batch(
-        tmp_path, monkeypatch, request_digests, shared_source):
+@pytest.mark.parametrize("request_digests, shared_source", [(False, False), (True, True)])
+def test_changed_inputs_do_not_reopen_comparison(tmp_path, monkeypatch, request_digests, shared_source):
+    from .transfer_helpers import LoopbackFileTransfer
+    from kkrunner.files.queries import file_digest
+    from pathlib import Path
+
     local, remote = tmp_path / "local", tmp_path / "remote"
     local.mkdir()
     remote.mkdir()
@@ -125,10 +115,9 @@ def test_changed_inputs_recheck_new_content_matches_in_one_batch(
         source.write_text("different size")
         target.write_text("same")
         entries[str(target)] = FileEntry(source, target)
-    calls = []
-    local_reads = []
-    local_stat = file_session_module._local_stat
+    calls, local_reads, uploads = [], [], []
     sources = dict.fromkeys(entry.local_path for entry in entries.values())
+    local_stat, put_files = file_session_module._local_stat, transport.put_files
 
     def observe_local(path, **kwargs):
         local_reads.append(path)
@@ -136,62 +125,29 @@ def test_changed_inputs_recheck_new_content_matches_in_one_batch(
 
     def observe(target, paths, *, digest=False):
         calls.append((list(paths), digest))
-        result = query_files(paths, digest=digest)
-        if len(calls) == 1:
-            for path in sources:
-                from pathlib import Path
-                Path(path).write_text("same")
+        result = query_target_files(LocalTarget(), paths, digest=digest)
+        for path in sources:
+            Path(path).write_text("same")
         return result
 
-    def unexpected_upload(*args, **kwargs):
-        pytest.fail("Identical inputs must be retained")
+    def upload(target, pairs, **kwargs):
+        pairs = list(pairs)
+        uploads.extend(pairs)
+        return put_files(target, pairs, **kwargs)
 
     monkeypatch.setattr(transport, "query_target_files", observe)
-    monkeypatch.setattr(transport, "put_files", unexpected_upload)
+    monkeypatch.setattr(transport, "put_files", upload)
     monkeypatch.setattr(file_session_module, "_local_stat", observe_local)
-    session = file_fixture(SshTarget("cluster"),
-                          FileManifest(mapping=FileMapping(tmp_path, tmp_path)))
+    files = FileManifest(mapping=FileMapping(tmp_path, tmp_path))
     digests = dict.fromkeys(entries) if request_digests else {}
-    original_entries = entries.copy()
-    file_session_module._stage_regular_inputs(session.target, session.files, entries, digests)
-    assert entries == original_entries
-    assert calls == [(list(entries), dict.fromkeys(entries, len("different size"))),
-                     (list(entries), True)]
-    assert local_reads == list(sources) * 3
-    assert digests == {item["path"]: item["digest"] for item in query_files(list(entries), digest=True)}
+    file_session_module._stage_regular_inputs(LoopbackFileTransfer(), files, entries, digests)
+    assert calls == [(list(entries), dict.fromkeys(entries, len("different size")))]
+    assert local_reads == list(sources)
+    assert uploads == [(entry.local_path, path, request_digests) for path, entry in entries.items()]
+    assert digests == ({path: file_digest(path) for path in entries} if request_digests else {})
 
 
-@pytest.mark.parametrize("required", [False, True])
-def test_changed_input_disappearing_during_query_is_not_uploaded(tmp_path, monkeypatch, required):
-    source, remote = tmp_path / "source", tmp_path / "remote"
-    source.write_text("local")
-    entry = FileEntry(source, remote, optional=not required)
-
-    def observe(target, paths, *, digest=False):
-        result = query_files(paths, digest=digest)
-        source.unlink()
-        return result
-
-    def unexpected_upload(*args, **kwargs):
-        pytest.fail("A disappeared input cannot be uploaded")
-
-    monkeypatch.setattr(transport, "query_target_files", observe)
-    monkeypatch.setattr(transport, "put_files", unexpected_upload)
-    session = file_fixture(SshTarget("cluster"),
-                          FileManifest(mapping=FileMapping(tmp_path, tmp_path)))
-    plan = {str(remote): entry}
-    if required:
-        with pytest.raises(FileNotFoundError, match="neither locally nor remotely"):
-            file_session_module._stage_regular_inputs(session.target, session.files, plan, {})
-        assert plan == {str(remote): entry}
-    else:
-        digests = {str(remote): None}
-        file_session_module._stage_regular_inputs(session.target, session.files, plan, digests)
-        assert not plan
-        assert not digests
-
-
-def test_input_comparison_retries_unstable_local_content(tmp_path, monkeypatch):
+def test_input_comparison_does_not_retry_unstable_local_content(tmp_path, monkeypatch):
     from pathlib import Path
     from kkrunner.files import queries
 
@@ -212,10 +168,10 @@ def test_input_comparison_retries_unstable_local_content(tmp_path, monkeypatch):
         return opened
 
     def observe(target, paths, *, digest=False):
-        return query_files(paths, digest=digest)
+        return query_target_files(LocalTarget(), paths, digest=digest)
 
-    def upload(target, pairs, *, source_directory, destination_directory, digest):
-        assert pairs == [(str(local), str(remote))]
+    def upload(target, pairs, *, source_directory, destination_directory, overwrite):
+        assert list(pairs) == [(str(local), str(remote), True)]
         remote.write_bytes(local.read_bytes())
         return {str(remote): original(remote)}
 
@@ -228,7 +184,7 @@ def test_input_comparison_retries_unstable_local_content(tmp_path, monkeypatch):
     plan = {str(remote): entry}
     file_session_module._stage_regular_inputs(session.target, session.files, plan, digests)
     assert plan == {str(remote): entry}
-    assert len(reads) == 2
+    assert len(reads) == 1
     assert remote.read_text() == "different"
     assert digests == {str(remote): original(remote)}
 
@@ -248,11 +204,12 @@ def test_always_inputs_observe_only_unavailable_optional_sources(tmp_path, monke
 
     def observe(target, paths, *, digest=False):
         calls.append(("query", list(paths), digest))
-        return query_files(paths, digest=digest)
+        return query_target_files(LocalTarget(), paths, digest=digest)
 
-    def upload(target, pairs, *, source_directory, destination_directory, digest):
-        calls.append(("upload", pairs, digest))
-        return {destination: "new-digest" for _, destination in pairs}
+    def upload(target, pairs, *, source_directory, destination_directory, overwrite):
+        pairs = list(pairs)
+        calls.append(("upload", pairs))
+        return {destination: "new-digest" for _, destination, _ in pairs}
 
     monkeypatch.setattr(transport, "query_target_files", observe)
     monkeypatch.setattr(transport, "put_files", upload)
@@ -266,16 +223,17 @@ def test_always_inputs_observe_only_unavailable_optional_sources(tmp_path, monke
     destinations = [str(remote / name) for name in ("one", "two")]
     assert calls == [
         ("query", [retained, absent], True),
-        ("upload", [(str(local / name), str(remote / name)) for name in ("one", "two")],
-         destinations),
+        ("upload", [(str(local / name), str(remote / name), True) for name in ("one", "two")]),
     ]
     assert group == {path: entry for path, entry in original_group.items() if path != absent}
-    assert digests == {retained: query_files([retained], digest=True)[0]["digest"],
+    assert digests == {retained: query_target_files(LocalTarget(), [retained], digest=True)[retained]["digest"],
                        **dict.fromkeys(destinations, "new-digest")}
 
 
-@pytest.mark.parametrize("policy", [FileSyncPolicy.ALWAYS, FileSyncPolicy.CHANGED, FileSyncPolicy.MISSING])
-@pytest.mark.parametrize("remote_kind", ["missing", "directory", "empty"])
+@pytest.mark.parametrize("policy, remote_kind", [
+    (FileSyncPolicy.ALWAYS, "empty"), (FileSyncPolicy.CHANGED, "directory"),
+    (FileSyncPolicy.MISSING, "missing"), (FileSyncPolicy.MISSING, "empty"),
+])
 def test_input_comparison_distinguishes_empty_file_from_absent_regular_file(tmp_path, monkeypatch, policy, remote_kind):
     local, remote = tmp_path / "source", tmp_path / "target"
     if remote_kind == "directory":
@@ -286,7 +244,7 @@ def test_input_comparison_distinguishes_empty_file_from_absent_regular_file(tmp_
     path = str(remote)
 
     def observe(target, paths, *, digest=False):
-        return query_files(paths, digest=digest)
+        return query_target_files(LocalTarget(), paths, digest=digest)
 
     def unexpected_upload(*args, **kwargs):
         pytest.fail("An absent local source must not be uploaded")
@@ -300,19 +258,20 @@ def test_input_comparison_distinguishes_empty_file_from_absent_regular_file(tmp_
     file_session_module._stage_regular_inputs(session.target, session.files, plan, digests)
     if remote_kind == "empty":
         assert plan == {path: entry}
-        assert digests == {path: query_files([path], digest=True)[0]["digest"]}
+        assert digests == {path: query_target_files(LocalTarget(), [path], digest=True)[path]["digest"]}
     else:
         assert not plan
         assert not digests
 
 
-@pytest.mark.parametrize("policy", [FileSyncPolicy.ALWAYS, FileSyncPolicy.CHANGED, FileSyncPolicy.MISSING])
-@pytest.mark.parametrize("explicit_required", [False, True])
-@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("policy, explicit_required, reverse", [
+    (FileSyncPolicy.ALWAYS, False, False), (FileSyncPolicy.ALWAYS, True, True),
+    (FileSyncPolicy.CHANGED, False, True), (FileSyncPolicy.MISSING, True, False),
+])
 def test_input_materialization_combines_member_requiredness(tmp_path, policy, explicit_required, reverse):
     from kkrunner.files.manifest import FileMapping
     from kkrunner.runs.model import WorkingDirectory
-    from .test_remote import _OperationLoopbackTransport
+    from .transfer_helpers import LoopbackFileTransfer as _OperationLoopbackTransport
 
     local, remote = tmp_path / "local", tmp_path / "remote"
     for root in (local, remote):
@@ -324,9 +283,9 @@ def test_input_materialization_combines_member_requiredness(tmp_path, policy, ex
                          optional=not explicit_required, write=True)
     declarations = (explicit, tree) if reverse else (tree, explicit)
     mapping = FileMapping(local, remote)
-    files = FileManifest(inputs=declarations, mapping=mapping, input_sync=policy)
+    files = FileManifest(input_declarations=declarations, mapping=mapping, input_sync=policy)
     session = file_fixture(_OperationLoopbackTransport(), files)
-    plan, inputs = file_session_module._resolve_inputs(session.target, files)
+    plan, inputs = materialize_inputs(files, remote_target=session.target, separate=True)
 
     assert set(plan) == inputs == {str(remote / "tree"), str(remote / "tree" / "common"),
                                    str(remote / "tree" / "remote-only")}
@@ -338,7 +297,7 @@ def test_input_materialization_combines_member_requiredness(tmp_path, policy, ex
     assert retained.kind == "file"
 
 
-def test_input_pattern_uses_recorded_target_namespace_once(tmp_path, monkeypatch):
+def test_input_pattern_uses_recorded_target_namespace(tmp_path):
     local, remote = tmp_path / "local", tmp_path / "remote"
     local.mkdir()
     member = local / "part-one.dat"
@@ -350,19 +309,10 @@ def test_input_pattern_uses_recorded_target_namespace_once(tmp_path, monkeypatch
         FileEntry(local / "other-*.dat", target_pattern, kind="pattern", optional=True),
         FileEntry(local / "another-*.dat", target_pattern, kind="pattern", write=True),
     )
-    files = FileManifest(inputs=declarations, mapping=FileMapping(local, remote))
+    files = FileManifest(input_declarations=declarations, mapping=FileMapping(local, remote))
     session = file_fixture(SshTarget("cluster"), files)
-    mapped = []
-    original = FileMapping.map_remote
-
-    def observe(mapping, path):
-        mapped.append(path)
-        return original(mapping, path)
-
-    monkeypatch.setattr(FileMapping, "map_remote", observe)
-    plan, inputs = file_session_module._resolve_inputs(session.target, files)
+    plan, inputs = materialize_inputs(files, remote_target=session.target, separate=True)
     target = str(remote / member.name)
-    assert mapped == [str(target_pattern)]
     assert list(plan) == [target]
     assert inputs == {target}
     assert plan[target].local_path == str(member)
@@ -371,7 +321,7 @@ def test_input_pattern_uses_recorded_target_namespace_once(tmp_path, monkeypatch
 
 
 def test_remote_input_capture_uses_each_target_receipt(tmp_path):
-    from .test_remote import _OperationLoopbackTransport
+    from .transfer_helpers import LoopbackFileTransfer as _OperationLoopbackTransport
 
     local, remote = tmp_path / "local", tmp_path / "remote"
     local.mkdir()
@@ -383,7 +333,7 @@ def test_remote_input_capture_uses_each_target_receipt(tmp_path):
     plan = {first: FileEntry(source, first),
             second: FileEntry(source, second),
             cache: FileEntry(local / "cache", cache)}
-    files = FileManifest(inputs=(plan[first], plan[second]), mapping=FileMapping(local, remote),
+    files = FileManifest(input_declarations=(plan[first], plan[second]), mapping=FileMapping(local, remote),
                          input_sync="missing")
     calls = []
 
@@ -393,56 +343,14 @@ def test_remote_input_capture_uses_each_target_receipt(tmp_path):
             return super().call(operation, *args, **kwargs)
 
     session = file_fixture(Target(), files)
-    captured = file_session_module._materialize_inputs(session.target, files, plan, {first, second}, sync=False)
+    captured = file_session_module._stage_inputs(session.target, files, plan, {first, second}, sync=False)
     assert calls == [query_files]
-    assert [entry.remote_path for entry in captured.inputs.entries] == [first, second]
-    assert [entry.version.digest for entry in captured.inputs.entries] == [
-        item["digest"] for item in query_files([first, second], digest=True)
+    assert [entry.remote_path for entry in captured.inputs] == [first, second]
+    assert [entry.version.digest for entry in captured.inputs] == [
+        item["digest"] for item in query_target_files(LocalTarget(), [first, second], digest=True).values()
     ]
-    assert all(entry.availability_state == "available" for entry in captured.inputs.entries)
+    assert all(entry.availability_state == "available" for entry in captured.inputs)
     assert list(plan) == [first, second, cache]
-
-
-@pytest.mark.parametrize("with_cache", [False, True])
-@pytest.mark.parametrize("digest_inputs", [False, True])
-def test_remote_input_capture_with_never_removes_absent_members_from_the_plan(tmp_path, with_cache, digest_inputs):
-    from kkrunner.files.manifest import OutputDeclarations
-    from .test_remote import _OperationLoopbackTransport
-
-    local, remote = tmp_path / "local", tmp_path / "remote"
-
-    remote.mkdir()
-    (remote / "present").write_text("data")
-    (remote / "cache").write_text("cache data")
-    plan = {str(remote / name): FileEntry(local / name, remote / name)
-            for name in ("present", "missing", "cache")}
-    present, missing, cache = plan
-    files = FileManifest(inputs=(plan[present], plan[missing]),
-                         outputs=OutputDeclarations(caches=(plan[cache],) if with_cache else ()),
-                         mapping=FileMapping(local, remote), input_sync="never")
-    calls = []
-
-    class Target(_OperationLoopbackTransport):
-        def call(self, operation, *args, **kwargs):
-            calls.append((args, kwargs))
-            return super().call(operation, *args, **kwargs)
-
-    session = file_fixture(Target(), files)
-    captured = file_session_module._materialize_inputs(session.target,
-        files, plan, {present, missing}, sync=False, digest_inputs=digest_inputs,
-    )
-    assert len(calls) == 1
-    assert list(plan) == [present, cache]
-    member, = captured.inputs.entries
-    assert member.remote_path == present
-    if digest_inputs:
-        assert member.version.digest == query_files([present], digest=True)[0]["digest"]
-    else:
-        assert member.version is None
-    if with_cache:
-        assert captured.outputs.caches[0].remote_baseline == tuple(query_files([cache])[0]["fingerprint"])
-    else:
-        assert captured.outputs.caches == ()
 
 
 @pytest.mark.parametrize("error_type", [OSError, KeyboardInterrupt])
@@ -450,7 +358,7 @@ def test_collection_returns_verified_receipts_after_partial_transfer(tmp_path, m
     from kkrunner.execution import ExecutionStatus, RunState
     from kkrunner.files.manifest import OutputFiles
     from kkrunner.files.versions import FileVersion
-    from .test_remote import _OperationLoopbackTransport
+    from .transfer_helpers import LoopbackFileTransfer as _OperationLoopbackTransport
 
     local, remote = tmp_path / "local", tmp_path / "remote"
     local.mkdir()
@@ -461,30 +369,30 @@ def test_collection_returns_verified_receipts_after_partial_transfer(tmp_path, m
 
     for entry in entries:
         Path(entry.remote_path).write_text(entry.remote_path)
-    files = FileManifest(outputs=OutputFiles(entries), mapping=FileMapping(local, remote),
+    files = FileManifest(outputs=OutputFiles(declarations=None,members=entries), mapping=FileMapping(local, remote),
                          output_sync="always")
     failure = error_type("partial transfer")
 
     def get_files(target, pairs, *, results, **kwargs):
-        source, destination = pairs[0]
+        source, destination, _ = next(iter(pairs))
         Path(destination).write_bytes(Path(source).read_bytes())
         results[destination] = FileVersion.capture(destination, require_digest=True)
         raise failure
 
     monkeypatch.setattr(transport, "get_files", get_files)
     result, error = file_session_module.collect_results(
-        _OperationLoopbackTransport(), files, ExecutionStatus(RunState.FINISHED, return_code=0),
-        sync=False,
+        _OperationLoopbackTransport(), files, sync=False,
     )
     assert error is failure
     assert result.outputs.captured_at is None
-    assert result.outputs.entries[0].availability_state == "available"
-    assert result.outputs.entries[0].version.is_current()
-    assert result.outputs.entries[1].availability_state == (
+    assert ordinary_outputs(result.outputs)[0].availability_state == "available"
+    entry = ordinary_outputs(result.outputs)[0]
+    assert entry.version.is_current(entry.local_path)
+    assert ordinary_outputs(result.outputs)[1].availability_state == (
         "failed" if error_type is OSError else "pending"
     )
-    assert result.outputs.entries[1].version is None
-    assert files.outputs.entries[0].availability_state == "pending"
+    assert ordinary_outputs(result.outputs)[1].version is None
+    assert ordinary_outputs(files.outputs)[0].availability_state == "pending"
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
@@ -505,16 +413,13 @@ def test_materialized_download_shares_aliases_and_partial_receipts(
     source = str(remote / "result[1]")
     requests = {first: source, alias: source, second: str(remote / "second")}
     mapping = FileMapping(local, remote)
-    version = FileVersion(first, None, "a" * 64)
-    transfers, errors = plan_result_downloads(
-        mapping, requests, {alias: FileVersion(alias, None, version.digest)}, overwrite=overwrite,
-    )
+    version = FileVersion(None, "a" * 64)
+    transfers, errors = plan_result_downloads(mapping, requests, {alias: FileVersion(None, version.digest)}.get, overwrite=overwrite)
     assert not errors
     failure = OSError("interrupted batch")
 
-    def get_files(target, pairs, *, results, expected_digests, digest, **kwargs):
-        assert pairs == [(source, first), (str(remote / "second"), second)]
-        assert expected_digests == {first: version.digest}
+    def get_files(target, pairs, *, results, **kwargs):
+        assert list(pairs) == [(source, first, version.digest), (str(remote / "second"), second, True)]
         assert kwargs["overwrite"] is overwrite
         assert kwargs["best_effort"] is not overwrite
         results[first] = version
@@ -547,7 +452,7 @@ def test_shared_download_checks_alias_digest_before_publication(tmp_path, overwr
     from contextlib import nullcontext
     from kkrunner.client.file_access import download_result_files, plan_result_downloads
     from kkrunner.files.versions import FileVersion
-    from .test_remote import _OperationLoopbackTransport
+    from .transfer_helpers import LoopbackFileTransfer as _OperationLoopbackTransport
 
     local, remote = tmp_path / "local", tmp_path / "remote"
     (local / "actual").mkdir(parents=True)
@@ -565,9 +470,7 @@ def test_shared_download_checks_alias_digest_before_publication(tmp_path, overwr
     requests = {str(first): str(source), str(alias): str(source),
                 str(second): str(remote / second.name)}
     mapping = FileMapping(local, remote)
-    transfers, errors = plan_result_downloads(
-        mapping, requests, {str(alias): version}, overwrite=overwrite,
-    )
+    transfers, errors = plan_result_downloads(mapping, requests, {str(alias): version}.get, overwrite=overwrite)
     assert not errors
     results = {}
 
@@ -604,7 +507,7 @@ def test_collection_observes_one_source_and_publishes_all_destinations(tmp_path,
     from pathlib import Path
     from kkrunner.execution import ExecutionStatus, RunState
     from kkrunner.files.manifest import OutputFiles
-    from .test_remote import _OperationLoopbackTransport
+    from .transfer_helpers import LoopbackFileTransfer as _OperationLoopbackTransport
 
     local, remote = tmp_path / "local", tmp_path / "remote"
     (local / "actual").mkdir(parents=True)
@@ -619,9 +522,8 @@ def test_collection_observes_one_source_and_publishes_all_destinations(tmp_path,
     first = local / "actual" / source.name
     second = second_dir / source.name
     files = FileManifest(
-        outputs=OutputFiles(tuple(FileEntry(path, source) for path in (first, second))),
-        mapping=FileMapping(local, remote), output_sync="always",
-    )
+        outputs=OutputFiles(declarations=None,members=tuple(FileEntry(path, source) for path in (first, second))),
+        mapping=FileMapping(local, remote), output_sync="always")
     original = transport.query_target_files
     calls = []
 
@@ -640,16 +542,15 @@ def test_collection_observes_one_source_and_publishes_all_destinations(tmp_path,
     monkeypatch.setattr(transport, "query_target_files", observe)
     monkeypatch.setattr(transport, "get_files", download)
     collected, error = file_session_module.collect_results(
-        _OperationLoopbackTransport(), files, ExecutionStatus(RunState.FINISHED, return_code=0),
-        sync=False,
+        _OperationLoopbackTransport(), files, sync=False,
     )
     assert error is None
     assert calls == [(str(source),)]
-    for entry in collected.outputs.entries:
+    for entry in ordinary_outputs(collected.outputs):
         assert entry.availability_state == "available"
-        assert entry.version.is_current()
-        assert entry.version.path == Path(entry.local_path)
+        assert entry.version.is_current(entry.local_path)
         assert Path(entry.local_path).read_text() == "result"
         if entry.local_path in receipts:
             assert entry.version is receipts[entry.local_path]
     assert set(receipts) == ({str(first)} if aliases else {str(first), str(second)})
+

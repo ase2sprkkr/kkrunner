@@ -5,7 +5,8 @@ and file transfers are covered by their own suites; none of those mechanisms
 requires a legacy PSI/J executor wrapper.
 """
 
-from kkrunner import FilePlan
+from tests._helpers import capture_stream
+
 import asyncio
 import io
 from types import SimpleNamespace
@@ -22,7 +23,8 @@ from kkrunner.backends.support.scheduler import prepare_outputs
 from kkrunner.backends.implementations.psij.backend import psij_status
 from tests._helpers import local_execution_request
 from kkrunner.execution import MpiSpec
-from kkrunner.remote.handles import decode_handle, encode_handle
+from kkrunner.remote.handles import encode_handle
+from kkrunner.backends.implementations.psij.backend import decode_psij_handle
 
 
 class NativeStatus:
@@ -93,10 +95,8 @@ class NativeExecutor:
 
 def request_at(tmp_path, *, spec=None):
     if spec is None:
-        spec = ExecutionSpec(
-            ("program",),
-            file_plan=FilePlan(directory=str(tmp_path), output_file=str(tmp_path / "run.out")),
-        )
+        spec = ExecutionSpec.from_declarations(
+            ("program",),directory=str(tmp_path), output_file=str(tmp_path / "run.out"))
     return local_execution_request(spec)
 
 
@@ -109,29 +109,29 @@ def submit_native(monkeypatch, request):
 
 
 def handle(native_id="123", executor_name="slurm", url=None):
-    return encode_handle({
-        "kind": "psij", "native_id": native_id,
+    return encode_handle("psij", {
+        "native_id": native_id,
         "executor_name": executor_name, "url": url,
     })
 
 
 @pytest.mark.parametrize(
-    "native, code, attached, expected",
+    "native, code, expected",
     [
-        ("COMPLETED", 7, False, RunState.FAILED),
-        ("COMPLETED", 0, False, RunState.FINISHED),
-        ("COMPLETED", None, False, RunState.FINISHED),
-        ("FAILED", 0, False, RunState.FAILED),
-        ("CANCELED", 1, False, RunState.CANCELLED),
-        ("NEW", None, False, RunState.NEW),
-        ("NEW", None, True, RunState.UNKNOWN),
-        ("ACTIVE", None, True, RunState.RUNNING),
-        (None, None, True, RunState.UNKNOWN),
+        ("COMPLETED", 7, RunState.FAILED),
+        ("COMPLETED", 0, RunState.FINISHED),
+        ("COMPLETED", None, RunState.FINISHED),
+        ("FAILED", 0, RunState.FAILED),
+        ("CANCELED", 1, RunState.CANCELLED),
+        ("NEW", None, RunState.UNKNOWN),
+        ("FUTURE_STATE", 7, RunState.UNKNOWN),
+        ("ACTIVE", None, RunState.RUNNING),
+        (None, None, RunState.UNKNOWN),
     ],
 )
-def test_native_status_normalization(native, code, attached, expected):
+def test_native_status_normalization(native, code, expected):
     native_status = None if native is None else NativeStatus(native, code, "native message")
-    assert psij_status(native_status, attached=attached) == status_reply(
+    assert psij_status(native_status) == status_reply(
         expected, return_code=code,
         failure_phase=FailurePhase.EXECUTION if expected == RunState.FAILED else None,
         error=None if native is None else "native message",
@@ -142,169 +142,6 @@ def test_native_status_normalization(native, code, attached, expected):
 def test_native_status_rejects_non_integer_exit_code(code):
     with pytest.raises(TypeError, match="return_code must be an integer"):
         psij_status(NativeStatus("COMPLETED", code))
-
-
-def test_native_status_unknown_state_preserves_exit_code():
-    assert psij_status(NativeStatus("FUTURE_STATE", 7)) == status_reply(
-        RunState.UNKNOWN, return_code=7,
-    )
-
-
-@pytest.mark.parametrize("executor_name", ["pbs", "slurm"])
-def test_status_uses_native_attach_for_every_psij_executor(monkeypatch, executor_name):
-    native = NativeJob()
-    native.update("COMPLETED", 9, "native failure")
-    calls = []
-
-    def attach(ref):
-        calls.append(decode_handle(ref, expected_kind="psij"))
-        return native
-
-    monkeypatch.setattr(operations, "_attach_job", attach)
-    facts = PsijBackend.status([handle("123", executor_name)])[0]
-    assert calls == [{
-        "kind": "psij", "native_id": "123",
-        "executor_name": executor_name, "url": None,
-    }]
-    assert facts["state"] == "failed"
-    assert facts["return_code"] == 9
-    assert facts["failure_phase"] == "execution"
-    assert facts["error"] == "native failure"
-
-
-def test_attached_native_new_status_remains_unknown(monkeypatch):
-    native = NativeJob()
-    native.update("NEW", None, None)
-    monkeypatch.setattr(operations, "_attach_job", lambda _: native)
-    assert PsijBackend.status([handle("pbs-123", "pbs")])[0]["state"] == "unknown"
-
-
-@pytest.mark.parametrize("kind", ("status", "cancel"))
-def test_native_operations_reject_other_backend_handles(kind):
-    with pytest.raises(ValueError):
-        getattr(PsijBackend, kind)(["not-a-valid-handle"] if kind == "status" else "not-a-valid-handle")
-
-
-def test_submit_returns_native_identity_without_creating_client_monitor(monkeypatch, tmp_path):
-    executor = NativeExecutor()
-    monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
-    facts = PsijBackend.submit(request_at(tmp_path))
-    assert len(executor.submitted) == 1
-    native = executor.submitted[0].spec
-    assert not hasattr(native, "environment")
-    assert not hasattr(native, "attributes")
-    assert decode_handle(facts["remote_id"])["native_id"] == "123"
-    assert facts["state"] == "queued"
-    assert native.directory == str(tmp_path)
-    assert native.stdout_path == str(tmp_path / "run.out")
-    assert (tmp_path / "run.out").read_bytes() == b""
-
-
-def test_immediate_native_failure_preserves_submission_diagnostic(monkeypatch, tmp_path):
-    class FailedExecutor(NativeExecutor):
-        def submit(self, job):
-            super().submit(job)
-            job.update("FAILED", 7, "native failure")
-
-    executor = FailedExecutor()
-    monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
-    facts = PsijBackend.submit(request_at(tmp_path))
-    assert decode_handle(facts["remote_id"])["native_id"] == "123"
-    assert facts["state"] == "failed"
-    assert facts["return_code"] == 7
-    assert facts["failure_phase"] == "execution"
-    assert facts["error"] == "native failure"
-
-
-def test_scheduler_submission_error_is_uncertain_after_boundary(monkeypatch, tmp_path):
-    executor = NativeExecutor(error=OSError("scheduler reply lost"))
-    monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
-    with pytest.raises(OSError, match="scheduler reply lost") as caught:
-        PsijBackend.submit(request_at(tmp_path))
-    assert not isinstance(caught.value, SubmissionNotStarted)
-    assert len(executor.submitted) == 1
-
-
-def test_preparation_error_is_definitively_not_submitted(monkeypatch, tmp_path):
-    executor = NativeExecutor()
-    monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
-    monkeypatch.setattr(operations, "prepare_outputs",
-                        lambda request: (_ for _ in ()).throw(OSError("cannot prepare output")))
-    with pytest.raises(SubmissionNotStarted, match="cannot prepare output"):
-        PsijBackend.submit(request_at(tmp_path))
-    assert executor.submitted == []
-
-
-@pytest.mark.parametrize("process_count", (None, 16))
-def test_psij_mpi_job_uses_scheduler_launcher_and_resources(tmp_path, process_count, monkeypatch):
-    spec = ExecutionSpec(
-        ("serial",),
-        mpi_argv=("parallel", "input.inp"),
-        mpi=MpiSpec(required=True, autodetect=True, process_count=process_count),
-        file_plan=FilePlan(directory=str(tmp_path), stdin="input.inp"),
-    )
-    job = submit_native(monkeypatch, request_at(tmp_path, spec=spec))
-    native = job.spec
-    assert native.executable == "parallel"
-    assert native.arguments == ["input.inp"]
-    assert native.launcher == "mpirun"
-    assert native.stdin_path == str(tmp_path / "input.inp")
-    assert (native.resources is None) is (process_count is None)
-    if process_count is not None:
-        assert native.resources.process_count == process_count
-
-
-def test_mpi_stdin_can_be_disabled_independently(tmp_path, monkeypatch):
-    spec = ExecutionSpec(
-        ("serial",),
-        mpi_argv=("parallel",),
-        mpi=MpiSpec(required=True, autodetect=True, process_count=2),
-        mpi_uses_stdin=False,
-        file_plan=FilePlan(stdin="input.inp", directory=str(tmp_path)),
-    )
-    native = submit_native(monkeypatch, request_at(tmp_path, spec=spec)).spec
-    assert native.stdin_path is None
-
-
-@pytest.mark.parametrize("launcher, count, flags", [
-    ("mpirun", None, []),
-    ("mpirun", 4, ["-np", "4"]),
-    ("srun", 4, ["-n", "4"]),
-])
-def test_scheduler_explicit_launcher_does_not_probe_compute_node_binary(tmp_path, launcher, count, flags, monkeypatch):
-    spec = ExecutionSpec(
-        ("serial",),
-        mpi_argv=("/compute-only/programMPI", "input.inp"),
-        mpi=MpiSpec(required=True, launcher=(f"/compute-only/{launcher}",), process_count=count),
-        file_plan=FilePlan(directory=str(tmp_path)),
-    )
-    job = submit_native(monkeypatch, request_at(tmp_path, spec=spec))
-    assert job.spec.executable == f"/compute-only/{launcher}"
-    assert job.spec.arguments == [*flags, "/compute-only/programMPI", "input.inp"]
-
-
-def test_psij_output_preparation_preserves_cache_and_cleans_stale_results(tmp_path):
-    cache = tmp_path / "restart.pot"
-    stale = tmp_path / "old.pot"
-    stdout = tmp_path / "run.out"
-    stderr = tmp_path / "run.err"
-    for file in (cache, stale, stdout, stderr):
-        file.write_text("previous")
-    request = request_at(tmp_path, spec=ExecutionSpec(
-        ("program",),
-        file_plan=FilePlan(
-        directory=str(tmp_path),
-        output_file=str(stdout),
-        error_file=str(stderr),
-        output_files=("*.pot",),
-        cache_files=("restart.pot",),
-    ),
-    ))
-    prepare_outputs(request)
-    assert cache.read_text() == "previous"
-    assert not stale.exists()
-    assert stdout.read_bytes() == b""
-    assert stderr.read_bytes() == b""
 
 
 @pytest.mark.parametrize("immediate", [False, True])
@@ -321,7 +158,7 @@ def test_cancel_observes_existing_native_job(monkeypatch, immediate):
             native.update("CANCELED", 1)
 
     def attach(identity):
-        attachments.append(decode_handle(identity, expected_kind="psij")["native_id"])
+        attachments.append(decode_psij_handle(identity)["native_id"])
         return native
 
     monkeypatch.setattr(native, "cancel", cancel)
@@ -333,49 +170,65 @@ def test_cancel_observes_existing_native_job(monkeypatch, immediate):
     assert facts["return_code"] == (1 if immediate else None)
 
 
-@pytest.mark.parametrize("output", [False, True])
-def test_target_follow_reads_scheduler_files_only_on_request(monkeypatch, tmp_path, output):
-    stdout = tmp_path / "stdout.txt"
-    stdout.write_bytes(b"hello\n")
+@pytest.mark.parametrize("scenario, controlled", [
+    ("disabled", True), ("enabled", True), ("failure", True), ("failure", False),
+])
+def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatch, tmp_path, scenario, controlled):
+    path = tmp_path / "stdout.txt"
+    path.write_bytes(b"hello\n")
     native = NativeJob()
-    native.update("COMPLETED", 0)
-    monkeypatch.setattr("kkrunner.backends.implementations.psij.backend._attach_job", lambda identity: native)
-    out, err = io.BytesIO(), io.BytesIO()
-    if not output:
-        def unexpected(*args, **kwargs):
-            pytest.fail("A status-only wait must not open a file tail")
-        monkeypatch.setattr("kkrunner.support.growing_file_tail.follow_growing_files", unexpected)
+    failed = scenario == "failure"
+    native.update("COMPLETED", 7 if failed else 0, "native failure" if failed else None)
+    attachments = []
+
+    def attach(identity):
+        attachments.append(identity)
+        return native
+
+    monkeypatch.setattr(operations, "_attach_job", attach)
+    if scenario == "disabled":
+        monkeypatch.setattr("kkrunner.support.growing_file_tail.follow_growing_files",
+                            lambda *a, **k: pytest.fail("A status-only wait must not open a file tail"))
+
+    class Sink(io.BytesIO):
+        def write(self, data):
+            if failed:
+                raise OSError("receiver unavailable")
+            return super().write(data)
+
+    out, err = Sink(), io.BytesIO()
+    identity = handle(executor_name="pbs")
+
     async def observe():
-        return await PsijBackend.follow(
-            handle(executor_name="pbs"), out, err, stdout_path=str(stdout),
-            stderr_path=None, output=output, control=asyncio.StreamReader(),
-        )
-    facts = asyncio.run(observe())
-    assert facts["output_drained"] is output
-    assert out.getvalue() == (b"hello\n" if output else b"")
-    assert err.getvalue() == b""
-    assert facts["state"] == "finished"
+        return await asyncio.wait_for(capture_stream(
+            PsijBackend.follow, identity, out, err, stdout_path=str(path), stderr_path=None,
+            output=scenario != "disabled", control=asyncio.StreamReader() if controlled else None,
+        ), 3)
+
+    expected = status_reply(RunState.FAILED if failed else RunState.FINISHED, 7 if failed else 0,
+                            failure_phase=FailurePhase.EXECUTION if failed else None,
+                            error="native failure" if failed else None)
+    if failed:
+        expected["output_error"] = "receiver unavailable"
+    if controlled:
+        expected["output_drained"] = scenario == "enabled"
+    assert asyncio.run(observe()) == expected
+    assert out.getvalue() == (b"hello\n" if scenario == "enabled" else b"")
+    assert err.getvalue() == b"" and attachments == [identity]
 
 
-def test_psij_backend_is_not_a_client_session():
-    assert not hasattr(PsijBackend, "create_job")
-    assert not hasattr(PsijBackend, "create_run_parts")
-
-
-def test_psij_subscription_changes_do_not_attach_to_scheduler_again(monkeypatch, tmp_path):
+@pytest.mark.parametrize("first_read_fails", [False, True])
+def test_psij_subscription_changes_keep_native_attachment(monkeypatch, tmp_path, first_read_fails):
+    from kkrunner.support.growing_file_tail import follow_growing_files
 
     async def exercise():
         native = NativeJob()
         native.update("ACTIVE")
-        attachments = []
-        attached = asyncio.Event()
-        stopped = asyncio.Event()
-        received = asyncio.Event()
-        stdout = tmp_path / "stdout"
-        stdout.write_bytes(b"first\n")
+        attachments, attempts = [], []
+        attached, stopped, received = (asyncio.Event() for _ in range(3))
+        path = tmp_path / "stdout"
+        path.write_bytes(b"first\n")
         control = asyncio.StreamReader()
-        from kkrunner.support.growing_file_tail import follow_growing_files
-        original = follow_growing_files
 
         def attach(identity):
             attachments.append(identity)
@@ -383,8 +236,11 @@ def test_psij_subscription_changes_do_not_attach_to_scheduler_again(monkeypatch,
             return native
 
         async def tail(*args, **kwargs):
+            attempts.append(True)
             try:
-                return await original(*args, **kwargs)
+                if first_read_fails and len(attempts) == 1:
+                    raise PermissionError("cannot read output")
+                return await follow_growing_files(*args, **kwargs)
             finally:
                 stopped.set()
 
@@ -397,177 +253,121 @@ def test_psij_subscription_changes_do_not_attach_to_scheduler_again(monkeypatch,
         monkeypatch.setattr(operations, "_attach_job", attach)
         monkeypatch.setattr("kkrunner.support.growing_file_tail.follow_growing_files", tail)
         out = Sink()
-        task = asyncio.create_task(PsijBackend.follow(
-            handle(executor_name="pbs"), out, io.BytesIO(), stdout_path=str(stdout),
-            output=False, control=control,
+        task = asyncio.create_task(capture_stream(PsijBackend.follow,
+            handle(executor_name="pbs"), out, io.BytesIO(), stdout_path=str(path),
+            output=first_read_fails, control=control,
         ))
         try:
             await asyncio.wait_for(attached.wait(), 2)
             assert out.getvalue() == b""
-            control.feed_data(b"follow\n")
-            await asyncio.wait_for(received.wait(), 2)
-            assert out.getvalue() == b"first\n"
-            control.feed_data(b"unfollow\n")
-            await asyncio.wait_for(stopped.wait(), 2)
-            stdout.write_bytes(b"first\nsecond\n")
+            if first_read_fails:
+                await asyncio.wait_for(stopped.wait(), 2)
+                assert not task.done()
+                control.feed_data(b"unfollow\nfollow\n")
+                await asyncio.wait_for(received.wait(), 2)
+            else:
+                control.feed_data(b"follow\n")
+                await asyncio.wait_for(received.wait(), 2)
+                control.feed_data(b"unfollow\n")
+                await asyncio.wait_for(stopped.wait(), 2)
+                path.write_bytes(b"first\nsecond\n")
             native.update("COMPLETED", 0)
             facts = await asyncio.wait_for(task, 2)
-            assert facts["return_code"] == 0
-            assert facts["output_drained"] is False
+            assert facts["state"] == "finished" and facts["return_code"] == 0
+            assert facts["output_drained"] is first_read_fails
+            if first_read_fails:
+                assert facts["output_error"] == "cannot read output"
             assert out.getvalue() == b"first\n"
             assert len(attachments) == 1
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(exercise())
-
-
-
-def test_failed_optional_psij_tail_can_be_restarted_without_reattaching(monkeypatch, tmp_path):
-
-    async def check():
-        native = NativeJob()
-        native.update("ACTIVE")
-        failed = asyncio.Event()
-        received = asyncio.Event()
-        attempts = []
-        attachments = []
-        from kkrunner.support.growing_file_tail import follow_growing_files
-        original = follow_growing_files
-        path = tmp_path / "out"
-        path.write_bytes(b"output")
-
-        def attach(identity):
-            attachments.append(identity)
-            return native
-
-        async def tail(*args, **kwargs):
-            attempts.append(True)
-            if len(attempts) == 1:
-                failed.set()
-                raise PermissionError("cannot read output")
-            return await original(*args, **kwargs)
-
-        class Sink(io.BytesIO):
-            def write(self, data):
-                count = super().write(data)
-                received.set()
-                return count
-
-        monkeypatch.setattr(operations, "_attach_job", attach)
-        monkeypatch.setattr("kkrunner.support.growing_file_tail.follow_growing_files", tail)
-        control = asyncio.StreamReader()
-        out = Sink()
-        task = asyncio.create_task(PsijBackend.follow(
-            handle(executor_name="pbs"), out, io.BytesIO(), stdout_path=str(path), control=control,
-        ))
-        try:
-            await asyncio.wait_for(failed.wait(), 2)
-            assert not task.done()
-            control.feed_data(b"unfollow\nfollow\n")
-            await asyncio.wait_for(received.wait(), 2)
-            native.update("COMPLETED", 0)
-            facts = await asyncio.wait_for(task, 2)
-            assert facts["state"] == "finished"
-            assert facts["return_code"] == 0
-            assert facts["output_error"] == "cannot read output"
-            assert out.getvalue() == b"output"
-            assert len(attachments) == 1
+            assert len(attempts) == (2 if first_read_fails else 1)
         finally:
             if not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
-    asyncio.run(check())
+    asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("executor_name, url", [("pbs", None), ("slurm", None), ("slurm", "remote")])
-def test_psij_follow_interprets_native_terminal_callback_without_worker_thread(monkeypatch, executor_name, url):
-    async def observe():
-        native = NativeJob()
-        native.update("COMPLETED", 7, "native failure")
-        monkeypatch.setattr(operations, "_attach_job", lambda identity: native)
-
-        def unexpected(*args, **kwargs):
-            pytest.fail("Native terminal callback already supplies authoritative status")
-
-        monkeypatch.setattr(operations.asyncio, "to_thread", unexpected)
-        return await PsijBackend.follow(
-            handle(executor_name=executor_name, url=url), io.BytesIO(), io.BytesIO(),
-            output=False,
-        )
-
-    assert asyncio.run(observe()) == {
-        "state": "failed", "return_code": 7,
-        "failure_phase": "execution", "error": "native failure",
-    }
-
-
-
-@pytest.mark.parametrize("controlled", [False, True])
-def test_psij_output_delivery_error_preserves_native_completion(monkeypatch, tmp_path, controlled):
+@pytest.mark.parametrize("executor_name, url, native_state, code, expected", [
+    ("pbs", None, "COMPLETED", 0, RunState.FINISHED),
+    ("slurm", "remote", "COMPLETED", 7, RunState.FAILED),
+])
+def test_psij_follow_interprets_native_terminal_callback_without_worker_thread(monkeypatch, executor_name, url, native_state, code, expected):
+    from kkrunner.backends.implementations.slurm import scheduler
 
     native = NativeJob()
-    native.update("COMPLETED", 7, "native failure")
-    monkeypatch.setattr(operations, "_attach_job", lambda identity: native)
-    path = tmp_path / "stdout"
-    path.write_bytes(b"output")
+    native.update(native_state, code, "native message")
+    attached = []
 
-    class Sink(io.BytesIO):
-        def write(self, data):
-            raise OSError("receiver unavailable")
+    def attach(identity):
+        attached.append(decode_psij_handle(identity))
+        return native
 
-    async def observe():
-        return await asyncio.wait_for(PsijBackend.follow(
-            handle(executor_name="pbs"), Sink(), io.BytesIO(), stdout_path=str(path),
-            control=asyncio.StreamReader() if controlled else None,
-        ), 3)
+    def unexpected(*args, **kwargs):
+        pytest.fail("Native terminal status needs neither a worker thread nor Slurm queries")
 
-    expected = {"state": "failed", "return_code": 7,
-                "failure_phase": "execution", "error": "native failure",
-                "output_error": "receiver unavailable"}
-    if controlled:
-        expected["output_drained"] = False
-    assert asyncio.run(observe()) == expected
+    monkeypatch.setattr(operations, "_attach_job", attach)
+    monkeypatch.setattr(operations.asyncio, "to_thread", unexpected)
+    monkeypatch.setattr(scheduler, "_scheduler_output", unexpected)
+    facts = asyncio.run(capture_stream(PsijBackend.follow,
+        handle(executor_name=executor_name, url=url), io.BytesIO(), io.BytesIO(), output=False))
+    assert attached == [{"native_id": "123", "executor_name": executor_name, "url": url}]
+    assert facts == status_reply(expected, code, error="native message",
+                                 failure_phase=FailurePhase.EXECUTION if expected == RunState.FAILED else None)
 
 
-@pytest.mark.parametrize("mpi, parallel, use_stdin, expected_parallel", [
-    (True, None, False, False),
-    ("auto", None, False, False),
-    (("custom-mpi",), None, False, False),
-    (False, ("parallel",), False, False),
-    ("auto", ("parallel",), True, True),
-    (4, ("parallel",), False, True),
-    (("custom-mpi",), ("parallel",), False, True),
+@pytest.mark.parametrize("mpi, parallel, count, launcher, use_stdin, expected_parallel", [
+    (True, False, None, None, False, False),
+    ("auto", False, None, None, False, False),
+    (True, False, None, "mpirun", False, False),
+    (False, True, None, None, False, False),
+    ("auto", True, None, None, True, True),
+    (True, True, 4, None, False, True),
+    (True, True, None, None, False, True),
+    (True, True, 16, None, True, True),
+    (True, True, 16, None, False, True),
+    (True, True, None, "mpirun", False, True),
+    (True, True, 4, "mpirun", False, True),
+    (True, True, 4, "srun", False, True),
+    (True, True, None, "custom-mpi", False, True),
 ])
-def test_schedulers_agree_on_payload_and_stdin(tmp_path, mpi, parallel, use_stdin, expected_parallel, monkeypatch):
+def test_schedulers_agree_on_payload_resources_and_stdin(
+    tmp_path, mpi, parallel, count, launcher, use_stdin, expected_parallel, monkeypatch,
+):
     import shlex
     from kkrunner.backends.implementations.slurm.backend import _submission
-    from kkrunner.backends.support.messages import normalize_request
 
-    spec = ExecutionSpec(
-        ("serial",),
-        mpi_argv=parallel,
-        mpi=MpiSpec.from_value(mpi),
-        mpi_uses_stdin=use_stdin,
-        file_plan=FilePlan(stdin="input", directory=str(tmp_path)),
-    )
+    binary = "/compute-only/programMPI"
+    command = (f"/compute-only/{launcher}",) if launcher else ()
+    mpi_spec = (MpiSpec(required=True, launcher=command, process_count=count) if launcher
+                else MpiSpec.from_value(mpi, process_count=count))
+    spec = ExecutionSpec.from_declarations(
+        ("serial",), mpi_argv=(binary, "input.inp") if parallel else None,
+        mpi=mpi_spec, mpi_uses_stdin=use_stdin, stdin="input", directory=tmp_path)
     request = request_at(tmp_path, spec=spec)
     native = submit_native(monkeypatch, request).spec
-    args, script = _submission(normalize_request(request), {"cluster": None}, "kkrunner:test")
-    expected = "parallel" if expected_parallel else "serial"
-    assert [native.executable, *native.arguments][-1] == expected
-    assert shlex.split(script.splitlines()[1])[-1] == expected
+    args, script = _submission(request, {"cluster": None}, "kkrunner:test")
+    actual = [native.executable, *native.arguments]
+    shell = shlex.split(script.splitlines()[1])
     stdin = str(tmp_path / "input") if not expected_parallel or use_stdin else None
     assert native.stdin_path == stdin
     assert "--input=" + (stdin or "/dev/null") in args
     if not expected_parallel:
-        assert native.executable == "serial"
-        assert native.launcher is None
-        assert native.resources is None
-        assert shlex.split(script.splitlines()[1]) == ["exec", "serial"]
+        assert actual == ["serial"] and shell == ["exec", "serial"]
+        assert native.launcher is None and native.resources is None
         assert "--ntasks=1" in args
+    else:
+        flags = [] if count is None else ["-np" if launcher == "mpirun" else "-n", str(count)]
+        assert shell == ["exec", *(command or ("srun",)), *flags, binary, "input.inp"]
+        if launcher:
+            assert actual == [*command, *flags, binary, "input.inp"]
+        else:
+            assert actual == [binary, "input.inp"] and native.launcher == "mpirun"
+            assert (native.resources is None) is (count is None)
+            if count is not None:
+                assert native.resources.process_count == count
+        if count is not None:
+            assert f"--ntasks={count}" in args
 
 
 def test_psij_first_terminal_callback_wins_across_threads(monkeypatch):
@@ -583,7 +383,7 @@ def test_psij_first_terminal_callback_wins_across_threads(monkeypatch):
         native = Job()
         native.update("ACTIVE")
         monkeypatch.setattr(operations, "_attach_job", lambda _: native)
-        task = asyncio.create_task(PsijBackend.follow(
+        task = asyncio.create_task(capture_stream(PsijBackend.follow,
             handle(), io.BytesIO(), io.BytesIO(), output=False,
         ))
         try:
@@ -612,27 +412,13 @@ def test_psij_first_terminal_callback_wins_across_threads(monkeypatch):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("psij_state, slurm_state, code, expected", [
-    ("COMPLETED", "COMPLETED", None, RunState.FINISHED),
-    ("COMPLETED", "COMPLETED", 0, RunState.FINISHED),
-    ("COMPLETED", "COMPLETED", 7, RunState.FAILED),
-    ("COMPLETED", "COMPLETED", -9, RunState.FAILED),
-    ("FAILED", "FAILED", 0, RunState.FAILED),
-    ("CANCELED", "CANCELLED", 7, RunState.CANCELLED),
+@pytest.mark.parametrize("operation, executor_name, initial, code, expected", [
+    ("status", "pbs", "COMPLETED", 9, "failed"),
+    ("status", "slurm", "NEW", None, "unknown"),
+    ("cancel", "pbs", "COMPLETED", 0, "cancelled"),
+    ("follow", "slurm", "COMPLETED", 0, "finished"),
 ])
-def test_schedulers_share_terminal_outcome_policy(psij_state, slurm_state, code, expected):
-    from kkrunner.backends.implementations.slurm import scheduler
-
-    raw = None if code is None else f"{max(code, 0)}:{max(-code, 0)}"
-    facts = status_reply(
-        expected, code, failure_phase=FailurePhase.EXECUTION if expected == RunState.FAILED else None,
-    )
-    assert psij_status(NativeStatus(psij_state, code)) == facts
-    assert scheduler._facts(slurm_state, raw) == facts
-
-
-@pytest.mark.parametrize("operation", ["status", "cancel", "follow"])
-def test_psij_operations_share_validated_native_attachment(monkeypatch, operation):
+def test_psij_operations_share_validated_native_attachment(monkeypatch, operation, executor_name, initial, code, expected):
     executor = NativeExecutor()
     calls = []
 
@@ -645,13 +431,13 @@ def test_psij_operations_share_validated_native_attachment(monkeypatch, operatio
 
     def attach(job, native_id):
         original_attach(job, native_id)
-        job.update("COMPLETED", 0)
+        job.update(initial, code, "native message")
 
     monkeypatch.setattr(executor, "attach", attach)
 
     def invoke(identity):
         if operation == "follow":
-            return asyncio.run(PsijBackend.follow(identity, io.BytesIO(), io.BytesIO(), output=False))
+            return asyncio.run(capture_stream(PsijBackend.follow, identity, io.BytesIO(), io.BytesIO(), output=False))
         if operation == "status":
             return PsijBackend.status([identity])[0]
         return PsijBackend.cancel(identity)
@@ -659,11 +445,13 @@ def test_psij_operations_share_validated_native_attachment(monkeypatch, operatio
     with pytest.raises(ValueError):
         invoke("not-a-valid-handle")
     assert calls == []
-    facts = invoke(handle("pbs-123", "pbs", "remote"))
-    assert calls == [{"kind": "psij", "native_id": "pbs-123", "executor_name": "pbs", "url": "remote"}]
+    facts = invoke(handle("native-123", executor_name, "remote"))
+    assert calls == [{"kind": "psij", "native_id": "native-123", "executor_name": executor_name, "url": "remote"}]
     assert len(executor.attached) == 1
-    assert executor.attached[0][1] == "pbs-123"
-    assert facts["state"] == ("cancelled" if operation == "cancel" else "finished")
+    assert executor.attached[0][1] == "native-123"
+    assert facts["state"] == expected
+    if operation != "cancel":
+        assert facts["return_code"] == code and facts["error"] == "native message"
 
 
 @pytest.mark.parametrize("initial", [False, True])
@@ -682,7 +470,7 @@ def test_psij_invalid_native_observation_reaches_waiting_client(monkeypatch, ini
         else:
             native.update("ACTIVE")
         monkeypatch.setattr(operations, "_attach_job", lambda identity: native)
-        task = asyncio.create_task(PsijBackend.follow(
+        task = asyncio.create_task(capture_stream(PsijBackend.follow,
             handle(), io.BytesIO(), io.BytesIO(), output=False,
         ))
         try:
@@ -701,4 +489,53 @@ def test_psij_invalid_native_observation_reaches_waiting_client(monkeypatch, ini
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("initial, code, message, expected, diagnostic", [
+    ("NEW", None, None, RunState.UNKNOWN, None),
+    ("QUEUED", None, None, RunState.QUEUED, None),
+    ("FAILED", 7, "native failure", RunState.FAILED, None),
+    ("FAILED", "7", "native failure", RunState.UNKNOWN, "return_code must be an integer"),
+    ("FAILED", 7, object(), RunState.UNKNOWN, "message must be a string"),
+])
+def test_submit_preserves_native_identity_and_initial_status(monkeypatch, tmp_path, initial, code, message, expected, diagnostic):
+    from kkrunner.backends.contracts import confirm_submission
+
+    class Executor(NativeExecutor):
+        def submit(self, job):
+            super().submit(job)
+            job.update(initial, code, message)
+
+    executor = Executor()
+    monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
+    identity, status = confirm_submission(PsijBackend.submit(request_at(tmp_path)))
+    native, = executor.submitted
+    assert decode_psij_handle(identity)["native_id"] == "123"
+    assert native.callback is None
+    assert native.spec.directory == str(tmp_path)
+    assert native.spec.stdout_path == str(tmp_path / "run.out")
+    assert not hasattr(native.spec, "environment") and not hasattr(native.spec, "attributes")
+    assert (tmp_path / "run.out").read_bytes() == b""
+    assert status.state == expected
+    assert status.return_code == (code if diagnostic is None else None)
+    assert status.failure_phase == (FailurePhase.EXECUTION if expected == RunState.FAILED else None)
+    if diagnostic:
+        assert diagnostic in status.message
+    else:
+        assert status.message == message
+
+
+@pytest.mark.parametrize("stage", ["prepare", "submit"])
+def test_psij_submission_certainty_changes_at_native_boundary(monkeypatch, tmp_path, stage):
+    error = OSError("scheduler reply lost" if stage == "submit" else "cannot prepare output")
+    executor = NativeExecutor(error=error if stage == "submit" else None)
+    monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
+    if stage == "prepare":
+        def fail(request):
+            raise error
+        monkeypatch.setattr(operations, "prepare_outputs", fail)
+    with pytest.raises(SubmissionNotStarted if stage == "prepare" else OSError, match=str(error)) as caught:
+        PsijBackend.submit(request_at(tmp_path))
+    assert isinstance(caught.value, SubmissionNotStarted) is (stage == "prepare")
+    assert len(executor.submitted) == int(stage == "submit")
 

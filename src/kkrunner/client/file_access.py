@@ -2,6 +2,8 @@
 
 import os
 import posixpath
+import stat
+from itertools import chain
 from pathlib import Path
 from subprocess import SubprocessError
 
@@ -13,35 +15,34 @@ from kkrunner.files.snapshots import snapshot_request
 from kkrunner.files import transport
 
 
-def plan_result_downloads(mapping, files, versions, *, overwrite=False):
-    """Resolve and group literal destinations before any transfer or reservation."""
+def plan_result_downloads(mapping, files, version_at=None, *, overwrite=False, existing=()):
+    """Group destinations; a None source denotes verification of existing contents."""
     if mapping is None:
         raise ValueError("Remote file access requires a committed file mapping")
-    mapping.validate()
     remote_root = mapping.remote_root
     transfers, errors = {}, {}
-    for path, recorded in files.items():
+    for path, recorded in chain(files.items(), ((path, None) for path in existing)):
         try:
-            local = os.path.abspath(os.fspath(path))
-            destination = directory_entry_path(local)
-            if overwrite and recorded is not None:
-                # Normal collection replaces the final entry, not its symlink target.
-                Path(destination).relative_to(mapping.local_root)
-                remote = recorded
+            destination = directory_entry_path(path)
+            if not Path(destination).is_relative_to(mapping.local_root):
+                raise ValueError(f"Local path {destination} is outside mapped root {mapping.local_root}")
+            if path in existing or overwrite and recorded is not None:
+                # Publication replaces the final entry, not its symlink target.
+                remote = None if path in existing else recorded
             else:
-                remote = mapping.map_local(local, recorded=recorded)
-            remote = posixpath.normpath(posixpath.join(remote_root, remote))
-            if (remote == remote_root
-                    or posixpath.commonpath((remote_root, remote)) != remote_root):
-                raise ValueError(f"File {remote} is outside source root {remote_root}")
+                remote = mapping.map_local(path, recorded=recorded)
+            if remote is not None:
+                if (remote == remote_root
+                        or posixpath.commonpath((remote_root, remote)) != remote_root):
+                    raise ValueError(f"File {remote} is outside source root {remote_root}")
         except (OSError, SubprocessError) as exc:
             errors[path] = exc
             continue
         previous, digest, aliases = transfers.get(destination, (remote, None, []))
         if previous != remote:
             raise ValueError(f"Different result sources map to {destination}")
-        for key in (path, destination):
-            version = versions.get(key)
+        for key in (path,) if path == destination else (path, destination):
+            version = version_at(key) if version_at is not None else None
             if version is None or version.digest is None:
                 continue
             if digest is not None and digest != version.digest:
@@ -54,20 +55,29 @@ def plan_result_downloads(mapping, files, versions, *, overwrite=False):
 
 def download_result_files(target, transfers, *, source_directory, destination_directory,
                           overwrite, mark, digest=True, best_effort=False):
-    """Publish transport-verified receipts, including interrupted batches."""
+    """Execute a canonical retrieval plan and publish results to its aliases."""
     if not transfers:
         return
-    received = {}
-    expected_digests = {path: expected for path, (_, expected, _) in transfers.items()
-                        if expected is not None}
+    received, members = {}, []
     error = batch_error = None
     try:
-        transport.get_files(
-            target, [(remote, path) for path, (remote, _, _) in transfers.items()],
-            source_directory=source_directory, destination_directory=destination_directory,
-            results=received, digest=digest, overwrite=overwrite,
-            expected_digests=expected_digests, best_effort=best_effort,
-        )
+        for path, (remote, expected, _) in transfers.items():
+            if remote is not None:
+                members.append((remote, path, expected if expected is not None else digest))
+                continue
+            try:
+                if (directory_entry_path(path) != path or expected is None
+                        or not stat.S_ISREG(os.lstat(path).st_mode)):
+                    raise FileVersionCaptureError(f"Cannot verify historical file: {path}")
+                received[path] = FileVersion.capture(path, expected=FileVersion(None, expected))
+            except (OSError, ValueError) as exc:
+                received[path] = str(exc)
+        if members:
+            transport.get_files(
+                target, members,
+                source_directory=source_directory, destination_directory=destination_directory,
+                results=received, overwrite=overwrite, best_effort=best_effort,
+            )
     except (OSError, SubprocessError, RuntimeError) as exc:
         if not best_effort:
             raise
@@ -78,17 +88,19 @@ def download_result_files(target, transfers, *, source_directory, destination_di
                 continue
             result = received.get(destination, batch_error)
             for path in aliases:
-                try:
-                    if isinstance(result, FileVersion):
+                if isinstance(result, FileVersion):
+                    try:
                         mark(path, "available", version=result)
-                    else:
-                        mark(path, "failed", result)
+                        continue
+                    except FileVersionCaptureError as exc:
+                        message = str(exc)
                         if not best_effort and error is None:
-                            error = OSError(result)
-                except FileVersionCaptureError as exc:
-                    mark(path, "failed", str(exc))
-                    if not best_effort and error is None:
-                        error = exc
+                            error = exc
+                else:
+                    message = result
+                mark(path, "failed", message)
+                if not best_effort and error is None:
+                    error = OSError(message)
     if error is not None and not best_effort:
         raise error
 
@@ -106,15 +118,13 @@ def snapshot_file(run, file, *, destination=None):
     mapping = files.mapping
     source_root = None
     if mapping is not None:
-        mapping.validate()
+        mapping.check_local_root()
         if local:
             root = Path(mapping.local_root)
             path = root / relative_local_path(path, root)
         else:
             source_root = mapping.remote_root
             path = mapping.map_local(path, recorded=entry.remote_path if entry.local_path == path else None)
-            if not posixpath.isabs(path):
-                raise ValueError(f"Remote snapshot path must be absolute: {path}")
     elif not local:
         raise ValueError("Remote file access requires a committed file mapping")
     return transport.snapshot_file(
@@ -123,37 +133,46 @@ def snapshot_file(run, file, *, destination=None):
     )
 
 
-def _remote_cleanup(run, paths, *, expected=None):
+def deletion_candidates(files, *, remote=False, selected=None):
+    """Return exact declared deletion names and kinds, without expanding patterns.
+
+    Keep remote confirmation keys as recorded: normalizing them here could
+    hide parent traversal or change the names authorized by the caller.
+    A selected subset is validated independently of unrelated declarations.
+    """
+    declared = {}
+    for entry in files.namespace_entries():
+        path = entry.remote_path if remote else entry.local_path
+        if path is None or entry.is_pattern() or (selected is not None and path not in selected):
+            continue
+        kind = "directory" if entry.kind == "tree" else entry.kind
+        if declared.setdefault(path, kind) != kind:
+            raise ValueError(f"Contradictory declared kinds for {path}")
+    return declared
+
+
+def _remote_cleanup(run, expected=None):
     """Operate on declared remote files, including TAUDIR outside the run directory."""
     target = run.execution.target
     if not transport.requires_file_transfer(target, shared_filesystem=run.files.shared_filesystem):
         raise ValueError("Remote-file cleanup requires a separate target filesystem")
-    paths = tuple(paths)
-    if not paths:
+    declared = deletion_candidates(run.files, remote=True, selected=expected)
+    if expected is not None and declared.keys() != expected.keys():
+        raise ValueError("Only declared remote manifest paths may be deleted")
+    if not declared:
         return ()
-    selected = set(paths)
-    declared = {}
-    for entry in run.files.namespace_entries():
-        if entry.remote_path is None or entry.remote_path not in selected or entry.is_pattern():
-            continue
-        kind = "directory" if entry.kind == "tree" else entry.kind
-        previous = declared.setdefault(entry.remote_path, kind)
-        if previous != kind:
-            raise ValueError(f"Contradictory declared kinds for {entry.remote_path}")
-    if selected != declared.keys() or len(paths) != len(selected):
-        raise ValueError("Only distinct, declared remote manifest paths may be inspected or deleted")
     # Authorization uses the persisted names. Only the target resolves
     # those names to filesystem paths; confirmation keys remain unchanged.
     return tuple(target.call(
         Operation.standalone(remote_file_cleanup),
-        paths, expected=expected, kinds=declared,
+        declared, expected=expected,
         rpc_timeout=45 if expected is not None else 15,
     ))
 
 
-def inspect_remote_files(run, paths):
-    """Retrieve exact remote file identities for a deletion confirmation."""
-    return _remote_cleanup(run, paths)
+def inspect_remote_files(run):
+    """Review all declared remote files."""
+    return _remote_cleanup(run)
 
 
 def delete_remote_files(run, expected):
@@ -162,4 +181,4 @@ def delete_remote_files(run, expected):
     A transport timeout does not establish whether the remote deletion
     occurred. Inspect the paths again before making another request.
     """
-    return _remote_cleanup(run, expected, expected=expected)
+    return _remote_cleanup(run, expected)

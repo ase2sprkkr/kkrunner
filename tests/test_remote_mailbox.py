@@ -1,4 +1,3 @@
-import hashlib
 from uuid import uuid4
 
 import pytest
@@ -18,37 +17,46 @@ def isolated_mailbox(tmp_path, monkeypatch):
 
 
 def _handle(tmp_path, key):
-    return encode_handle({
-        "kind": "kkrunner",
+    return encode_handle("kkrunner", {
         "identity": ProcessIdentity(123, 456, "epoch").to_dict(),
         "receipt_id": key,
         "socket_path": str(tmp_path / "socket"),
     })
 
 
-def test_state_becomes_terminal_receipt_in_the_same_file(tmp_path, monkeypatch):
-    key = uuid4().hex
+@pytest.mark.parametrize("running", [True, None])
+def test_state_becomes_terminal_receipt_in_the_same_file(tmp_path, monkeypatch, running):
+    submission = uuid4().hex
+    key = remote_mailbox.receipt_id_for_submission(submission)
     handle = _handle(tmp_path, key)
-    monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: True)
-    assert remote_mailbox.read_state(key) is None
+    monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: running)
+    assert remote_mailbox.read_receipt(key) is None
     running = status_reply(RunState.RUNNING)
-    remote_mailbox.publish_state(key, running)
+    remote_mailbox.publish_state(key, running, handle)
     path = remote_mailbox._path(key)
     assert list(tmp_path.rglob("*.json")) == [path]
-    assert remote_mailbox.read_state(key) == running
+    assert remote_mailbox.read_receipt(key)["status"] == running
+    assert SupervisedBackend.recover(submission, {}) == {"remote_id": handle}
     assert not SupervisedBackend.acknowledge(handle)
     pending = status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, output_pending=True)
-    remote_mailbox.publish_state(key, pending)
-    assert remote_mailbox.read_state(key) == pending
+    remote_mailbox.publish_state(key, pending, handle)
+    assert remote_mailbox.read_receipt(key)["status"] == pending
     assert not SupervisedBackend.acknowledge(handle)
     expected = status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, file_error="sync failed")
-    remote_mailbox.publish_state(key, expected)
+    remote_mailbox.publish_state(key, expected, handle)
     assert list(tmp_path.rglob("*.json")) == [path]
-    assert remote_mailbox.read_state(key) == expected
-    assert remote_mailbox.read_state(key) == expected
+    assert remote_mailbox.read_receipt(key)["status"] == expected
+    assert SupervisedBackend.status([handle])[0] == expected
+    assert SupervisedBackend.status([handle])[0] == expected
+    assert SupervisedBackend.recover(submission, {}) == {"remote_id": handle}
+    # The receipt is bound to the opaque identity, not merely its filename.
+    wrong = _handle(tmp_path / "other", key)
+    assert SupervisedBackend.status([wrong])[0]["state"] == "unknown"
+    assert not SupervisedBackend.acknowledge(wrong)
     assert SupervisedBackend.acknowledge(handle)
     assert not SupervisedBackend.acknowledge(handle)
-    assert remote_mailbox.read_state(key) is None
+    assert remote_mailbox.read_receipt(key) is None
+    assert SupervisedBackend.recover(submission, {}) is None
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -69,17 +77,17 @@ def test_state_publication_syncs_only_required_directories(tmp_path, monkeypatch
     monkeypatch.setattr(durability, "fsync_directory", sync)
     if interrupted:
         with pytest.raises(OSError, match="directory preparation failed"):
-            remote_mailbox.publish_state(key, status_reply(RunState.RUNNING))
+            remote_mailbox.publish_state(key, status_reply(RunState.RUNNING), "job")
         assert path.parent.is_dir()
         assert not path.exists()
-        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
+        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0), "job")
         assert synced == [path.parent.parent, path.parent.parent, path.parent]
     else:
-        remote_mailbox.publish_state(key, status_reply(RunState.RUNNING))
+        remote_mailbox.publish_state(key, status_reply(RunState.RUNNING), "job")
         assert synced == [path.parent.parent, path.parent]
         synced.clear()
-        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0, output_pending=True))
-        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
+        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0, output_pending=True), "job")
+        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0), "job")
         assert synced == [path.parent, path.parent]
 
 
@@ -101,30 +109,26 @@ def test_state_rejects_noncanonical_facts(changes):
 
     key = uuid4().hex
     facts = status_reply(RunState.FINISHED, 0)
-    remote_mailbox.publish_state(key, facts)
+    remote_mailbox.publish_state(key, facts, "job")
     for name, value in changes.items():
         if value is ...:
             facts.pop(name)
         else:
             facts[name] = value
-    with pytest.raises(ValueError):
-        remote_mailbox.publish_state(uuid4().hex, facts)
-    remote_mailbox._path(key).write_text(json.dumps(facts))
+    remote_mailbox._path(key).write_text(json.dumps({"remote_id": "job", "status": facts}))
     with pytest.raises(ValueError, match="Invalid supervisor state"):
-        remote_mailbox.read_state(key)
+        remote_mailbox.read_receipt(key)
 
 
-def test_rejects_invalid_id_and_unpublishable_state(tmp_path):
+def test_rejects_invalid_receipt_id(tmp_path):
     with pytest.raises(ValueError, match="receipt ID"):
-        remote_mailbox.read_state("../outside")
-    with pytest.raises(ValueError, match="supervisor state"):
-        remote_mailbox.publish_state(uuid4().hex, status_reply(RunState.UNKNOWN))
-    assert list(tmp_path.rglob("*.json")) == []
+        remote_mailbox.read_receipt("../outside")
 
 
 @pytest.mark.parametrize("override", (True, False), ids=("explicit", "xdg"))
-def test_submission_ticket_and_receipt_share_state_root(tmp_path, monkeypatch, override):
-    key, receipt_id = uuid4().hex, uuid4().hex
+def test_submission_and_outcome_share_one_receipt(tmp_path, monkeypatch, override):
+    key = uuid4().hex
+    receipt_id = remote_mailbox.receipt_id_for_submission(key)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
     if override:
         root = tmp_path / "explicit"
@@ -132,24 +136,19 @@ def test_submission_ticket_and_receipt_share_state_root(tmp_path, monkeypatch, o
     else:
         monkeypatch.delenv("KKRunner_REMOTE_STATE_DIR", raising=False)
         root = tmp_path / "xdg" / "kkrunner"
-    ticket = root / "remote-submissions" / (hashlib.sha256(key.encode()).hexdigest() + ".json")
     receipt = root / "remote-outcomes" / f"{receipt_id}.json"
     handle = _handle(tmp_path, receipt_id)
-    assert not ticket.exists()
     assert SupervisedBackend.recover(key, {}) is None
-    remote_mailbox.publish_submission(key, handle)
-    assert ticket.is_file()
+    remote_mailbox.publish_state(receipt_id, status_reply(RunState.QUEUED), handle)
+    assert list(root.rglob("*.json")) == [receipt]
     assert SupervisedBackend.recover(key, {}) == {"remote_id": handle}
     facts = status_reply(RunState.FINISHED, 0)
-    remote_mailbox.publish_state(receipt_id, facts)
-    assert receipt.is_file()
-    assert SupervisedBackend.acknowledge_submission(key) is True
-    assert not ticket.exists()
-    assert SupervisedBackend.recover(key, {}) is None
-    assert SupervisedBackend.acknowledge_submission(key) is False
-    assert remote_mailbox.read_state(receipt_id) == facts
+    remote_mailbox.publish_state(receipt_id, facts, handle)
+    assert remote_mailbox.read_receipt(receipt_id) == {"remote_id": handle, "status": facts}
+    assert SupervisedBackend.recover(key, {}) == {"remote_id": handle}
     assert SupervisedBackend.acknowledge(handle) is True
     assert not receipt.exists()
+    assert SupervisedBackend.recover(key, {}) is None
 
 
 def test_status_reads_once_after_liveness_probe(tmp_path, monkeypatch):
@@ -157,14 +156,14 @@ def test_status_reads_once_after_liveness_probe(tmp_path, monkeypatch):
     handle = _handle(tmp_path, key)
     pending = status_reply(RunState.FINISHED, 0, output_pending=True)
     final = status_reply(RunState.FINISHED, 0)
-    remote_mailbox.publish_state(key, pending)
+    remote_mailbox.publish_state(key, pending, handle)
     calls = []
-    read = remote_mailbox.read_state
+    read = remote_mailbox.read_receipt
 
     def exited(self):
         calls.append("probe")
         # Publication may complete during the identity probe.
-        remote_mailbox.publish_state(key, final)
+        remote_mailbox.publish_state(key, final, handle)
         return False
 
     def observe(receipt):
@@ -172,41 +171,53 @@ def test_status_reads_once_after_liveness_probe(tmp_path, monkeypatch):
         return read(receipt)
 
     monkeypatch.setattr(ProcessIdentity, "is_running", exited)
-    monkeypatch.setattr(remote_mailbox, "read_state", observe)
+    monkeypatch.setattr(remote_mailbox, "read_receipt", observe)
     assert SupervisedBackend.status([handle]) == [final]
     assert calls == ["probe", "read"]
-
-
-@pytest.mark.parametrize("running", [True, None])
-def test_acknowledgement_cannot_delete_active_state(tmp_path, monkeypatch, running):
-    key = uuid4().hex
-    handle = _handle(tmp_path, key)
-    monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: running)
-    for facts in (status_reply(RunState.RUNNING), status_reply(RunState.FINISHED, 0, output_pending=True)):
-        remote_mailbox.publish_state(key, facts)
-        assert not SupervisedBackend.acknowledge(handle)
-        assert remote_mailbox.read_state(key) == facts
-    remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0))
-    assert SupervisedBackend.acknowledge(handle)
-    assert not SupervisedBackend.acknowledge(handle)
 
 
 def test_acknowledge_confirmed_exit_after_worker_died_before_publication(tmp_path, monkeypatch):
     key = uuid4().hex
     handle = _handle(tmp_path, key)
     monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: False)
-    remote_mailbox.publish_state(key, status_reply(RunState.RUNNING))
+    remote_mailbox.publish_state(key, status_reply(RunState.RUNNING), handle)
     assert not SupervisedBackend.acknowledge(handle)
-    assert remote_mailbox.read_state(key)["state"] == "running"
+    assert remote_mailbox.read_receipt(key)["status"]["state"] == "running"
 
     pending = status_reply(RunState.FINISHED, 0, output_pending=True)
-    remote_mailbox.publish_state(key, pending)
+    remote_mailbox.publish_state(key, pending, handle)
     facts, = SupervisedBackend.status([handle])
     assert facts["state"] == "finished"
     assert facts["return_code"] == 0
     assert facts["output_pending"] is False
     assert facts["file_error"]
-    assert remote_mailbox.read_state(key) == pending
+    assert remote_mailbox.read_receipt(key)["status"] == pending
     assert SupervisedBackend.acknowledge(handle)
-    assert remote_mailbox.read_state(key) is None
+    assert remote_mailbox.read_receipt(key) is None
     assert not SupervisedBackend.acknowledge(handle)
+
+
+@pytest.mark.parametrize("identity", ["", None, True, {"remote_id": "job"}])
+def test_receipt_requires_identity(tmp_path, identity):
+    import json
+
+    key = uuid4().hex
+    path = remote_mailbox._path(key)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"remote_id": identity, "status": status_reply(RunState.QUEUED)}))
+    with pytest.raises(ValueError, match="Invalid supervisor state"):
+        remote_mailbox.read_receipt(key)
+
+
+@pytest.mark.parametrize("key", [".", "..", "../run", r"run\key"])
+def test_submission_key_is_not_a_path(tmp_path, key):
+    receipt_id = remote_mailbox.receipt_id_for_submission(key)
+    handle = _handle(tmp_path, receipt_id)
+    remote_mailbox.publish_state(receipt_id, status_reply(RunState.QUEUED), handle)
+    assert SupervisedBackend.recover(key, {}) == {"remote_id": handle}
+
+
+@pytest.mark.parametrize("key", ["", None, "run\x00key"])
+def test_rejects_invalid_submission_key(key):
+    with pytest.raises(ValueError, match="Invalid submission key"):
+        remote_mailbox.receipt_id_for_submission(key)

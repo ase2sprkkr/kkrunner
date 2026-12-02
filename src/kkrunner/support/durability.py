@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from uuid import uuid4
+from kkrunner.files.staging import atomic_writer
 
 
 def fsync_directory(directory):
@@ -36,6 +36,19 @@ def fsync_directory(directory):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def sync_directories(directories, *, root=None):
+    """Flush selected directories and their bounded ancestors once."""
+    root = Path(root).absolute() if root is not None else None
+    parents = set()
+    for directory in directories:
+        path = Path(directory).absolute()
+        parents.add(path)
+        if root is not None and path.is_relative_to(root):
+            parents.update(parent for parent in path.parents if parent.is_relative_to(root))
+    for parent in sorted(parents, key=lambda path: (-len(path.parts), os.fspath(path))):
+        fsync_directory(os.fspath(parent))
 
 
 def durable_mkdir(path):
@@ -81,29 +94,16 @@ def durable_write_text(path, text):
     path = Path(path)
     if not path.is_file():
         durable_mkdir(path.parent)
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    descriptor = os.open(temporary, flags, 0o600)
-    try:
-        # Private creation mode prevents a wider-permission window before chmod.
+    with atomic_writer(path, mode=0o600) as stream:
         # Keep chmod best effort for filesystems that do not support it.
         try:
-            os.chmod(temporary, 0o600)
+            os.chmod(stream.name, 0o600)
         except OSError:
             pass
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            descriptor = None
-            stream.write(text)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        if descriptor is not None:
-            os.close(descriptor)
-        temporary.unlink(missing_ok=True)
-        raise
-    # Replacement consumed the temporary name. A directory barrier failure
-    # must propagate without attempting to clean that name.
+        stream.write(text.encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+    # Publication is complete; directory barrier errors must still propagate.
     fsync_directory(path.parent)
 
 
@@ -129,10 +129,15 @@ def durable_unlink(path, *, missing_ok=False):
     return True
 
 
-def sync_file_data(path):
-    """Synchronize contents of one existing file."""
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+def sync_file_data(path, fingerprint):
+    """Synchronize the verified regular-file version, not a replacement name."""
+    from kkrunner.files.fingerprints import stat_identity
+    from kkrunner.files.paths import open_regular_file
+
+    stream, info = open_regular_file(path, observed_mode=fingerprint.mode)
+    with stream:
+        if stat_identity(info) != fingerprint:
+            raise OSError(f"File changed before synchronization: {path}")
+        os.fsync(stream.fileno())
+        if stat_identity(os.stat(path)) != fingerprint:
+            raise OSError(f"File changed during synchronization: {path}")

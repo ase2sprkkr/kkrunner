@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional, Tuple
 
+from kkrunner.support.decorators import portable
+
 
 class MpiNotFoundWarning(UserWarning):
     """MPI autodetection allowed execution to fall back to the serial command."""
@@ -93,44 +95,55 @@ NO_EXECUTION_FAILURES = frozenset((
 
 @dataclass(frozen=True)
 class ExecutionStatus:
-    """Execution facts and live output publication, independent of job identity."""
+    """Typed execution facts and live output publication, independent of job identity."""
 
     state: RunState
     return_code: Optional[int] = None
     failure_phase: Optional[FailurePhase] = None
     message: Optional[str] = None
-    # Native producer has exited, but its output is not yet safe to collect.
-    output_pending: bool = False
+    # True: pending publication; False: final decision; None: unobserved.
+    output_pending: Optional[bool] = False
     file_error: Optional[str] = None
 
     def __post_init__(self):
-        state = RunState(self.state)
-        object.__setattr__(self, "state", state)
-        if type(self.output_pending) is not bool or (self.output_pending and not state.is_terminal):
-            raise ValueError("Pending output requires a confirmed native exit")
-        if self.message is not None and not isinstance(self.message, str):
-            raise TypeError("ExecutionStatus.message must be a string or None")
-        if self.file_error is not None and not isinstance(self.file_error, str):
-            raise TypeError("file_error must be a string or None")
-        if self.failure_phase is not None and not isinstance(self.failure_phase, FailurePhase):
-            object.__setattr__(self, "failure_phase", FailurePhase(self.failure_phase))
-        if self.return_code is not None and type(self.return_code) is not int:
-            raise TypeError("ExecutionStatus.return_code must be an integer or None")
+        if self.output_pending is not False and not self.state.is_terminal:
+            raise ValueError("Pending or unobserved output requires a confirmed native exit")
 
     @property
     def publication_observed(self):
         """Whether this reply supplies a final publication decision or error."""
-        return not self.output_pending and (self.state.is_terminal or self.file_error is not None)
+        return self.output_pending is False and (self.state.is_terminal or self.file_error is not None)
 
-    @classmethod
-    def from_record(cls, record, *, output_pending=False, file_error=None):
-        """Project recorded native facts with optional live publication information."""
-        return cls(
-            record.state,
-            return_code=record.return_code, message=record.message,
-            failure_phase=record.failure_phase,
-            output_pending=output_pending, file_error=file_error,
-        )
+
+@portable
+def validate_command(argv):
+    """Validate a normalized command sequence without copying it."""
+    if not isinstance(argv, (list, tuple)) or any(not isinstance(arg, str) for arg in argv):
+        raise TypeError("Execution commands must be lists or tuples of strings")
+    if not argv or not argv[0]:
+        raise ValueError("Execution commands must not be empty")
+
+
+@portable
+def validate_mpi_options(required=False, autodetect=False, launcher=(), process_count=None, warning=True):
+    """Validate the same MPI semantics in a declaration and a native request."""
+    for name, value in (("required", required), ("autodetect", autodetect), ("warning", warning)):
+        if type(value) is not bool:
+            raise TypeError(f"MPI {name} must be bool")
+    if not isinstance(launcher, (list, tuple)) or any(not isinstance(part, str) or not part for part in launcher):
+        raise ValueError("MPI launcher must contain nonempty strings")
+    if process_count is not None and type(process_count) is not int:
+        raise TypeError("process_count must be an integer")
+    if process_count is not None and process_count < 1:
+        raise ValueError("process_count must be positive")
+    if launcher and autodetect:
+        raise ValueError("explicit MPI launcher cannot be combined with autodetection")
+    if launcher and not required:
+        raise ValueError("explicit MPI launcher must be required")
+    if required and not autodetect and not launcher:
+        raise ValueError("required MPI needs autodetection or an explicit launcher")
+    if not (required or autodetect) and process_count is not None:
+        raise ValueError("process_count requires MPI")
 
 
 @dataclass(frozen=True)
@@ -144,26 +157,10 @@ class MpiSpec:
     warning: bool = True
 
     def __post_init__(self):
-        for name in ("required", "autodetect", "warning"):
-            if type(getattr(self, name)) is not bool:
-                raise TypeError(f"MPI {name} must be bool")
         launcher = (self.launcher,) if isinstance(self.launcher, (str, os.PathLike)) else self.launcher
         launcher = tuple(os.fspath(part) for part in launcher)
-        if any(not isinstance(part, str) or not part for part in launcher):
-            raise ValueError("MPI launcher must contain nonempty strings")
+        validate_mpi_options(self.required, self.autodetect, launcher, self.process_count, self.warning)
         object.__setattr__(self, "launcher", launcher)
-        if self.process_count is not None and type(self.process_count) is not int:
-            raise TypeError("process_count must be an integer")
-        if self.process_count is not None and self.process_count < 1:
-            raise ValueError("process_count must be positive")
-        if self.launcher and self.autodetect:
-            raise ValueError("explicit MPI launcher cannot be combined with autodetection")
-        if self.launcher and not self.required:
-            raise ValueError("explicit MPI launcher must be required")
-        if self.required and not self.autodetect and not self.launcher:
-            raise ValueError("required MPI needs autodetection or an explicit launcher")
-        if not self.requested and self.process_count is not None:
-            raise ValueError("process_count requires MPI")
 
     def to_dict(self):
         """Return the JSON-native MPI request, with a fresh launcher list."""

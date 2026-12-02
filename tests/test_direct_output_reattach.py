@@ -1,9 +1,9 @@
 """Direct attachments follow saved output without re-submitting a computation."""
 
-from tests._helpers import execution_configuration
-
-from tests._helpers import open_native_run_parts
-from kkrunner.files import OutputDeclarations
+from kkrunner import Run, RunFileState, RunState
+from kkrunner.runs.records import RunRecord
+from kkrunner.execution import ExecutionStatus
+from kkrunner.files import OutputFiles
 
 import asyncio
 import subprocess
@@ -13,19 +13,11 @@ import pytest
 
 from kkrunner.backends import DirectBackend
 from kkrunner.backends.config import BackendConfig
-from kkrunner.client import LocalTarget, SshTarget
+from kkrunner.targets import LocalTarget, SshTarget
+from .transfer_helpers import LoopbackSshTransport
 from kkrunner.targets.contracts import Operation
 from kkrunner.files import FileEntry, FileManifest
 from kkrunner.runs import ExecutionMetadata, WorkingDirectory
-
-
-class LoopbackSshTransport(SshTarget):
-    def __init__(self):
-        super().__init__("loopback", python_command=(sys.executable,))
-
-    def _command(self, argv, cwd=None):
-        assert cwd is None
-        return tuple(argv)
 
 
 def linux_identity(pid):
@@ -33,31 +25,30 @@ def linux_identity(pid):
         ticks = int(source.read().rsplit(")", 1)[1].split()[19])
     with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as source:
         boot = source.read().strip()
-    return f"direct:{pid}:{ticks}:{boot}"
+    return f"direct:linux:{pid}:{ticks}:{boot}"
 
 
-def test_direct_output_attachment_does_not_submit(tmp_path):
+def test_direct_output_attachment_does_not_submit(tmp_path, monkeypatch):
+    from dataclasses import replace
+
     output = tmp_path / "output.txt"
     output.write_text("existing")
-    endpoint = execution_configuration(DirectBackend)
-    execution = ExecutionMetadata(
-        LocalTarget(), WorkingDirectory(str(tmp_path)),
-        backend=BackendConfig("direct"), backend_id="legacy-opaque-id",
-    )
-    files = FileManifest(outputs=OutputDeclarations(stdout=FileEntry(local_path=str(output))))
-    run = open_native_run_parts(endpoint, execution, files)
-    assert run.backend_id == "legacy-opaque-id"
-    assert not hasattr(run, "_file_session")
-    assert run.files == files
-    options = run._configure_observation()
-    assert options["stdout_path"] == str(output)
-    from concurrent.futures import ThreadPoolExecutor
+    files = FileManifest(outputs=OutputFiles(declarations=(FileEntry(local_path=str(output)),), stdout_index=0))
+    record = RunRecord.new(directory=tmp_path, backend=BackendConfig(DirectBackend.name), files=files, detached=True)
+    record = replace(record, file_state=RunFileState.WAITING)
+    record = record.update_native(ExecutionStatus(RunState.RUNNING), backend_id="legacy-opaque-id")
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(run._execute_native, follow_options=options).result(timeout=3)
-    record = run.record
-    assert record.state.value == "unknown"
-    assert "identity" in record.message
+    def unexpected(*args, **kwargs):
+        pytest.fail("An existing execution must not submit a new process")
+
+    monkeypatch.setattr(DirectBackend, "stream", staticmethod(unexpected))
+    run = Run(record=record)
+    result = run.wait()
+    assert result.state == RunState.UNKNOWN
+    assert run.backend_id == record.execution.backend_id
+    assert "identity" in run.record.message
+    assert run.record.files == files
+    assert output.read_text() == "existing"
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux process identity")
@@ -80,14 +71,14 @@ def test_direct_follow_local_and_portable_ssh(tmp_path, remote, offset):
         async def observe():
             return await asyncio.wait_for(transport.follow(
                 Operation.for_backend(DirectBackend, "follow"), token,
-                lambda data, kind: received.append((kind, data)),
+                lambda data, kind, offset: received.append((kind, data)),
                 stdout_path=str(output), stderr_path=None,
                 stdout_offset=offset, stderr_offset=None, poll_interval=0.05,
             ), timeout=5)
 
-        facts = asyncio.run(observe())
-        assert facts["state"] == "finished"
-        assert facts["return_code"] is None
+        status, _ = asyncio.run(observe())
+        assert status.state == RunState.FINISHED
+        assert status.return_code is None
         assert {kind for kind, _ in received} == {"out"}
         expected = b"first\nsecond\n"[offset:]
         assert b"".join(chunk for _, chunk in received) == expected
@@ -112,7 +103,7 @@ def test_stopping_direct_follow_does_not_cancel_calculation(tmp_path, remote):
         async def observe():
             task = asyncio.create_task(transport.follow(
                 Operation.for_backend(DirectBackend, "follow"), token,
-                lambda data, kind: None, stdout_path=str(output),
+                lambda data, kind, offset: None, stdout_path=str(output),
                 stderr_path=None, stderr_offset=None, poll_interval=0.05,
             ))
             await asyncio.sleep(0.2)
@@ -148,7 +139,6 @@ def test_direct_follow_waits_for_process_group(tmp_path):
         assert b"".join(received) == b"late output"
     finally:
         leader.wait(timeout=5)
-
 
 
 @pytest.mark.parametrize("remote", [False, True])

@@ -1,210 +1,99 @@
-from kkrunner.files import OutputDeclarations
-"""File reservations distinguish execution from client-side synchronization."""
-
-from kkrunner import FilePlan
+"""Execution and collection protect exactly the required local and target names."""
 from dataclasses import replace
 
 import pytest
 
-from kkrunner import ExecutionSpec, RunManager, RunStore
-from kkrunner.client import SshTarget
-from kkrunner.files.manifest import FileEntry, FileManifest, FileMapping
-from kkrunner.runs.conflicts import conflicting_files, submission_conflicts
+from kkrunner import RunFileState, RunState
+from kkrunner.files import FileEntry, FileManifest, FileMapping, OutputFiles
+from kkrunner.runs.conflicts import FileConflict, conflicting_files, submission_conflicts
+from kkrunner.runs.records import RunRecord
+from kkrunner.targets import SshTarget
 
 
-@pytest.mark.parametrize("kind", ["stdout", "stderr", "output", "cache"])
-@pytest.mark.parametrize("policy", ["never", "changed"])
-def test_remote_output_reservation_follows_local_transfer_policy(tmp_path, kind, policy):
-    manager = RunManager(RunStore(tmp_path / "runs"))
+@pytest.mark.parametrize("filesystem, policy, phase, explicit", [
+    ("local", "never", RunFileState.NEW, True),
+    ("shared", "never", RunFileState.NEW, False),
+    ("shared", "changed", RunFileState.NEW, True),
+    ("separate", "never", RunFileState.NEW, False),
+    ("separate", "changed", RunFileState.NEW, False),
+    ("separate", "never", RunFileState.NEW, True),
+    ("local", "never", RunFileState.DISCOVERING, False),
+    ("shared", "changed", RunFileState.COLLECTING, True),
+    ("separate", "never", RunFileState.DISCOVERING, True),
+    ("separate", "changed", RunFileState.COLLECTING, False),
+])
+def test_reservations_follow_phase_role_and_filesystem(tmp_path, filesystem, policy, phase, explicit):
+    remote = filesystem != "local"
+    collected = {"stdout", "stderr", "output", "cache"}
+    producer_names = collected | {"scratch"}
+    target_only = {"remote-output", "remote-cache"} if remote else set()
+    names = producer_names | {"input"} | target_only
 
-    def run(host):
-        entry = FileEntry(str(tmp_path / "result"), "/work/result")
-        declarations = {
-            "stdout": {"stdout": entry},
-            "stderr": {"stderr": entry},
-            "output": {"entries": (entry,)},
-            "cache": {"caches": (entry,)},
-        }[kind]
-        return manager.new_record(
-            directory=tmp_path, remote_directory="/work", target=SshTarget(host),
-            files=FileManifest(
-                mapping=FileMapping(str(tmp_path), "/work"), output_sync=policy,
-                outputs=OutputDeclarations(**declarations),
-            ),
-        )
+    def entry(name, **kwargs):
+        return FileEntry(None if name in target_only else tmp_path / name,
+                         "/work/" + name if remote else None, **kwargs)
 
-    first, second = run("first"), run("second")
-    assert submission_conflicts(first, second) == (policy != "never")
-    assert bool(conflicting_files(first, second)) == (policy != "never")
-    # Two runs writing the same file on one target still conflict.
-    assert submission_conflicts(first, run("first"))
+    files = FileManifest(input_declarations=(entry("input", write=explicit),),
+        outputs=OutputFiles(declarations=(entry("stdout"), entry("stderr"), entry("output", write=explicit),
+                             *((entry("remote-output"),) if remote else ())),
+                            uncollected=(entry("scratch", write=explicit),),
+                            stdout_index=0, stderr_index=1,
+                            caches=(entry("cache", write=explicit), *((entry("remote-cache"),) if remote else ()))),
+        mapping=FileMapping(tmp_path, "/work", shared_filesystem=filesystem == "shared") if remote else None,
+        input_sync=policy, output_sync=policy)
+    record = RunRecord.new(directory=tmp_path, remote_directory="/work" if remote else None,
+                           target=SshTarget("cluster") if remote else None, files=files)
+    if phase != RunFileState.NEW:
+        record = replace(record, state=RunState.FINISHED, file_state=phase)
+
+    if phase == RunFileState.NEW:
+        local_read = {"input", "cache"} | (collected if filesystem == "separate" and policy == "never" else set())
+        local_write = (set(producer_names) if filesystem != "separate" else
+                       set(collected) if policy == "changed" else set())
+        if explicit:
+            local_write |= {"input", "output", "scratch", "cache"}
+        target_read = {"input", "cache", "remote-cache"}
+        target_write = producer_names | target_only | ({"input"} if filesystem == "separate" and policy == "changed" else set())
+    else:
+        local_read, local_write = ({"input"}, collected) if filesystem == "separate" and policy == "changed" else (
+            collected | {"input"}, set())
+        target_read = collected | ({"input"} if filesystem == "shared" else set())
+        target_write = set()
+
+    def peer(namespace, write):
+        if namespace == "local":
+            entries = tuple(FileEntry(tmp_path / name) for name in sorted(names))
+            options = {}
+        else:
+            entries = tuple(FileEntry(remote_path="/work/" + name) for name in sorted(names))
+            options = dict(remote_directory="/work", target=SshTarget("cluster"))
+        return RunRecord.new(directory=tmp_path, **options, files=FileManifest(
+            input_declarations=() if write else entries, outputs=OutputFiles(declarations=entries if write else ()),
+            mapping=FileMapping(tmp_path, "/work") if namespace == "target" else None,
+            input_sync="never", output_sync="never"))
+
+    for namespace, reads, writes in (("local", local_read, local_write),
+                                      *((("target", target_read, target_write),) if remote else ())):
+        prefix = str(tmp_path) + "/" if namespace == "local" else "/work/"
+        for write in (False, True):
+            other = peer(namespace, write)
+            expected = {FileConflict(namespace, prefix + name, "write", prefix + name,
+                                     "write" if write else "read") for name in writes}
+            if write:
+                expected |= {FileConflict(namespace, prefix + name, "read", prefix + name, "write") for name in reads}
+            assert set(conflicting_files(record, other)) == expected
+            assert submission_conflicts(record, other) == submission_conflicts(other, record) == bool(expected)
 
 
-def test_uncollected_output_reserves_target_not_local_path(tmp_path):
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    entry = FileEntry(str(tmp_path / "scratch"), "/work/scratch", collect=False)
-    remote = manager.new_record(
-        directory=tmp_path, remote_directory="/work", target=SshTarget("first"),
-        files=FileManifest(outputs=OutputDeclarations((entry,)), mapping=FileMapping(str(tmp_path), "/work")),
-    )
-    local = manager.new_record(
-        directory=tmp_path, files=FileManifest(outputs=OutputDeclarations((replace(entry, remote_path=None),))),
-    )
-    assert not submission_conflicts(remote, local)
-    assert conflicting_files(remote, local) == ()
-    same_target = replace(remote, id=remote.id[:9] + "other")
-    assert submission_conflicts(remote, same_target)
-    # A local calculation still produces its uncollected file.
-    assert submission_conflicts(local, replace(local, id=local.id[:9] + "other-local"))
-
-
-def test_explicit_local_write_is_reserved_even_without_transfer(tmp_path):
-    manager = RunManager(RunStore(tmp_path / "runs"))
+def test_open_named_stream_is_reserved_as_local_write_even_without_transfer(tmp_path):
     path = tmp_path / "out"
     with path.open("wb") as stream:
-        manifest = FileManifest.from_plan(ExecutionSpec(("true",), file_plan=FilePlan(directory=str(tmp_path), output_file=stream)).file_plan)
-        manifest = replace(
-            manifest, outputs=replace(manifest.outputs, stdout=replace(manifest.outputs.stdout, remote_path="/work/out")),
-            mapping=FileMapping(str(tmp_path), "/work"), output_sync="never",
-        )
-        remote = manager.new_record(
-            directory=tmp_path, remote_directory="/work", target=SshTarget("first"), files=manifest,
-        )
-        local = manager.new_record(
-            directory=tmp_path, files=FileManifest(inputs=(FileEntry(str(path)),)),
-        )
+        manifest = FileManifest.from_declarations(directory=tmp_path, output_file=stream)
+        manifest = replace(manifest,
+            outputs=replace(manifest.outputs, declarations=(replace(manifest.outputs.stdout, remote_path="/work/out"),)),
+            mapping=FileMapping(tmp_path, "/work"), output_sync="never")
+        remote = RunRecord.new(directory=tmp_path, remote_directory="/work", target=SshTarget("cluster"), files=manifest)
+        local = RunRecord.new(directory=tmp_path, files=FileManifest(input_declarations=(FileEntry(path),)))
         assert submission_conflicts(remote, local)
         assert any(item.first_access == "write" and item.namespace == "local"
                    for item in conflicting_files(remote, local))
-
-
-def test_shared_filesystem_reserves_local_producer_paths(tmp_path):
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    entry = FileEntry(str(tmp_path / "scratch"), "/work/scratch", collect=False)
-    mapping = FileMapping(str(tmp_path), "/work", shared_filesystem=True)
-    remote = manager.new_record(
-        directory=tmp_path, remote_directory="/work", target=SshTarget("first"),
-        files=FileManifest(outputs=OutputDeclarations((entry,)), mapping=mapping),
-    )
-    local = manager.new_record(
-        directory=tmp_path, files=FileManifest(inputs=(FileEntry(entry.local_path),)),
-    )
-    assert submission_conflicts(remote, local)
-    assert any(item.first_access == "write" and item.namespace == "local"
-               for item in conflicting_files(remote, local))
-    other_mount = replace(remote, id=remote.id[:9] + "other", execution=replace(
-        remote.execution, target=SshTarget("second")))
-    assert submission_conflicts(remote, other_mount)
-
-
-@pytest.mark.parametrize("policy", ["never", "changed"])
-def test_collection_reserves_remote_reads_and_local_transfers(tmp_path, policy):
-    from kkrunner import RunFileState, RunState
-
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    target = SshTarget("cluster")
-    source = tmp_path / "source"
-    destination = tmp_path / "destination"
-    record = manager.new_record(
-        directory=source, remote_directory="/work", target=target,
-        files=FileManifest(
-            inputs=(FileEntry(source / "inp", "/work/inp", write=True),),
-            outputs=OutputDeclarations((FileEntry(source / "out", "/work/out", write=True),
-                     FileEntry(source / "scratch", "/work/scratch", collect=False, write=True)),
-                     caches=(FileEntry(source / "cache", "/work/cache", write=True),)),
-            mapping=FileMapping(source, "/work"), output_sync=policy,
-        ),
-    )
-    collecting = replace(record, state=RunState.FINISHED, file_state=RunFileState.COLLECTING)
-
-    def remote(path, *, write):
-        entry = FileEntry(destination / path, "/work/" + path)
-        return manager.new_record(
-            directory=destination, remote_directory="/work", target=target,
-            files=FileManifest(
-                mapping=FileMapping(destination, "/work"), input_sync="never",
-                **({"outputs": OutputDeclarations((entry,))} if write else {"inputs": (entry,)}),
-            ),
-        )
-
-    # The producer is no longer using its target inputs or uncollected scratch.
-    for path in ("inp", "scratch"):
-        assert submission_conflicts(record, remote(path, write=True))
-        assert not submission_conflicts(collecting, remote(path, write=True))
-        assert not conflicting_files(collecting, remote(path, write=True))
-
-    for name in ("out", "cache"):
-        assert not submission_conflicts(collecting, remote(name, write=False))
-        assert submission_conflicts(collecting, remote(name, write=True))
-        assert any(item.first_access == "read" and item.namespace == "target"
-                   for item in conflicting_files(collecting, remote(name, write=True)))
-
-    def local(path, *, write):
-        entry = FileEntry(source / path)
-        return manager.new_record(
-            directory=source,
-            files=FileManifest(outputs=OutputDeclarations((entry,))) if write else FileManifest(inputs=(entry,)),
-        )
-
-    for name in ("out", "cache"):
-        assert submission_conflicts(collecting, local(name, write=False)) == (policy != "never")
-        assert submission_conflicts(collecting, local(name, write=True))
-    assert not submission_conflicts(collecting, local("inp", write=False))
-    assert submission_conflicts(collecting, local("inp", write=True))
-    assert not submission_conflicts(collecting, local("scratch", write=True))
-
-
-@pytest.mark.parametrize("shared", [False, True])
-def test_local_collection_reads_published_files(tmp_path, shared):
-    from kkrunner import RunFileState, RunState
-
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    output = FileEntry(tmp_path / "out", "/work/out" if shared else None)
-    if shared:
-        record = manager.new_record(
-            directory=tmp_path, remote_directory="/work", target=SshTarget("cluster"),
-            files=FileManifest(outputs=OutputDeclarations((output,)), mapping=FileMapping(tmp_path, "/work", shared_filesystem=True)),
-        )
-    else:
-        record = manager.new_record(directory=tmp_path, files=FileManifest(outputs=OutputDeclarations((output,))))
-    collecting = replace(record, state=RunState.FINISHED, file_state=RunFileState.COLLECTING)
-    reader = manager.new_record(directory=tmp_path, files=FileManifest(inputs=(FileEntry(tmp_path / "out"),)))
-    writer = manager.new_record(directory=tmp_path, files=FileManifest(outputs=OutputDeclarations((FileEntry(tmp_path / "out"),))))
-    assert not submission_conflicts(collecting, reader)
-    assert submission_conflicts(collecting, writer)
-    if shared:
-        other = manager.new_record(
-            directory=tmp_path / "other", remote_directory="/work", target=SshTarget("cluster"),
-            files=FileManifest(outputs=OutputDeclarations((FileEntry(tmp_path / "other/out", "/work/out"),)),
-                               mapping=FileMapping(tmp_path / "other", "/work", shared_filesystem=True)),
-        )
-        assert submission_conflicts(collecting, other)
-
-
-@pytest.mark.parametrize("policy", ["never", "changed"])
-def test_explicit_writes_reserve_reads_and_writes(tmp_path, policy):
-
-    manager = RunManager(RunStore(tmp_path / "runs"))
-
-    def entry(name, **kwargs):
-        return FileEntry(tmp_path / name, "/work/" + name, write=True, **kwargs)
-
-    remote = manager.new_record(
-        directory=tmp_path, remote_directory="/work", target=SshTarget("cluster"),
-        files=FileManifest(
-            inputs=(entry("input"),),
-            outputs=OutputDeclarations((entry("out"), entry("scratch", collect=False)), caches=(entry("cache"),)),
-            mapping=FileMapping(tmp_path, "/work"), output_sync=policy,
-        ),
-    )
-    local = manager.new_record(
-        directory=tmp_path, files=FileManifest(
-            outputs=OutputDeclarations(tuple(FileEntry(tmp_path / name) for name in ("input", "out", "scratch", "cache"))),
-        ),
-    )
-    observed = {(item.first_path, item.first_access) for item in conflicting_files(remote, local)}
-    expected = {(str(tmp_path / name), "write") for name in ("input", "out", "scratch", "cache")}
-    expected |= {(str(tmp_path / name), "read") for name in ("input", "cache")}
-    if policy == "never":
-        expected.add((str(tmp_path / "out"), "read"))
-    assert observed == expected
