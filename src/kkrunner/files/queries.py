@@ -114,6 +114,8 @@ def file_observation(path, info, *, digest=False):
 
     fingerprint = stat_identity(info)
     item = {"status": "ok", "fingerprint": list(fingerprint)}
+    if isinstance(digest, dict):
+        digest = path in digest and digest[path] in (None, info.st_size)
     if digest and stat.S_ISREG(info.st_mode):
         item["digest"] = file_digest(path, before=fingerprint)
     return item
@@ -136,11 +138,7 @@ def query_files(sources, *, digest=False):
             continue
         try:
             info = os.stat(path)
-            needs_digest = (
-                path in digest and (digest[path] is None or digest[path] == info.st_size)
-                if isinstance(digest, dict) else digest
-            )
-            item = file_observation(path, info, digest=needs_digest)
+            item = file_observation(path, info, digest=digest)
         except FileNotFoundError:
             item = {"status": "missing"}
         except OSError as exc:
@@ -172,7 +170,7 @@ def directory_entries(root):
 
 @portable
 @depends_on(directory_entries)
-def directory_members(paths, *, root=None, metadata=None):
+def directory_members(paths, *, root=None, observe=None):
     """Discover each outermost literal tree once, preserving requested membership."""
     import errno
     import os
@@ -211,15 +209,15 @@ def directory_members(paths, *, root=None, metadata=None):
             if not stat.S_ISDIR(info.st_mode):
                 raise ValueError(f"Declared directory is not a directory: {path}")
             members = [(path, "directory")]
-            if metadata is not None:
-                metadata[os.fspath(path)] = info
+            if observe is not None:
+                observe(os.fspath(path), "directory", info)
             for relative, kind, info in directory_entries(path):
                 member = path / relative
                 if kind not in ("file", "directory"):
                     raise ValueError(f"Invalid directory member: {member}")
                 members.append((member, kind))
-                if metadata is not None:
-                    metadata[os.fspath(member)] = info
+                if observe is not None:
+                    observe(os.fspath(member), kind, info)
         trees[path] = members
 
     return {value: [(os.fspath(member), kind) for member, kind in trees[path]]
@@ -235,10 +233,11 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False, dige
     A tree declaration includes its root and empty subdirectories.
     A directory checks only that literal directory, without walking it.
     Patterns select regular files; exact files are never interpreted as globs.
-    When digest is a mapping, also return evidence for the selected members
-    from the same observation; only requested regular files are hashed.
+    With a digest policy, also return evidence from the same observation,
+    using the same digest selection as query_files.
     """
     import os
+    from functools import cache
     from pathlib import Path
 
     declarations = [(os.fsdecode(path), kind) for path, kind in declarations]
@@ -258,21 +257,19 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False, dige
                 path = boundary / path
         return os.fspath(path.absolute())
 
-    # Membership-only requests retain only kinds; evidence requests retain
-    # the stat observations themselves, never a parallel metadata dictionary.
     observed = {}
+
+    def remember(path, kind, info):
+        observed[path] = kind if digest is None else info
+
     trees = directory_members(
-        (literal(path) for path, kind in declarations if kind == "tree"), root=boundary,
-        metadata=observed if digest is not None else None,
+        (literal(path) for path, kind in declarations if kind == "tree"), root=boundary, observe=remember,
     )
-    if digest is None:
-        observed.update(member for members in trees.values() for member in members)
     observed.update((path, None) for path, members in trees.items() if not members)
     expanded = expand_file_patterns(
         (path for path, kind in declarations if kind == "pattern"), root=boundary,
     )
     followed = {}
-    resolved = {}
 
     def kind_of(info):
         return _file_kind(info.st_mode) if digest is not None and info is not None else info
@@ -291,15 +288,14 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False, dige
                 observations[path] = None
         return observations[path]
 
+    @cache
     def resolve(path):
-        if path not in resolved:
-            actual = Path(path).resolve()
-            try:
-                actual.relative_to(real_root)
-            except ValueError as exc:
-                raise ValueError(f"Expanded file {actual} is outside source root {root}") from exc
-            resolved[path] = actual
-        return resolved[path]
+        actual = Path(path).resolve()
+        try:
+            actual.relative_to(real_root)
+        except ValueError as exc:
+            raise ValueError(f"Expanded file {actual} is outside source root {root}") from exc
+        return actual
 
     def regular(path, *, pattern):
         kind = kind_of(observe(path, follow=True))
@@ -333,7 +329,7 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False, dige
     if digest is None:
         return members
     return members, {path: file_observation(path, observe(path, follow=kind == "file"),
-                                            digest=path in digest)
+                                            digest=digest)
                      for path, kind in dict.fromkeys(member for group in members for member in group)}
 
 
@@ -351,26 +347,26 @@ def ensure_directories(paths, *, root, create=True):
     selected = None if create is True else set() if create is False else set(create)
     root = Path(root).absolute()
     boundary = root.resolve()
-    result = {}
-    for value in dict.fromkeys(paths):
-        relative = Path(value).absolute().relative_to(root)
-        if ".." in relative.parts:
+    result = dict.fromkeys(paths, False)
+    pending = []
+    for value in result:
+        path = boundary / Path(value).absolute().relative_to(root)
+        if ".." in path.parts:
             raise ValueError(f"Directory destination is outside root: {value}")
-        path = boundary / relative
         if path.parent.resolve() != path.parent:
             raise ValueError(f"Directory destination crosses a symbolic link: {value}")
         try:
             mode = path.lstat().st_mode
         except (FileNotFoundError, NotADirectoryError):
-            result[value] = False
+            if selected is None or value in selected:
+                pending.append((value, path))
         else:
             if not stat.S_ISDIR(mode):
                 raise ValueError(f"Directory destination is not a directory: {value}")
             result[value] = True
-    for value, exists in result.items():
-        if not exists and (selected is None or value in selected):
-            (boundary / Path(value).absolute().relative_to(root)).mkdir(parents=True, exist_ok=True)
-            result[value] = True
+    for value, path in pending:
+        path.mkdir(parents=True, exist_ok=True)
+        result[value] = True
     return result
 
 

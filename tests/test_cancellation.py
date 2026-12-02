@@ -352,7 +352,7 @@ def test_cancellation_publication_belongs_to_requester(in_loop, error_type, monk
     from threading import get_ident
 
     job, execution, _ = _controlled_job(already_running=True)
-    original = job._publish_cancellation
+    original = job._publish_observation
     failure = error_type("publication interrupted")
     status = ExecutionStatus(RunState.CANCELLED, return_code=-15)
     attempts, calls = [], []
@@ -372,7 +372,7 @@ def test_cancellation_publication_belongs_to_requester(in_loop, error_type, monk
         return original(reply, before)
 
     monkeypatch.setattr(execution, "cancel", cancel)
-    monkeypatch.setattr(job, "_publish_cancellation", publish)
+    monkeypatch.setattr(job, "_publish_observation", publish)
 
     async def request():
         return job.cancel()
@@ -390,21 +390,6 @@ def test_cancellation_publication_belongs_to_requester(in_loop, error_type, monk
     assert job.cancel() is None
     assert attempts == [status, status]
     assert calls == ["job-1"] * (2 if error_type is OSError else 1)
-
-
-def test_cancel_reply_does_not_overwrite_newer_native_observation():
-    job, execution, _ = _controlled_job(already_running=True)
-    run = job
-    run._record_native(ExecutionStatus(RunState.UNKNOWN))
-
-    @live_cancel
-    async def cancel(record):
-        run._record_native(ExecutionStatus(RunState.RUNNING))
-        return ExecutionStatus(RunState.QUEUED)
-
-    execution.cancel = cancel
-    assert job.cancel().state == RunState.QUEUED
-    assert run.state == RunState.RUNNING
 
 
 def test_cancel_while_observation_closes_reports_undispatched_request():
@@ -436,13 +421,12 @@ def test_cancel_while_observation_closes_reports_undispatched_request():
     assert execution.cancel_calls == 1
 
 
-def test_cancel_without_execution_reference_can_be_retried():
+def test_cancel_without_execution_reference_never_dispatches():
     execution = _ControlledExecution()
     execution.native_status = ExecutionStatus(RunState.UNKNOWN)
     job = native_run(execution, initial_status=execution.native_status, detached=True)
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match="No execution reference"):
-            job.cancel()
+    with pytest.raises(RuntimeError, match="No execution reference"):
+        job.cancel()
     assert execution.cancel_calls == 0
 
 

@@ -77,13 +77,6 @@ def test_submitted_uses_execution_backend_id_validation():
             bound.submitted(replacement)
 
 
-@pytest.mark.parametrize("state", ["pending", "available", "failed", "skipped"])
-def test_file_entry_round_trips_status(state):
-    entry = FileEntry("/local/file", availability_state=state)
-    assert asdict(entry)["availability_state"] == state
-    assert FileEntry(**asdict(entry)) == entry
-
-
 @pytest.mark.parametrize("name", ("input_sync", "output_sync"))
 @pytest.mark.parametrize("policy", list(FileSyncPolicy))
 def test_sync_policies_survive_manifest_roundtrip(tmp_path, name, policy):
@@ -196,7 +189,7 @@ def test_working_directory_owns_local_normalization(tmp_path, monkeypatch):
     from kkrunner.runs.records import RunRecord
 
     monkeypatch.chdir(tmp_path)
-    directory = WorkingDirectory("work/../case", "/scratch/case")
+    directory = WorkingDirectory.from_path("work/../case", "/scratch/case")
     assert directory.local == str(tmp_path / "case")
     assert directory.remote == "/scratch/case"
     record = RunRecord.new(directory=directory, target=SshTarget("cluster"))

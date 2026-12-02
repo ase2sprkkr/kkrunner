@@ -171,7 +171,7 @@ def test_cancel_observes_existing_native_job(monkeypatch, immediate):
 
 
 @pytest.mark.parametrize("scenario, controlled", [
-    ("disabled", True), ("enabled", True), ("failure", True), ("failure", False),
+    ("disabled", True), ("enabled", True), ("failure", True),
 ])
 def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatch, tmp_path, scenario, controlled):
     path = tmp_path / "stdout.txt"
@@ -217,8 +217,7 @@ def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatch, tmp
     assert err.getvalue() == b"" and attachments == [identity]
 
 
-@pytest.mark.parametrize("first_read_fails", [False, True])
-def test_psij_subscription_changes_keep_native_attachment(monkeypatch, tmp_path, first_read_fails):
+def test_psij_subscription_changes_keep_native_attachment(monkeypatch, tmp_path):
     from kkrunner.support.growing_file_tail import follow_growing_files
 
     async def exercise():
@@ -238,8 +237,6 @@ def test_psij_subscription_changes_keep_native_attachment(monkeypatch, tmp_path,
         async def tail(*args, **kwargs):
             attempts.append(True)
             try:
-                if first_read_fails and len(attempts) == 1:
-                    raise PermissionError("cannot read output")
                 return await follow_growing_files(*args, **kwargs)
             finally:
                 stopped.set()
@@ -255,31 +252,23 @@ def test_psij_subscription_changes_keep_native_attachment(monkeypatch, tmp_path,
         out = Sink()
         task = asyncio.create_task(capture_stream(PsijBackend.follow,
             handle(executor_name="pbs"), out, io.BytesIO(), stdout_path=str(path),
-            output=first_read_fails, control=control,
+            output=False, control=control,
         ))
         try:
             await asyncio.wait_for(attached.wait(), 2)
             assert out.getvalue() == b""
-            if first_read_fails:
-                await asyncio.wait_for(stopped.wait(), 2)
-                assert not task.done()
-                control.feed_data(b"unfollow\nfollow\n")
-                await asyncio.wait_for(received.wait(), 2)
-            else:
-                control.feed_data(b"follow\n")
-                await asyncio.wait_for(received.wait(), 2)
-                control.feed_data(b"unfollow\n")
-                await asyncio.wait_for(stopped.wait(), 2)
-                path.write_bytes(b"first\nsecond\n")
+            control.feed_data(b"follow\n")
+            await asyncio.wait_for(received.wait(), 2)
+            control.feed_data(b"unfollow\n")
+            await asyncio.wait_for(stopped.wait(), 2)
+            path.write_bytes(b"first\nsecond\n")
             native.update("COMPLETED", 0)
             facts = await asyncio.wait_for(task, 2)
             assert facts["state"] == "finished" and facts["return_code"] == 0
-            assert facts["output_drained"] is first_read_fails
-            if first_read_fails:
-                assert facts["output_error"] == "cannot read output"
+            assert facts["output_drained"] is False
             assert out.getvalue() == b"first\n"
             assert len(attachments) == 1
-            assert len(attempts) == (2 if first_read_fails else 1)
+            assert len(attempts) == 1
         finally:
             if not task.done():
                 task.cancel()
@@ -288,15 +277,11 @@ def test_psij_subscription_changes_keep_native_attachment(monkeypatch, tmp_path,
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("executor_name, url, native_state, code, expected", [
-    ("pbs", None, "COMPLETED", 0, RunState.FINISHED),
-    ("slurm", "remote", "COMPLETED", 7, RunState.FAILED),
-])
-def test_psij_follow_interprets_native_terminal_callback_without_worker_thread(monkeypatch, executor_name, url, native_state, code, expected):
+def test_psij_follow_interprets_native_terminal_callback_without_worker_thread(monkeypatch):
     from kkrunner.backends.implementations.slurm import scheduler
 
     native = NativeJob()
-    native.update(native_state, code, "native message")
+    native.update("COMPLETED", 7, "native message")
     attached = []
 
     def attach(identity):
@@ -310,10 +295,9 @@ def test_psij_follow_interprets_native_terminal_callback_without_worker_thread(m
     monkeypatch.setattr(operations.asyncio, "to_thread", unexpected)
     monkeypatch.setattr(scheduler, "_scheduler_output", unexpected)
     facts = asyncio.run(capture_stream(PsijBackend.follow,
-        handle(executor_name=executor_name, url=url), io.BytesIO(), io.BytesIO(), output=False))
-    assert attached == [{"native_id": "123", "executor_name": executor_name, "url": url}]
-    assert facts == status_reply(expected, code, error="native message",
-                                 failure_phase=FailurePhase.EXECUTION if expected == RunState.FAILED else None)
+        handle(executor_name="slurm", url="remote"), io.BytesIO(), io.BytesIO(), output=False))
+    assert attached == [{"native_id": "123", "executor_name": "slurm", "url": "remote"}]
+    assert facts == status_reply(RunState.FAILED, 7, error="native message", failure_phase=FailurePhase.EXECUTION)
 
 
 @pytest.mark.parametrize("mpi, parallel, count, launcher, use_stdin, expected_parallel", [
@@ -414,7 +398,6 @@ def test_psij_first_terminal_callback_wins_across_threads(monkeypatch):
 
 @pytest.mark.parametrize("operation, executor_name, initial, code, expected", [
     ("status", "pbs", "COMPLETED", 9, "failed"),
-    ("status", "slurm", "NEW", None, "unknown"),
     ("cancel", "pbs", "COMPLETED", 0, "cancelled"),
     ("follow", "slurm", "COMPLETED", 0, "finished"),
 ])

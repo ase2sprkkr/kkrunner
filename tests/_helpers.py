@@ -109,7 +109,7 @@ def native_run(operations=None, files=None, *, client=None, record=None, initial
     if client is None:
         client = execution_configuration()
     if files is None and record is None:
-        spec = ExecutionSpec(("true",)) if spec is None else spec
+        spec = ExecutionSpec.from_declarations(("true",)) if spec is None else spec
         declared = configured_run(client, spec)
         files = declared.record.execution.directory, file_fixture(client.target, declared.record.files)
     if record is None:
@@ -195,7 +195,7 @@ def save_snapshot(record, **fields):
     now = datetime.now(timezone.utc).isoformat()
     if "file_state" in fields and fields["file_state"].is_terminal:
         fields.setdefault("finished_at", now)
-    return record.store.update(record, lambda current: replace(current, updated_at=now, **fields))
+    return record.store._update(record, lambda current: replace(current, updated_at=now, **fields))
 
 
 def drive_native(job, *, request=None, submit_only=False):
@@ -340,12 +340,15 @@ async def capture_stream(operation, argument, stdout=None, stderr=None, *, start
     return terminal
 
 
-async def read_frames(source, *, inherited=False):
-    """Decode a stream or the inherited body of an already started stream."""
-    from kkrunner.remote.stream import FrameDecoder, MAX_CHUNK, STREAM_MAGIC
+def submission_pair():
+    import socket
+    return tuple(connection.detach() for connection in socket.socketpair())
+
+
+async def read_frames(source):
+    """Decode the supervisor's complete wire stream."""
+    from kkrunner.remote.stream import FrameDecoder, MAX_CHUNK
     decoder = FrameDecoder(None)
-    if inherited:
-        list(decoder.feed(STREAM_MAGIC))
     while chunk := await source.read(MAX_CHUNK):
         for kind, offset, data in decoder.feed(chunk):
             yield kind, offset, data

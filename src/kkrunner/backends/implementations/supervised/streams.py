@@ -30,6 +30,15 @@ class _Connection:
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     enabled: bool = True
     owner: bool = False
+    pending_id: str | None = None
+
+    def accept(self, facts):
+        """Deliver acceptance only on the originating connection."""
+        remote_id, self.pending_id = self.pending_id, None
+        try:
+            self.writer.write(encode_frame("started", dict(facts, remote_id=remote_id)))
+        except OSError:
+            self.writer.transport.abort()
 
 
 class SupervisorStreams:
@@ -66,11 +75,7 @@ class SupervisorStreams:
         os.chmod(self.socket_path, 0o600)
 
     async def publish(self, kind, data):
-        if self._terminal is not None:
-            raise RuntimeError("Output published after termination")
-        if not data:
-            return
-        data = bytes(data)
+        """Publish a nonempty pipe chunk before the worker retires the producer."""
         offset = self._sizes[kind]
         spool = self._spools.get(kind)
         if spool is not None:
@@ -115,11 +120,11 @@ class SupervisorStreams:
         for directory in directories:
             fsync_directory(directory)
 
-    def _register_follower(self, connection, offsets, *, output):
-        validate_offsets(self.channels, offsets)
+    def _register_follower(self, connection, offsets=None, *, output):
+        """Install validated cursors, or zero cursors for the initial observer."""
         cursors = {}
         for kind in self.channels:
-            offset = offsets[kind]
+            offset = 0 if offsets is None else offsets[kind]
             size = self._sizes[kind]
             # from_bytes=None means observe only newly arriving bytes.
             offset = size if offset is None else offset
@@ -133,8 +138,9 @@ class SupervisorStreams:
         connection.writer.transport.set_write_buffer_limits(high=_HIGH, low=_LOW)
         connection.offsets = cursors
         connection.enabled = output
+        connection.writer.write(STREAM_MAGIC)
 
-    async def attach_initial(self, connection, *, owner, output=True):
+    async def attach_initial(self, connection, *, owner, output=True, remote_id=None):
         """Install the inherited connection before the calculation can launch."""
         try:
             # Before handing the socket to asyncio, detect a peer that has
@@ -149,10 +155,15 @@ class SupervisorStreams:
                 self.request_stop()
             return
         reader, writer = await asyncio.open_unix_connection(sock=connection)
-        follower = _Connection(writer, owner=owner)
+        follower = _Connection(writer, owner=owner, pending_id=remote_id)
         try:
-            self._register_follower(follower, dict.fromkeys(self.channels, 0), output=output)
+            self._register_follower(follower, output=output)
             self._start_connection(reader, writer, connection=follower)
+            return follower
+        except OSError:
+            writer.transport.abort()
+            if owner:
+                self.request_stop()
         except BaseException:
             writer.transport.abort()
             raise
@@ -184,8 +195,6 @@ class SupervisorStreams:
         disconnect_watch = None
         try:
             if follower.offsets is None:
-                if not self._server.is_serving():
-                    return
                 raw = await reader.readline()
                 if not self._server.is_serving():
                     return
@@ -201,8 +210,9 @@ class SupervisorStreams:
                 output = request.get("output")
                 if command != "observe" or type(output) is not bool:
                     raise ValueError("Invalid supervisor observation request")
-                self._register_follower(follower, request.get("offsets"), output=output)
-                writer.write(STREAM_MAGIC)
+                offsets = request.get("offsets")
+                validate_offsets(self.channels, offsets)
+                self._register_follower(follower, offsets, output=output)
             # Detached clients can disconnect while a calculation is silent.
             # Observe EOF for *every* follower so an idle socket does not
             # remain registered until the next output or terminal event.
@@ -215,8 +225,6 @@ class SupervisorStreams:
                         raise ValueError("Unknown supervisor control command")
                     follower.wake.set()
 
-            # Only named streams have file cursors.
-            paths = {kind: self.channels[kind] for kind in follower.offsets}
             disconnect_watch = asyncio.create_task(read_control())
 
             def on_disconnect(task):
@@ -237,14 +245,10 @@ class SupervisorStreams:
                         continue
                     # No await during iteration: published sizes and open
                     # sources are stable until this batch is sent.
-                    copied = False
                     for kind, offset, data in read_output_chunks(
-                        paths, follower.offsets, self._spools, max_sizes=self._sizes, chunk_size=_CHUNK,
+                        self.channels, follower.offsets, self._spools, max_sizes=self._sizes, chunk_size=_CHUNK,
                     ):
                         writer.write(encode_frame(kind, data, offset=offset))
-                        copied = True
-                    if not copied:
-                        raise RuntimeError("Supervisor spool truncated")
                     continue
                 if self._terminal is not None:
                     # Observation facts belong to this connection, not the
@@ -253,9 +257,10 @@ class SupervisorStreams:
                     # watcher still owns EOF detection. The ordinary high-water
                     # drain may return before close() has flushed the socket.
                     writer.transport.set_write_buffer_limits(high=0, low=0)
-                    writer.write(encode_frame(
-                        "terminal", dict(self._terminal, output_drained=follower.enabled),
-                    ))
+                    reply = dict(self._terminal, output_drained=follower.enabled)
+                    if follower.pending_id is not None:
+                        reply["remote_id"] = follower.pending_id
+                    writer.write(encode_frame("terminal", reply))
                     await writer.drain()
                     return
                 await follower.wake.wait()
@@ -296,6 +301,15 @@ class SupervisorStreams:
         _close_distinct(self._spools.values())
 
 
+def reject_initial(fd, reply):
+    """Deliver rejection before an observer has been installed."""
+    with socket.socket(fileno=fd) as connection:
+        try:
+            connection.sendall(STREAM_MAGIC + encode_frame("terminal", reply))
+        except OSError:
+            pass
+
+
 async def relay_observation(path, offsets, write, *, connection=None, output=True, control=None):
     """Own the supervisor socket while the invocation forwards its body."""
     try:
@@ -316,7 +330,7 @@ async def relay_observation(path, offsets, write, *, connection=None, output=Tru
                         writer.write(line)
                         await writer.drain()
                 finally:
-                    writer.close()
+                    writer.write_eof()
             relay = asyncio.create_task(forward_control())
         while chunk := await reader.read(_CHUNK):
             await write(chunk)

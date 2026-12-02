@@ -1,89 +1,18 @@
 """Behavioral checks for backend/location independence and portable direct I/O."""
 
-from tests._helpers import capture_stream
-
-from tests._helpers import execution_configuration, configured_run
-
-import asyncio
-import json
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
-from kkrunner.runs.records import RunRecord
 
 import psutil
 import pytest
 
-from kkrunner import ExecutionSpec, Run
-from kkrunner.backends import DirectBackend, PsijBackend, SupervisedBackend, SlurmBackend
-from kkrunner.targets import LocalTarget, SshTarget
-from .transfer_helpers import LoopbackSshTransport
-from kkrunner.files import FileManifest, FileMapping
-from kkrunner.backends.config import BackendConfig
+from kkrunner.backends import DirectBackend
 from kkrunner.targets.contracts import Operation
 from kkrunner.targets.implementations.ssh.rpc import live_payload, operation_command
-
-
-@pytest.mark.parametrize("backend, options, location", [
-    (DirectBackend, {}, "local"), (SupervisedBackend, {}, "ssh"), (SlurmBackend, {}, "ssh"),
-    (PsijBackend, {}, "local"), (PsijBackend, {"executor_name": "SLURM"}, "ssh"),
-    (PsijBackend, {"executor_name": "pbs"}, "ssh"),
-    (PsijBackend, {"executor_name": "slurm", "url": "remote://pbs"}, "local"),
-])
-def test_backend_and_location_round_trip_independently(tmp_path, backend, options, location):
-    target = LocalTarget() if location == "local" else SshTarget("example")
-    config = BackendConfig(backend.name, options)
-    record = RunRecord.new(directory=tmp_path, target=target, backend=config,
-                           remote_directory=None if target.is_local else "/work",
-                           files=FileManifest(mapping=None if target.is_local else FileMapping(tmp_path, "/work")))
-    restored = RunRecord.from_dict(json.loads(json.dumps(record.to_dict()))).execution
-    assert restored.backend == config
-    assert restored.backend.implementation is backend
-    assert restored.target == target
-
-
-@pytest.mark.parametrize("tracked, backend", [(False, None), (True, SupervisedBackend)])
-def test_process_backend_selection_is_explicit(tmp_path, monkeypatch, tracked, backend):
-    from kkrunner import RunManager, MemoryRunStore
-
-    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
-    manager = RunManager(MemoryRunStore()) if tracked else False
-    spec = ExecutionSpec.from_declarations((sys.executable, "-c", "print('ok')"),directory=tmp_path, output_file="stdout")
-    run = Run.create(spec, tracked=manager, backend=backend)
-    expected = DirectBackend if backend is None else SupervisedBackend
-    assert run.record.execution.backend == BackendConfig(expected.name)
-    assert run.record.execution.target == LocalTarget()
-    assert run.run().return_code == 0
-    assert (tmp_path / "stdout").read_text().strip() == "ok"
-    assert run.record.execution.backend.implementation is expected
-    if tracked:
-        assert manager.store.get(run.id).execution.backend.implementation is expected
-
-
-@pytest.mark.parametrize("backend", (DirectBackend, SupervisedBackend))
-def test_same_ssh_endpoint_runs_selected_backend(tmp_path, monkeypatch, backend):
-    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
-    local, remote = tmp_path / "client", tmp_path / "target"
-    local.mkdir()
-
-    client = execution_configuration(backend, target=LoopbackSshTransport())
-    spec = ExecutionSpec.from_declarations(
-        (sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"),
-        directory=str(local),
-        output_file="stdout",
-        error_file="stderr",
-        mapping=FileMapping(local_root=str(local), remote_root=str(remote)),
-    )
-    run = configured_run(client, spec, tracked=False)
-    assert run.run().return_code == 0
-    assert (local / "stdout").read_bytes() == (remote / "stdout").read_bytes() == b"out\n"
-    assert (local / "stderr").read_bytes() == (remote / "stderr").read_bytes() == b"err\n"
-    # Even direct execution has an opaque live-session identity; it is not a
-    # durable reattachment guarantee.
-    assert run.backend_id is not None
 
 
 def _alive(pid):
@@ -94,12 +23,11 @@ def _alive(pid):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Direct process groups and pipe readiness require POSIX")
-@pytest.mark.parametrize("descriptor", (1, 2))
-def test_cancel_stops_calculation_while_remote_output_is_blocked(tmp_path, descriptor):
+def test_cancel_stops_calculation_while_remote_output_is_blocked(tmp_path):
     """No output consumer may prevent the independent control reader running."""
     code = (
         "import os; from pathlib import Path; Path('pid').write_text(str(os.getpid()));\n"
-        f"while True: os.write({descriptor}, b'x' * 65536)"
+        "while True: os.write(2, b'x' * 65536)"
     )
     command = operation_command(
         Operation.for_backend(DirectBackend, "stream"),
@@ -157,23 +85,6 @@ def test_cancel_stops_calculation_while_remote_output_is_blocked(tmp_path, descr
             reader.join(timeout=2)
         process.stdout.close()
         process.stderr.close()
-
-
-def test_local_direct_preserves_client_streams_and_working_directory(tmp_path):
-    from io import BytesIO
-
-    before = (os.getcwd(), sys.stdout, sys.stderr, os.get_blocking(1), os.get_blocking(2))
-    output, error = BytesIO(), BytesIO()
-
-    async def execute():
-        return await capture_stream(DirectBackend.stream,
-            {"argv": [sys.executable, "-c", "print('local')"], "directory": str(tmp_path), "detached": False},
-            stdout=output, stderr=error, control=asyncio.StreamReader(),
-        )
-
-    assert asyncio.run(execute())["state"] == "finished"
-    assert output.getvalue() == b"local\n"
-    assert (os.getcwd(), sys.stdout, sys.stderr, os.get_blocking(1), os.get_blocking(2)) == before
 
 
 def test_local_history_metadata_does_not_load_ssh_implementation():

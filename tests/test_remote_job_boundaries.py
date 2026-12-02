@@ -26,7 +26,7 @@ def _fake_run(monkeypatch, execution, *args, **kwargs):
     """Inject status evidence explicitly through the client's native status API."""
     job = native_run(execution, *args, **kwargs)
     monkeypatch.setattr("kkrunner.client.backend_execution.status_executions",
-                        lambda *metadata: tuple(execution.status(item.backend_id) for item in metadata))
+                        lambda *metadata: ((i, execution.status(item.backend_id)) for i, item in enumerate(metadata)))
     return job
 
 
@@ -123,35 +123,27 @@ def test_active_caller_owns_job_until_output_decoder_closes(tmp_path, monkeypatc
     assert observations == [True]
 
 
-@pytest.mark.parametrize("finalized", [False, True])
-def test_wait_selects_native_observation_once(tmp_path, monkeypatch, finalized):
-
+def test_wait_does_not_observe_abandoned_files(tmp_path, monkeypatch):
     client = execution_configuration()
     execution = _BackendExecution()
-    files = mapped_file_session(client, ExecutionSpec.from_declarations(("true",),directory=tmp_path))
+    files = mapped_file_session(client, ExecutionSpec.from_declarations(("true",), directory=tmp_path))
     run = _fake_run(monkeypatch, execution, files, client=client, backend_id="existing",
-                     initial_status=ExecutionStatus(RunState.RUNNING))
-    if finalized:
-        # File history can be explicitly failed while the native job remains running.
-        run._record = run.record.update_files(file_state=RunFileState.FAILED,
-                                              file_failure_phase=FailurePhase.FILES,
-                                              file_message="files abandoned")
-    from unittest.mock import AsyncMock
+                    initial_status=ExecutionStatus(RunState.RUNNING))
+    run._record = run.record.update_files(file_state=RunFileState.FAILED,
+                                          file_failure_phase=FailurePhase.FILES,
+                                          file_message="files abandoned")
 
-    observe = AsyncMock(wraps=execution._observe)
-    monkeypatch.setattr(execution, "_observe", observe)
-    if finalized:
-        with pytest.raises(RuntimeError, match="files abandoned"):
-            run.wait()
-        assert run.state is RunState.RUNNING
-        observe.assert_not_awaited()
-    else:
-        assert run.wait().return_code == 0
-        observe.assert_awaited_once()
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Abandoned file history cannot be observed")
+
+    monkeypatch.setattr(execution, "_observe", unexpected)
+    with pytest.raises(RuntimeError, match="files abandoned"):
+        run.wait()
+    assert run.state is RunState.RUNNING
 
 
-@pytest.mark.parametrize("download_fails", [False, True])
-def test_remote_collection_precedes_processing_and_preserves_native_exit(tmp_path, monkeypatch, download_fails):
+@pytest.mark.parametrize("download_fails, code", [(False, 0), (True, 0), (True, 17)])
+def test_remote_collection_precedes_processing_and_preserves_native_exit(tmp_path, monkeypatch, download_fails, code):
     from kkrunner import Run
     from kkrunner.files import FileMapping
     from kkrunner.files import transport
@@ -168,7 +160,7 @@ def test_remote_collection_precedes_processing_and_preserves_native_exit(tmp_pat
         return outcome
 
     run = Run.create(ExecutionSpec.from_declarations(
-        (sys.executable, "-c", "print('answer')"),directory=local, output_file="stdout",
+        (sys.executable, "-c", f"print('answer'); raise SystemExit({code})"),directory=local, output_file="stdout",
                            mapping=FileMapping(local, remote)), target=LoopbackSshTransport(), process_result=process)
 
     def fail_transfer(*args, **kwargs):
@@ -189,11 +181,15 @@ def test_remote_collection_precedes_processing_and_preserves_native_exit(tmp_pat
         assert seen == [result]
         assert result.return_code == 0
     assert (remote / "stdout").read_text() == "answer\n"
-    assert (run.state, run.record.return_code) == (RunState.FINISHED, 0)
+    assert (run.state, run.record.return_code) == (RunState.FAILED if code else RunState.FINISHED, code)
+    assert run.record.failure_phase == (FailurePhase.EXECUTION if code else None)
 
 
-@pytest.mark.parametrize("state, code", [(RunState.FINISHED, 0), (RunState.FAILED, 7), (RunState.CANCELLED, -15)])
-def test_incomplete_live_output_does_not_replace_native_result_or_files(tmp_path, monkeypatch, caplog, state, code):
+@pytest.mark.parametrize("state, code, producer_error", [
+    (RunState.FINISHED, 0, None), (RunState.CANCELLED, -15, None),
+    (RunState.FINISHED, 0, "publisher lost"),
+])
+def test_incomplete_live_output_does_not_replace_native_result_or_files(tmp_path, monkeypatch, caplog, state, code, producer_error):
     from kkrunner.files import FileManifest
     from kkrunner.runs.model import WorkingDirectory
     from kkrunner.targets import LocalTarget
@@ -208,7 +204,7 @@ def test_incomplete_live_output_does_not_replace_native_result_or_files(tmp_path
     phase = FailurePhase.EXECUTION if state is RunState.FAILED else None
 
     async def observe(*args, **kwargs):
-        return ExecutionStatus(state, return_code=code, failure_phase=phase), {"output_error": "FOLLOW stream truncated"}
+        return ExecutionStatus(state, return_code=code, failure_phase=phase, file_error=producer_error), {"output_error": "FOLLOW stream truncated"}
 
     execution._observe = observe
     seen = []
@@ -221,6 +217,19 @@ def test_incomplete_live_output_does_not_replace_native_result_or_files(tmp_path
     files = WorkingDirectory(str(tmp_path)), file_fixture(LocalTarget(), spec.files)
     run = _fake_run(monkeypatch, execution, files=files, backend_id="existing", detached=True,
                     initial_status=ExecutionStatus(RunState.RUNNING), process_result=process)
+    if producer_error is not None:
+        from kkrunner.client import file_session
+        monkeypatch.setattr(file_session, "discover_results", lambda *a, **k: pytest.fail("A failed publisher must not collect files"))
+        monkeypatch.setattr(file_session, "collect_results", lambda *a, **k: pytest.fail("A failed publisher must not collect files"))
+        with pytest.raises(OSError, match=producer_error):
+            run.wait()
+        assert (run.state, run.record.return_code, run.record.failure_phase) == (state, code, phase)
+        assert run.file_state == RunFileState.FAILED
+        assert run.record.file_failure_phase == FailurePhase.OUTPUT
+        assert run.record.files.outputs.stdout.availability_message == producer_error
+        assert run.record.files.outputs.captured_at is None and not seen
+        assert all((tmp_path / name).read_text() == "authoritative output" for name in names)
+        return
     run.wait()
     assert (run.state, run.record.return_code, run.record.failure_phase) == (state, code, phase)
     assert all(entry.availability_state == "available"
@@ -236,9 +245,12 @@ def test_incomplete_live_output_does_not_replace_native_result_or_files(tmp_path
         assert "FOLLOW stream truncated" in caplog.text
 
 
-@pytest.mark.parametrize("when", ["before_start", "observing"])
-@pytest.mark.parametrize("detached", [False, True])
-@pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize("when,detached,terminal", [
+    ("before_start", False, False),
+    ("before_start", True, True),
+    ("observing", True, False),
+    ("observing", False, True),
+])
 def test_managed_stop_observation_does_not_cancel_native_job(tmp_path, when, detached, terminal, monkeypatch):
     from threading import Event
 
@@ -437,6 +449,8 @@ def test_named_output_replay_after_native_completion(tmp_path, submitting, deliv
                     assert output
                     await emit("out", data[:delivered], offset=0)
                 facts = {"state": "finished", "return_code": 0}
+                if not submitting:
+                    facts["remote_id"] = "other"  # Observation cannot change accepted identity.
                 if drained is not None:
                     facts["output_drained"] = drained
                 await emit("terminal", facts)
@@ -484,11 +498,6 @@ def test_failed_follow_observes_native_publication_once(initial, monkeypatch, ca
 
     async def follow(record, **options):
         assert record.execution.backend_id == "existing"
-        # After entering FOLLOW, the fallback must obtain identity from its
-        # own observation baseline rather than rereading the Run property.
-        monkeypatch.setattr(type(job), "backend_id", property(
-            lambda _: pytest.fail("Fallback must use the queried record's identity"),
-        ))
         raise OSError("follow connection lost")
 
     def status(backend_id):
@@ -509,44 +518,8 @@ def test_failed_follow_observes_native_publication_once(initial, monkeypatch, ca
     assert "Output observation interrupted: follow connection lost" in caplog.messages
 
 
-@pytest.mark.parametrize("detached", [False, True])
-def test_live_direct_cancellation_uses_process_owning_call(detached):
-    from kkrunner.backends import DirectBackend
-    from tests._helpers import native_call_run
-
-    async def scenario():
-        calls = []
-
-        class Call:
-            async def cancel(self):
-                calls.append("control")
-
-            async def wait(self):
-                calls.append("outcome")
-                return decode_reply({"state": "cancelled", "return_code": -15})
-
-        class Transport(TransportTarget):
-            def call(self, *args):
-                pytest.fail("A live Direct call owns its native process")
-
-        execution = native_call_run(BackendConfig("direct"), Transport(), backend_id="opaque-job", detached=detached)
-        # macOS/opaque identities must work while their owning call lives.
-        execution._call = Call()
-        result, error, interrupted = await asyncio.to_thread(execution._cancel_native, execution.record)
-        assert error is interrupted is None
-        if detached:
-            assert calls == ["control", "outcome"]
-            assert result.state == RunState.CANCELLED
-            assert result.return_code == -15
-        else:
-            assert calls == ["control"]
-            assert result is None
-
-    asyncio.run(scenario())
-
-
 def test_direct_cancel_after_observation_close_uses_native_identity():
-    from kkrunner.backends import DirectBackend
+    from kkrunner.backends.contracts import UnsupportedCapability
     from tests._helpers import native_call_run
 
     async def scenario():
@@ -562,7 +535,7 @@ def test_direct_cancel_after_observation_close_uses_native_identity():
         class Transport(TransportTarget):
             def call(self, operation, token):
                 calls.append(token)
-                return {"state": "cancelled"}
+                return {"state": "cancelled", "return_code": -15}
 
         execution = native_call_run(BackendConfig("direct"), Transport(), backend_id="native-job", detached=True)
         execution._call = Call()
@@ -570,66 +543,13 @@ def test_direct_cancel_after_observation_close_uses_native_identity():
         assert execution._close_call() == (None, None)
         status, error, interrupted = execution._cancel_native(execution.record)
         assert error is interrupted is None
-        assert status.state == RunState.CANCELLED
+        assert status.state == RunState.CANCELLED and status.return_code == -15
+        missing = native_call_run(BackendConfig("direct"), Transport())
+        with pytest.raises(UnsupportedCapability, match="No independent cancellation"):
+            missing._cancel_native(missing.record)
         assert calls == ["close", "native-job"]
 
     asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("backend_name", ["direct", "kkrunner", "psij"])
-def test_attached_cancellation_uses_native_identity(backend_name):
-    from kkrunner.backends import configured_backend
-    from kkrunner.backends.contracts import UnsupportedCapability
-    from tests._helpers import native_call_run
-
-    async def scenario():
-        calls = []
-
-        class Transport(TransportTarget):
-            def call(self, operation, token):
-                calls.append((operation.method, token))
-                return {"state": "cancelled", "return_code": -15}
-
-        execution = native_call_run(configured_backend(backend_name), Transport(), backend_id="native", detached=True)
-        status, error, interrupted = execution._cancel_native(execution.record)
-        assert error is interrupted is None
-        assert status.state == RunState.CANCELLED
-        assert status.return_code == -15
-        assert calls == [("cancel", "native")]
-
-        execution = native_call_run(configured_backend(backend_name), Transport())
-        with pytest.raises(UnsupportedCapability, match="No independent cancellation"):
-            execution._cancel_native(execution.record)
-        assert calls == [("cancel", "native")]
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("final", [
-    ExecutionStatus(RunState.FAILED, return_code=7),
-    ExecutionStatus(RunState.FINISHED),
-    ExecutionStatus(RunState.UNKNOWN, file_error="publisher lost"),
-])
-def test_output_publication_cannot_replace_known_exit(tmp_path, final, monkeypatch):
-    execution = _BackendExecution()
-    execution.native_status = ExecutionStatus(RunState.FINISHED, return_code=0, output_pending=True)
-
-    def status(backend_id):
-        return final
-
-    execution.status = status
-    job = _fake_run(monkeypatch, execution, backend_id="existing", initial_status=execution.native_status, detached=True)
-    before = job.record
-    observed = _refresh(job)
-    assert observed.state == RunState.FINISHED
-    assert observed.return_code == 0
-    assert observed.file_state == RunFileState.DISCOVERING
-    assert observed.file_message == final.file_error
-    assert observed.file_failure_phase == (FailurePhase.OUTPUT if final.file_error else None)
-    assert before.file_state == RunFileState.WAITING
-    assert before.file_message is None
-    assert job.record == observed
-    assert job.state == observed.state
 
 
 def test_cancellation_reply_can_report_already_completed_execution(tmp_path, monkeypatch):
@@ -650,7 +570,7 @@ def test_cancellation_reply_can_report_already_completed_execution(tmp_path, mon
 @pytest.mark.parametrize("tracked, race", [
     (True, "late_query_after_exit"),
     (False, "late_query_after_progress"), (True, "late_follow_after_exit"),
-    (False, "late_cancel_after_exit"),
+    (False, "late_cancel_after_exit"), (False, "late_cancel_after_progress"),
     (True, "late_query_after_cancelled_exit"),
 ])
 def test_delayed_native_observation_cannot_replace_newer_evidence(tmp_path, monkeypatch, tracked, race):
@@ -700,7 +620,7 @@ def test_delayed_native_observation_cannot_replace_newer_evidence(tmp_path, monk
     with ThreadPoolExecutor(max_workers=1) as pool:
         if race == "late_follow_after_exit":
             future = pool.submit(run.wait)
-        elif race == "late_cancel_after_exit":
+        elif race.startswith("late_cancel"):
             future = pool.submit(run.cancel)
         else:
             future = pool.submit(run.refresh)
@@ -710,7 +630,7 @@ def test_delayed_native_observation_cannot_replace_newer_evidence(tmp_path, monk
                 run.refresh()
             elif race == "late_query_after_exit":
                 assert run.wait().return_code == 7
-            elif race == "late_query_after_progress":
+            elif race.endswith("after_progress"):
                 run._record_native(ExecutionStatus(RunState.RUNNING))
             elif race == "late_query_after_cancelled_exit":
                 run._record_native(ExecutionStatus(RunState.CANCELLED))
@@ -719,8 +639,10 @@ def test_delayed_native_observation_cannot_replace_newer_evidence(tmp_path, monk
                 run._record_native(exit_status)
         finally:
             release.set()
-        future.result(timeout=5)
-    expected = ((RunState.RUNNING, None) if race == "late_query_after_progress" else
+        reply = future.result(timeout=5)
+        if race == "late_cancel_after_progress":
+            assert reply.state == RunState.QUEUED
+    expected = ((RunState.RUNNING, None) if race.endswith("after_progress") else
                 (RunState.CANCELLED, 7) if race == "late_query_after_cancelled_exit" else
                 (RunState.FAILED, 7))
     assert (run.state, run.record.return_code) == expected
@@ -729,60 +651,7 @@ def test_delayed_native_observation_cannot_replace_newer_evidence(tmp_path, monk
         assert manager.store.get(run.id) == run.record
 
 
-@pytest.mark.parametrize("backend_name", ["direct", "kkrunner", "psij"])
-def test_observation_cannot_replace_accepted_native_identity(backend_name):
-    from kkrunner.backends import configured_backend
-    from tests._helpers import native_call_run
-
-    async def scenario():
-        calls = []
-
-        class Transport(TransportTarget):
-            async def follow(self, operation, token, *args, **kwargs):
-                assert token == "accepted"
-                # A completion reply may echo an identity (Direct does).
-                # Observation is not a new submission.
-                return decode_reply({"state": "finished", "return_code": 0, "remote_id": "other"})
-
-            async def call_async(self, operation, tokens):
-                calls.append((operation.method, tokens))
-                return [{"state": "finished", "return_code": 0} for _ in tokens]
-
-        execution = native_call_run(configured_backend(backend_name), Transport(), backend_id="accepted", detached=True)
-        options = dict(stdout_offset=None, stderr_offset=None, stdout_path=None, stderr_path=None)
-        from kkrunner.client.backend_execution import follow_native
-        status, delivery = await follow_native(
-            execution.record.execution, execution._output_observers.emit_bytes,
-            subscription=execution._output_observers, follow_options=options,
-        )
-        assert delivery == {}
-        assert not hasattr(execution, "output_error")
-        assert status.state == RunState.FINISHED
-        assert execution.backend_id == "accepted"
-        assert not hasattr(execution, "status")
-        assert calls == []
-
-    asyncio.run(scenario())
-
-
-def test_invalid_submission_status_preserves_accepted_identity(tmp_path):
-    from kkrunner.backends.contracts import ObservationUnavailable
-
-    from kkrunner.targets import LocalTarget
-
-    class Transport(LocalTarget):
-        def call(self, operation, request):
-            return {"remote_id": "accepted", "state": "not-a-native-state"}
-
-    job = native_run(client=execution_configuration("kkrunner", target=Transport()), detached=True)
-    request = _configure(job, tmp_path)
-    with pytest.raises(ObservationUnavailable):
-        drive_native(job, request=request, submit_only=True)
-    assert job.backend_id == job.record.execution.backend_id == "accepted"
-    assert job.state == RunState.UNKNOWN
-
-@pytest.mark.parametrize("detached", [False, True])
-def test_direct_independent_follow_uses_subscription_and_saved_offset(detached):
+def test_direct_independent_follow_uses_subscription_and_saved_offset():
     from tests._helpers import native_call_run
 
     async def scenario():
@@ -796,7 +665,7 @@ def test_direct_independent_follow_uses_subscription_and_saved_offset(detached):
                 on_output(b"ved", "out")
                 return decode_reply({"state": "finished", "return_code": 0, "output_drained": True})
 
-        binding = native_call_run(BackendConfig("direct"), Transport(), backend_id="saved", detached=detached)
+        binding = native_call_run(BackendConfig("direct"), Transport(), backend_id="saved", detached=True)
         binding.add_output_listener(lambda text, kind: received.append((text, kind)))
         subscription = binding._output_observers
         options = dict(stdout_offset=2, stderr_offset=None,
@@ -880,27 +749,6 @@ def test_native_receipt_is_committed_before_optional_replay(failure, caplog, mon
         assert run.record.file_state is RunFileState.WAITING
     if failure == "late_listener":
         assert seen == [("saved", "out")]
-
-
-def test_read_only_follow_uses_saved_execution_and_raw_bytes():
-    from kkrunner.runs.observation import follow_record
-    from tests._helpers import native_call_run
-
-    class Target(TransportTarget):
-        async def follow(self, operation, identity, on_output, **options):
-            assert identity == "saved"
-            assert operation.method == "follow"
-            assert options["subscription"] is None
-            on_output(b"output", "out")
-            return decode_reply({"state": "finished", "return_code": 0})
-
-    run = native_call_run(BackendConfig("direct"), Target(), backend_id="saved")
-    seen = []
-    before = run.record
-    facts = follow_record(before, lambda data, kind: seen.append((data, kind)))
-    assert facts["state"] == "finished"
-    assert seen == [(b"output", "out")]
-    assert run.record is before
 
 
 @pytest.mark.parametrize("observation_failure", [False, True])

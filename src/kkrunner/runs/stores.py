@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager, contextmanager
-from typing import Callable, Protocol
+from typing import Callable, Iterable, Protocol
 
-from kkrunner.runs.records import RunRecord, retain_target, validate_record_identity
+from kkrunner.runs.records import RunRecord, resolve_reference
 
 
 class RunLock(Protocol):
@@ -19,9 +19,10 @@ class RunStoreProtocol(Protocol):
     def lock_key(self) -> tuple: ...
     def submission_lock(self) -> AbstractContextManager: ...
     def observation_lock(self, run: RunRecord | str) -> RunLock: ...
-    def save(self, record: RunRecord) -> RunRecord: ...
+    def save(self, record: RunRecord, *, check: Callable[[], None] | None = None) -> RunRecord: ...
     def get(self, run_id: str) -> RunRecord: ...
-    def update(self, record: RunRecord, updater: Callable[[RunRecord], RunRecord]) -> RunRecord: ...
+    def _update(self, record: RunRecord, updater: Callable[[RunRecord], RunRecord]) -> RunRecord: ...
+    def active_records(self, *, on_error=None) -> Iterable[RunRecord]: ...
     def runs(self, *, active=None, limit=None, newest=False, on_error=None) -> tuple[RunRecord, ...]: ...
     def forget(self, run, *, force=False) -> RunRecord: ...
 
@@ -39,8 +40,7 @@ def resolve_record(run, default):
     if store is None:
         raise RuntimeError("No run store is configured")
     current = store.get(run if isinstance(run, str) else run.id)
-    validate_record_identity(current, run)
-    return retain_target(current, run)
+    return resolve_reference(current, run)
 
 
 def claim_file_ownership(record, default, *, required=True, busy_error=None):
@@ -59,12 +59,11 @@ def claim_file_ownership(record, default, *, required=True, busy_error=None):
 
 
 @contextmanager
-def try_file_ownership(record, default=None, *, read_busy=True, required=False, busy_error=None):
-    """Read under file ownership for the duration of this operation."""
+def file_ownership(record, default=None, *, required=True, busy_error=None):
+    """Hold file ownership for the duration of an operation, without reading history."""
     store, owner = claim_file_ownership(record, default, required=required, busy_error=busy_error)
     try:
-        latest = resolve_record(record, store) if owner is not None or read_busy else None
-        yield latest, owner
+        yield store, owner
     finally:
         if owner is not None:
             owner.release()

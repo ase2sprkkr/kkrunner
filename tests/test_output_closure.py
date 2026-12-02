@@ -15,7 +15,7 @@ from kkrunner import ExecutionSpec, RunState
 from kkrunner.backends import DirectBackend, SupervisedBackend
 from kkrunner.execution import ExecutionStatus
 
-from kkrunner.runs.base import FailurePhase, SubmissionNotStarted
+from kkrunner.runs.base import FailurePhase
 
 
 class _TrackedOutput:
@@ -110,11 +110,13 @@ def test_file_session_borrows_handles_without_owning_them(tmp_path):
 @pytest.mark.parametrize("remote", [False, True])
 def test_submission_releases_session_before_attempting_close(tmp_path, monkeypatch, remote):
     from kkrunner.targets import SshTarget
+    from kkrunner import RunManager, MemoryRunStore
     from kkrunner.files import FileMapping
 
     target = SshTarget("cluster") if remote else None
     error = OSError("close failed")
     output = _TrackedOutput(str(tmp_path / "out"), error=error)
+    manager = RunManager(MemoryRunStore())
     run = configured_run(execution_configuration(SupervisedBackend, target=target), 
         ExecutionSpec.from_declarations(
             ("true",),
@@ -122,7 +124,7 @@ def test_submission_releases_session_before_attempting_close(tmp_path, monkeypat
             output_file=output,
             mapping=FileMapping(local_root=tmp_path, remote_root="/remote"),
         ),
-        detached=True,
+        detached=True, tracked=manager,
     )
     submitted = []
 
@@ -138,7 +140,7 @@ def test_submission_releases_session_before_attempting_close(tmp_path, monkeypat
 
     monkeypatch.setattr(run, "_submit_native", submit)
 
-    with pytest.raises(SubmissionNotStarted if remote else OSError, match="close failed"):
+    with pytest.raises(OSError, match="close failed"):
         run.submit()
     assert output.close_calls == 1
     assert submitted == ([] if remote else [True])
@@ -150,6 +152,7 @@ def test_submission_releases_session_before_attempting_close(tmp_path, monkeypat
         assert run.backend_id == "native-1"
         assert run.state == RunState.RUNNING
         assert run.file_state == RunFileState.WAITING
+    assert manager.store.get(run.id) == run.record
 
 
 @pytest.mark.parametrize("backend, mode, other", [
@@ -163,13 +166,15 @@ def test_submission_releases_session_before_attempting_close(tmp_path, monkeypat
 ])
 def test_run_releases_acquired_output_handles_once_even_on_failure(tmp_path, backend, mode, other, monkeypatch):
     from pathlib import Path
+    from kkrunner import RunManager, RunStore
 
     error = OSError("cannot close output") if mode == "close_error" else None
     stdout = _TrackedOutput(str(tmp_path / "stdout.out"), error=error)
     separate = _TrackedOutput(str(tmp_path / "stderr.err"))
     stderr = {"merged": stdout, "handle": separate, "path": separate.name, "absent": None}[other]
     spec = ExecutionSpec.from_declarations(("true",), directory=tmp_path, output_file=stdout, error_file=stderr)
-    run = configured_run(execution_configuration(backend), spec)
+    manager = RunManager(RunStore(tmp_path / "history")) if mode == "close_error" else False
+    run = configured_run(execution_configuration(backend), spec, tracked=manager)
     assert stdout.close_calls == separate.close_calls == 0
 
     def submit(*args, **kwargs):
@@ -187,9 +192,11 @@ def test_run_releases_acquired_output_handles_once_even_on_failure(tmp_path, bac
         def fail(spec):
             raise OSError("flush failed")
         monkeypatch.setattr(file_session_module, "_flush_declared_handles", fail)
-        with pytest.raises(SubmissionNotStarted, match="flush failed"):
+        with pytest.raises(OSError, match="flush failed"):
             run.run()
     elif mode == "close_error":
+        monkeypatch.setattr(file_session_module, "collect_results",
+                            lambda *a, **k: pytest.fail("Collection requires stream closure"))
         with pytest.raises(OSError, match="cannot close output"):
             run.run()
         assert run.state is RunState.FINISHED
@@ -197,6 +204,7 @@ def test_run_releases_acquired_output_handles_once_even_on_failure(tmp_path, bac
         assert run.record.observed_status().failure_phase is None
         assert run.file_state is RunFileState.FAILED
         assert run.record.file_failure_phase is FailurePhase.DISCOVERY
+        assert manager.store.get(run.id) == run.record
     elif mode == "success":
         run.run()
     run.close()
@@ -205,21 +213,3 @@ def test_run_releases_acquired_output_handles_once_even_on_failure(tmp_path, bac
     assert separate.close_calls == int(mode != "unused" and other == "handle")
 
 
-def test_remote_submission_failure_releases_output_handle(tmp_path, monkeypatch):
-    from kkrunner.files import FileMapping
-    from .transfer_helpers import LoopbackSshTransport as _LoopbackSshTransport
-
-    local = tmp_path / "local"
-    local.mkdir()
-    with (local / "stdout").open("wb") as output:
-        run = configured_run(execution_configuration(DirectBackend, target=_LoopbackSshTransport()),
-            ExecutionSpec.from_declarations(("unused",), directory=local, output_file=output,
-                mapping=FileMapping(local, tmp_path / "remote")), tracked=False)
-
-        def reject(*args, **kwargs):
-            raise RuntimeError("lost submit response")
-
-        monkeypatch.setattr(run, "_submit_native", reject)
-        with pytest.raises(RuntimeError, match="lost submit response"):
-            run.run()
-        assert output.closed

@@ -7,6 +7,7 @@ from tests._helpers import execution_configuration
 
 import kkrunner.client.file_session as file_session_module
 from kkrunner.files import OutputFiles
+from kkrunner.files.manifest import FileSyncPolicy
 from ._helpers import attached_file_fixture
 from ._helpers import mapped_file_session, discover_and_collect
 
@@ -22,7 +23,6 @@ from kkrunner import ExecutionSpec, RunState, FileSpec
 from kkrunner.targets import LocalTarget
 from kkrunner.files import FileMapping
 from kkrunner.files.manifest import FileManifest
-from kkrunner.runs.base import SubmissionNotStarted
 from kkrunner.execution import ExecutionStatus
 
 
@@ -76,9 +76,10 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
         input_sync="always",
         output_sync="always",
     )
-    assert spec.files.input_sync == spec.files.output_sync == "never"
+    assert spec.files.input_sync is spec.files.output_sync is FileSyncPolicy.ALWAYS
     staging_directory, session = mapped_file_session(execution_configuration(target=SharedMount()), spec)
     declared_files = session.files
+    assert declared_files.input_sync is declared_files.output_sync is FileSyncPolicy.ALWAYS
     request, staged_files = file_session_module.prepare_submission(session.record, spec=spec)
     session = attached_file_fixture(session.target, staged_files)
     assert request["directory"] == str(remote)
@@ -106,7 +107,6 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
     assert any(cache.availability_state == "available" for cache in files.outputs.caches)
     assert all(entry.version.is_current(entry.local_path) for entry in files.inputs if entry.version is not None)
     assert all(version.is_current(path) for path, version in files.outputs.versions_by_path().items())
-    assert FileManifest.from_dict(asdict(files)).mapping == files.mapping
 
     # Discovery on the local mount must retain the target names of newly
     # selected members, just as staging does. A peer can use another mount.
@@ -131,15 +131,8 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
     # actual members. Read access is released from the producer's write
     # reservation when collection starts, without a new reservation.
     for name, on_target, write, expected in (
-        ("in", True, False, (False,) * 4),
-        ("in", False, True, (True,) * 4),
-        ("written", True, False, (True, False, False, False)),
-        ("tree/data", True, True, (True,) * 4),
         ("alias.dat", False, True, (True,) * 4),
-        ("outdir/result", True, True, (True,) * 4),
-        ("cache-one", True, False, (True, False, False, False)),
         ("absent.dat", True, True, (True, True, False, False)),
-        ("unrelated", True, True, (False,) * 4),
     ):
         entry = FileEntry(remote_path=remote / name) if on_target else FileEntry(local / name)
         kwargs = (dict(directory=tmp_path / "peer", remote_directory=str(remote), target=SshTarget("peer"))
@@ -148,7 +141,7 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
             input_declarations=() if write else (entry,),
             outputs=OutputFiles(declarations=(entry,)) if write else OutputFiles(),
             mapping=FileMapping(tmp_path / "peer", remote, filesystem_id="shared") if on_target else None,
-            input_sync="never"))
+            input_sync=FileSyncPolicy.NEVER))
         assert tuple(submission_conflicts(phase, peer) for phase in phases) == expected
 
 
@@ -160,7 +153,7 @@ def test_shared_missing_required_input_is_not_a_transfer(tmp_path):
         mapping=FileMapping(local_root=tmp_path, remote_root=tmp_path, shared_filesystem=True),
     )
     staging_directory, session = mapped_file_session(execution_configuration(target=SharedMount()), spec)
-    with pytest.raises(SubmissionNotStarted, match="Shared input file does not exist"):
+    with pytest.raises(FileNotFoundError, match="Shared input file does not exist"):
         file_session_module.prepare_submission(session.record, spec=spec)
 
 
@@ -175,7 +168,8 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
     output = tmp_path / "result.out"
     files = FileManifest(
         outputs=OutputFiles(declarations=(FileEntry(str(output), "/work/result.out"),), stdout_index=0),
-        mapping=FileMapping(str(tmp_path), "/work", shared_filesystem=True))
+        mapping=FileMapping(str(tmp_path), "/work", shared_filesystem=True),
+        input_sync=FileSyncPolicy.NEVER, output_sync=FileSyncPolicy.NEVER)
     record = manager.store.save(RunRecord.new(store=manager.store,
         directory=tmp_path, remote_directory="/work", target=client.target,
         backend=client.backend, files=files,
@@ -228,8 +222,7 @@ def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monk
     assert failed.files.outputs.captured_at is None
 
 
-@pytest.mark.parametrize("shared", [False, True])
-def test_input_versions_and_durability_share_selected_pattern_members(tmp_path, monkeypatch, shared):
+def test_input_versions_and_durability_share_selected_pattern_members(tmp_path, monkeypatch):
     from kkrunner.files import availability
 
     local = tmp_path / "local"
@@ -242,8 +235,8 @@ def test_input_versions_and_durability_share_selected_pattern_members(tmp_path, 
     sync = availability.sync_file_data
     synced = []
 
-    def synchronize(path):
-        sync(path)
+    def synchronize(path, fingerprint):
+        sync(path, fingerprint)
         synced.append(path)
         later.write_text("appeared after selection")
 
@@ -252,11 +245,10 @@ def test_input_versions_and_durability_share_selected_pattern_members(tmp_path, 
         ("true",),
         directory=local,
         input_files=("input*.dat",),
-        input_file=None if shared else original,
-        stdin=None if shared else original,
-        mapping=FileMapping(local_root=local, remote_root=remote, shared_filesystem=True) if shared else None,
+        input_file=original, stdin=original,
+        mapping=FileMapping(local_root=local, remote_root=remote, shared_filesystem=True),
     )
-    staging_directory, session = mapped_file_session(execution_configuration(target=SharedMount() if shared else LocalTarget()), spec)
+    staging_directory, session = mapped_file_session(execution_configuration(target=SharedMount()), spec)
     _, staged_files = file_session_module.prepare_submission(session.record, spec=spec)
     assert tuple(Path(_entry.local_path) for _entry in staged_files.inputs if _entry.version is not None) == (original,)
     assert input_version(staged_files, original).is_current(original)

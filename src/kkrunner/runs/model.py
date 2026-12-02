@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from kkrunner.targets import Target, target_from_dict
 from kkrunner.backends.config import BackendConfig
+from kkrunner.files.paths import is_canonical_path
 
 
 @dataclass(frozen=True)
@@ -16,12 +18,10 @@ class WorkingDirectory:
     local: str
     remote: Optional[str] = None
 
-    def __post_init__(self):
-        import os
-
-        object.__setattr__(self, "local", os.path.abspath(self.local))
-        if self.remote is not None:
-            object.__setattr__(self, "remote", os.fspath(self.remote))
+    @classmethod
+    def from_path(cls, local, remote=None):
+        """Interpret a caller-supplied working directory once."""
+        return cls(os.path.abspath(os.fsdecode(local)), None if remote is None else os.fsdecode(remote))
 
     @property
     def target(self):
@@ -57,9 +57,13 @@ class ExecutionMetadata:
             value = data.get(name)
             if value is not None and (not isinstance(value, str) or not value):
                 raise ValueError(f"{name} must be a nonempty string or None")
+        directory = WorkingDirectory(**data.pop("directory"))
+        if (not is_canonical_path(directory.local)
+                or directory.remote is not None and not isinstance(directory.remote, str)):
+            raise ValueError("Recorded working directory must have a canonical absolute local pathname")
         return cls(
             target=target_from_dict(transport),
-            directory=WorkingDirectory(**data.pop("directory")),
+            directory=directory,
             backend=BackendConfig(**backend),
             **data,
         )

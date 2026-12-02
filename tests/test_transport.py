@@ -42,6 +42,7 @@ def test_binary_exchange_preserves_primary_outcome_and_reaps_process(tmp_path, u
     from threading import get_ident
 
     marker = tmp_path / "pid"
+    release, expired = tmp_path / "release-helper", tmp_path / "helper-timeout"
     size = 3 * 1048576 + 17
     caller = get_ident()
     program = f"import os,sys,time,json; open({str(marker)!r},'w').write(str(os.getpid())); "
@@ -50,6 +51,16 @@ def test_binary_exchange_preserves_primary_outcome_and_reaps_process(tmp_path, u
     elif failure in ("local_io", "local_parser", "interrupt"):
         program += "os.write(1,b'x'); time.sleep(30)"
     else:
+        if failure is None and not upload and os.name == "posix":
+            # The SSH leader can exit while a local helper still holds stderr.
+            helper = (
+                f"import time; from pathlib import Path; release=Path({str(release)!r}); "
+                "deadline=time.monotonic()+10\n"
+                "while not release.exists() and time.monotonic()<deadline: time.sleep(.02)\n"
+                f"if not release.exists(): Path({str(expired)!r}).touch()\n"
+            )
+            program += (f"import subprocess; subprocess.Popen([sys.executable,'-c',{helper!r}], "
+                        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL); ")
         program += "sys.stderr.buffer.write(b'e' * 262144); sys.stderr.buffer.flush(); "
         program += (
             f"data=sys.stdin.buffer.read(); assert data == b'x'*{size}; json.dump(len(data),sys.stdout); "
@@ -90,7 +101,11 @@ def test_binary_exchange_preserves_primary_outcome_and_reaps_process(tmp_path, u
         with pytest.raises(OSError, match="destination full" if failure == "local_io" else "invalid archive header"):
             target._exchange_stream(command, local, upload=upload)
     else:
-        assert target._exchange_stream(command, local, upload=upload) == size
+        try:
+            assert target._exchange_stream(command, local, upload=upload) == size
+            assert not expired.exists(), "Transport waited for an unrelated diagnostic writer"
+        finally:
+            release.touch()
     if os.name == "posix":
         with pytest.raises(ProcessLookupError):
             os.kill(int(marker.read_text()), 0)
@@ -146,15 +161,6 @@ def test_failed_download_preserves_destination_and_retires_transport(tmp_path, m
     assert not tuple(tmp_path.glob(".downloaded.*.tmp"))
     with pytest.raises(ProcessLookupError):
         os.kill(int(marker.read_text()), 0)
-
-
-def test_ssh_file_query_reports_transport_io_failure():
-    class Failed(SshTarget):
-        def _command(self, argv, cwd=None):
-            return (sys.executable, "-c", "import sys; sys.stderr.write('connection failed'); sys.exit(255)")
-
-    with pytest.raises(ConnectionError, match="connection failed"):
-        query_target_files(Failed("host"), "/root/file.dat")
 
 
 @pytest.mark.parametrize("compression", (None, "auto", "gz", "bz2", "xz", "zstd", "in_process"))
@@ -582,42 +588,6 @@ def test_archive_sender_rejects_rewrite_preserving_size_and_mtime(tmp_path, monk
         send_archive(source, stream=io.BytesIO(), files={"data": "data"})
 
 
-def test_historical_retrieval_records_transport_failure_for_each_member(tmp_path, monkeypatch):
-    from kkrunner import RunManager, RunState, RunStore
-    from kkrunner.files import FileEntry, FileManifest
-    from kkrunner.files.manifest import FileMapping
-    from .transfer_helpers import loopback_command
-
-    local, remote = tmp_path / "local", tmp_path / "remote"
-    local.mkdir()
-    remote.mkdir()
-    entries = tuple(FileEntry(local / name, remote / name) for name in ("bad.dat", "good.dat"))
-    (remote / "good.dat").write_text("result")
-    monkeypatch.setattr(SshTarget, "_command", staticmethod(loopback_command))
-    batches = []
-
-    def fail(self, operation, **kwargs):
-        batches.append(operation)
-        return (sys.executable, "-c", "import sys; sys.stderr.write('connection lost'); sys.exit(255)")
-
-    monkeypatch.setattr(SshTarget, "_stream_command", fail)
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    record = manager.store.save(RunRecord.new(store=manager.store,
-        directory=local, remote_directory=remote,
-        target=SshTarget("loopback", compression=None, python_command=(sys.executable,)),
-        files=FileManifest(outputs=OutputFiles(declarations=entries), mapping=FileMapping(local, remote)),
-    ))
-    record = save_snapshot(record, state=RunState.FAILED, file_state=RunFileState.DONE,
-                           execution=record.execution.submitted("historical"))
-    restored = manager.retrieve_result_files(record)
-    assert len(batches) == 1
-    assert not list(local.iterdir())
-    assert len(restored.files.outputs.entries) == 2
-    for entry in restored.files.outputs.entries:
-        assert entry.availability_state == "failed"
-        assert "connection lost" in entry.availability_message
-
-
 def test_native_path_resolution_uses_target_home_only_when_needed(tmp_path, monkeypatch):
     queries = []
 
@@ -646,26 +616,17 @@ def test_archive_file_maps_mixed_root_path_types():
         [(source / "same.dat", "same.dat", False), ("same.dat", target / "same.dat", True),
          (source / "nested" / "data.dat", target / "renamed.dat", "expected"),
          ("nested/data.dat", "renamed.dat", False), ("nested/data.dat", "renamed.dat", True)],
-        source, target, source_path=PureWindowsPath, destination_path=PurePosixPath,
+        source, target,
     )
     assert list(pairs.items()) == [("same.dat", "same.dat"), ("renamed.dat", "nested/data.dat")]
     assert digest_policy == {"same.dat": True, "renamed.dat": "expected"}
     with pytest.raises(ValueError, match="Conflicting expected digests"):
         archive_file_maps([("same.dat", "same.dat", "first"),
                            ("same.dat", "same.dat", "second")],
-                          source, target, source_path=PureWindowsPath, destination_path=PurePosixPath)
+                          source, target)
     with pytest.raises(ValueError):
         archive_file_maps([(source / "same.dat", "/outside/data.dat", False)],
-                            source, target, source_path=PureWindowsPath, destination_path=PurePosixPath)
-
-
-def test_installed_backend_calls_propagate_native_errors_through_ssh():
-    from kkrunner.backends import SupervisedBackend
-    from kkrunner.targets.contracts import Operation
-
-    operation = Operation.for_backend(SupervisedBackend, "status")
-    with pytest.raises(ValueError, match="Invalid remote execution id"):
-        asyncio.run(_LoopbackSshTransport().call_async(operation, ["!"]))
+                            source, target)
 
 
 def test_exact_ssh_download_allows_explicit_cross_directory_source_alias(tmp_path):

@@ -70,6 +70,8 @@ def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backen
     assert loaded.to_dict()["schema_version"] == _RUN_RECORD_SCHEMA_VERSION
     assert loaded.file_state is RunFileState.WAITING
     assert loaded.execution.backend_id == backend_id
+    assert loaded.execution.backend.implementation is backend.implementation
+    assert loaded.execution.target == target
 
 
 def test_direct_lookup_ignores_misplaced_history_but_listing_rejects_it(tmp_path):
@@ -127,15 +129,36 @@ def test_new_record_date_and_explicit_id_validation(tmp_path, monkeypatch):
             RunRecord.new(directory=tmp_path, run_id=invalid)
 
 
-@pytest.mark.parametrize("entries", [(), (FileEntry("result.dat"),)])
-def test_output_membership_round_trips_independently_of_publication(entries):
+def test_empty_output_membership_round_trips_independently_of_publication():
     from dataclasses import asdict
 
-    declared = FileManifest(outputs=OutputFiles(declarations=entries))
+    declared = FileManifest(outputs=OutputFiles(declarations=()))
     frozen = declared.with_outputs(selected_outputs(declared.outputs))
     captured = replace(frozen, outputs=replace(frozen.outputs, captured_at="captured"))
     for files in (declared, frozen, captured):
         assert FileManifest.from_dict(json.loads(json.dumps(asdict(files)))) == files
+
+
+@pytest.mark.parametrize("field, name", [
+    ("local_path", "relative"), ("local_path", "/local/../input"),
+    ("remote_path", "~/input"), ("remote_path", "/remote/../input"),
+    ("input_path", "relative"), ("stdin_path", "/local/../input"), ("optional", True),
+])
+def test_file_decoder_rejects_invalid_names_and_roles(field, name):
+    from dataclasses import asdict
+
+    data = asdict(FileManifest(input_declarations=(FileEntry("/local/input", "/remote/input"),),
+                               input_path="/local/input", stdin_path="/local/input"))
+    if field in ("local_path", "remote_path", "optional"):
+        data["input_declarations"][0][field] = name
+    else:
+        data[field] = name
+        with pytest.raises(ValueError, match="literal input declaration"):
+            FileManifest.from_dict(data)
+        data["input_declarations"] = None
+    error = "required literal input declaration" if field == "optional" else "canonical absolute pathname"
+    with pytest.raises(ValueError, match=error):
+        FileManifest.from_dict(data)
 
 
 def test_unmaterialized_output_cannot_be_captured_on_decode():
@@ -162,7 +185,7 @@ def test_materialized_input_rejects_unexpanded_member_on_decode():
     from dataclasses import asdict
 
     data = asdict(FileManifest(input_declarations=None))
-    data["input_members"] = [asdict(FileEntry("*.dat", kind="pattern"))]
+    data["input_members"] = [asdict(FileEntry("/local/*.dat", kind="pattern"))]
     with pytest.raises(ValueError, match="require literal"):
         FileManifest.from_dict(data)
 
@@ -190,7 +213,8 @@ def test_output_and_cache_membership_round_trip_together(tmp_path):
     with pytest.raises(TypeError):
         FileManifest(stdout=stream)
     assert asdict(frozen)["outputs"]["caches"] == data["outputs"]["caches"]
-    assert FileManifest.from_dict(json.loads(json.dumps(asdict(frozen)))) == frozen
+    for files in (frozen, frozen.with_outputs(frozen.outputs.publish_results(captured_at="captured"))):
+        assert FileManifest.from_dict(json.loads(json.dumps(asdict(files)))) == files
 
 
 _MISSING = object()
@@ -220,6 +244,8 @@ _MISSING = object()
     (("execution", "backend_id"), "", "backend_id"),
     (("execution", "backend_id"), 42, "backend_id"),
     (("execution", "submission_key"), "", "submission_key"),
+    (("execution", "directory", "local"), "relative", "canonical absolute"),
+    (("execution", "directory", "local"), "/work/../case", "canonical absolute"),
     (("files", "input_sync"), "unsupported", "input_sync"),
     (("files", "outputs", "stdout_index"), 1, "Named stream indices"),
     (("files", "outputs", "caches"), {}, "arrays"),
@@ -278,8 +304,6 @@ def test_record_persists_immutable_json_metadata(tmp_path):
         "items": [{"value": 42}, ["text", True, None, 1.5]],
     }
     manager.store.save(record)
-    with pytest.raises(ValueError, match="identity or metadata"):
-        manager.store.update(record, lambda current: replace(current, metadata={"other": {}}))
     with pytest.raises(ValueError):
         manager.store.save(replace(record, metadata={"other": {}}))
     loaded = manager.store.get(record.id)

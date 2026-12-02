@@ -119,6 +119,8 @@ def test_slow_receipt_ack_does_not_block_another_run_completion(tmp_path, monkey
 @pytest.mark.parametrize("ack_error, tracked", [(OSError, True), (ValueError, False)])
 def test_completion_uses_best_effort_receipt_operation(tmp_path, monkeypatch, ack_error, tracked):
     import sys
+    from threading import get_ident
+    caller = get_ident()
     from kkrunner.runs.base import ExecutionSpec
 
     client = execution_configuration(SupervisedBackend)
@@ -130,6 +132,7 @@ def test_completion_uses_best_effort_receipt_operation(tmp_path, monkeypatch, ac
     def acknowledge(target, operation, *args, **kwargs):
         if operation.method != "acknowledge":
             return original(target, operation, *args, **kwargs)
+        assert get_ident() == caller
         identity, = args
         assert identity is not None
         assert target == client.target
@@ -146,6 +149,13 @@ def test_completion_uses_best_effort_receipt_operation(tmp_path, monkeypatch, ac
             raise ack_error("receipt acknowledgement failed")
         return result
 
+    original_async = type(client.target).call_async
+
+    async def invoke_async(target, operation, *args, **kwargs):
+        assert operation.method != "acknowledge"
+        return await original_async(target, operation, *args, **kwargs)
+
+    monkeypatch.setattr(type(client.target), "call_async", invoke_async)
     monkeypatch.setattr(type(client.target), "call", acknowledge)
     manager = RunManager(RunStore(tmp_path / "runs")) if tracked else None
     argv = (sys.executable, "-c", "pass")
@@ -153,6 +163,7 @@ def test_completion_uses_best_effort_receipt_operation(tmp_path, monkeypatch, ac
     result = run.run()
     assert result.return_code == 0
     assert len(acknowledged) == 1
+    assert not list((tmp_path / "backend-state/remote-outcomes").glob("*.json"))
     if tracked:
         record, = manager.store.runs()
         assert record.return_code == 0
@@ -196,15 +207,16 @@ def test_no_eligible_historical_receipts_need_no_client_loop(
     assert get(record.id) == current
 
 
-@pytest.mark.parametrize("supported", [True, False])
-@pytest.mark.parametrize("present", [True, False])
+@pytest.mark.parametrize("backend, present", [("kkrunner", True), ("kkrunner", False),
+    ("direct", True), ("psij", True), ("slurm", True)])
 def test_sync_acknowledgement_dispatches_only_supported_saved_identity(
-    tmp_path, monkeypatch, supported, present,
+    tmp_path, monkeypatch, backend, present,
 ):
     from dataclasses import replace
     from threading import get_ident
 
-    client = execution_configuration("kkrunner" if supported else "direct")
+    supported = backend == "kkrunner"
+    client = execution_configuration(backend)
     execution = RunRecord.new(store=None,
         directory=tmp_path, target=client.target, backend=client.backend,
         submission_key="submission",

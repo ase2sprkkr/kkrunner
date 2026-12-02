@@ -698,7 +698,7 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory):
     ]
     target = factory()
     operation = Operation.standalone(queries.discover_members)
-    reply, evidence = target.call(operation, requests, root=str(root), digest={str(tree / "a.dat"): None})
+    reply, evidence = target.call(operation, requests, root=str(root), digest={str(tree / "a.dat"): 4, str(tree / ".hidden.dat"): 4})
     groups = [list(map(tuple, members)) for members in reply]
     assert groups == [
         [(str(root / "literal[1].dat"), "file")],
@@ -743,11 +743,11 @@ def test_mixed_discovery_reuses_tree_member_observations(tmp_path, monkeypatch):
     requests = [
         (str(tree), "tree"), (str(tree / "*.dat"), "pattern"), (str(member), "file"),
     ]
-    baseline = queries.discover_members(requests)
+    baseline, evidence = queries.discover_members(requests, digest={})
     # os.walk may itself lstat a child directory before descending into it.
     # Adding literal declarations must cause no extra observations.
     baseline_calls = calls[:]
-    assert str(member) in baseline_calls and str(directory) in baseline_calls
+    assert str(member) in evidence and str(member) in baseline_calls and str(directory) in baseline_calls
     calls.clear()
     groups = queries.discover_members([
         *requests, (str(directory), "directory"), (str(member), "directory"),

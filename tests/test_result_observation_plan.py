@@ -214,7 +214,7 @@ def test_always_inputs_observe_only_unavailable_optional_sources(tmp_path, monke
     monkeypatch.setattr(transport, "query_target_files", observe)
     monkeypatch.setattr(transport, "put_files", upload)
     session = file_fixture(SshTarget("cluster"),
-                          FileManifest(mapping=FileMapping(local, remote), input_sync="always"))
+                          FileManifest(mapping=FileMapping(local, remote), input_sync=FileSyncPolicy.ALWAYS))
     digests = dict.fromkeys(group)
     original_group = group.copy()
     file_session_module._stage_regular_inputs(session.target, session.files, group, digests)
@@ -334,7 +334,7 @@ def test_remote_input_capture_uses_each_target_receipt(tmp_path):
             second: FileEntry(source, second),
             cache: FileEntry(local / "cache", cache)}
     files = FileManifest(input_declarations=(plan[first], plan[second]), mapping=FileMapping(local, remote),
-                         input_sync="missing")
+                         input_sync=FileSyncPolicy.MISSING)
     calls = []
 
     class Target(_OperationLoopbackTransport):
@@ -370,7 +370,7 @@ def test_collection_returns_verified_receipts_after_partial_transfer(tmp_path, m
     for entry in entries:
         Path(entry.remote_path).write_text(entry.remote_path)
     files = FileManifest(outputs=OutputFiles(declarations=None,members=entries), mapping=FileMapping(local, remote),
-                         output_sync="always")
+                         output_sync=FileSyncPolicy.ALWAYS)
     failure = error_type("partial transfer")
 
     def get_files(target, pairs, *, results, **kwargs):
@@ -396,59 +396,8 @@ def test_collection_returns_verified_receipts_after_partial_transfer(tmp_path, m
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
-def test_materialized_download_shares_aliases_and_partial_receipts(
-        tmp_path, monkeypatch, overwrite):
-    from kkrunner.client.file_access import (
-        download_result_files, plan_result_downloads,
-    )
-    from kkrunner.files.versions import FileVersion
-
-    local, remote = tmp_path / "local", tmp_path / "remote"
-    (local / "actual").mkdir(parents=True)
-    (local / "alias").symlink_to(local / "actual", target_is_directory=True)
-    remote.mkdir()
-    first = str(local / "actual" / "result[1]")
-    alias = str(local / "alias" / "result[1]")
-    second = str(local / "second")
-    source = str(remote / "result[1]")
-    requests = {first: source, alias: source, second: str(remote / "second")}
-    mapping = FileMapping(local, remote)
-    version = FileVersion(None, "a" * 64)
-    transfers, errors = plan_result_downloads(mapping, requests, {alias: FileVersion(None, version.digest)}.get, overwrite=overwrite)
-    assert not errors
-    failure = OSError("interrupted batch")
-
-    def get_files(target, pairs, *, results, **kwargs):
-        assert list(pairs) == [(source, first, version.digest), (str(remote / "second"), second, True)]
-        assert kwargs["overwrite"] is overwrite
-        assert kwargs["best_effort"] is not overwrite
-        results[first] = version
-        raise failure
-
-    monkeypatch.setattr(transport, "get_files", get_files)
-    results = {}
-
-    def mark(path, state, message=None, *, version=None):
-        results[path] = state, message, version
-
-    from contextlib import nullcontext
-
-    with (pytest.raises(OSError) if overwrite else nullcontext()) as exc:
-        download_result_files(
-            object(), transfers, source_directory=remote, destination_directory=local,
-            overwrite=overwrite, best_effort=not overwrite, mark=mark,
-        )
-    if overwrite:
-        assert exc.value is failure
-        assert second not in results
-    else:
-        assert results.pop(second) == ("failed", str(failure), None)
-    assert results == {first: ("available", None, version), alias: ("available", None, version)}
-
-
-@pytest.mark.parametrize("overwrite", [False, True])
-@pytest.mark.parametrize("changed", [False, True])
-def test_shared_download_checks_alias_digest_before_publication(tmp_path, overwrite, changed):
+@pytest.mark.parametrize("case", ["same", "changed", "interrupted"])
+def test_shared_download_checks_alias_digest_and_partial_receipts(tmp_path, monkeypatch, overwrite, case):
     from contextlib import nullcontext
     from kkrunner.client.file_access import download_result_files, plan_result_downloads
     from kkrunner.files.versions import FileVersion
@@ -465,65 +414,102 @@ def test_shared_download_checks_alias_digest_before_publication(tmp_path, overwr
     version = FileVersion.capture(alias, require_digest=True)
     alias.unlink()
     source = remote / first.name
-    source.write_text("changed" if changed else "original")
+    source.write_text("changed" if case == "changed" else "original")
     (remote / second.name).write_text("independent")
     requests = {str(first): str(source), str(alias): str(source),
                 str(second): str(remote / second.name)}
-    mapping = FileMapping(local, remote)
-    transfers, errors = plan_result_downloads(mapping, requests, {str(alias): version}.get, overwrite=overwrite)
+    transfers, errors = plan_result_downloads(
+        FileMapping(local, remote), requests, {str(alias): version}.get, overwrite=overwrite,
+    )
     assert not errors
+
+    failure = OSError("interrupted batch")
+    if case == "interrupted":
+        def get_files(target, pairs, *, results, **kwargs):
+            assert list(pairs) == [(str(source), str(first), version.digest),
+                                   (str(remote / "second"), str(second), True)]
+            assert kwargs["overwrite"] is overwrite
+            assert kwargs["best_effort"] is not overwrite
+            results[str(first)] = version
+            raise failure
+
+        monkeypatch.setattr(transport, "get_files", get_files)
     results = {}
 
     def mark(path, state, message=None, *, version=None):
         results[path] = state, message, version
 
-    with (pytest.raises(OSError, match="overwritten") if overwrite and changed else nullcontext()):
+    message = str(failure) if case == "interrupted" else "expected digest"
+    with (pytest.raises(OSError, match=message) if overwrite and case != "same" else nullcontext()) as exc:
         download_result_files(
             _OperationLoopbackTransport(), transfers,
             source_directory=remote, destination_directory=local,
             overwrite=overwrite, best_effort=not overwrite, mark=mark,
-            digest=False,
+            digest=case == "interrupted",
         )
+
+    if case == "interrupted":
+        if overwrite:
+            assert exc.value is failure
+            assert str(second) not in results
+        else:
+            assert results.pop(str(second)) == ("failed", str(failure), None)
+        assert results == {str(first): ("available", None, version), str(alias): ("available", None, version)}
+        return
 
     assert second.read_text() == "independent"
     assert results[str(second)][0] == "available"
     assert results[str(second)][2].digest is None
-    if changed:
+    if case == "changed":
         assert not first.exists() and not alias.exists()
         if overwrite:
             assert str(first) not in results and str(alias) not in results
         else:
             assert results[str(first)] == results[str(alias)]
             assert results[str(alias)][0] == "failed"
-            assert "overwritten" in results[str(alias)][1]
+            assert "expected digest" in results[str(alias)][1]
     else:
         assert first.read_text() == "original"
         assert results[str(first)] == results[str(alias)]
         assert results[str(alias)][2].digest == version.digest
 
 
-@pytest.mark.parametrize("aliases", [False, True])
-def test_collection_observes_one_source_and_publishes_all_destinations(tmp_path, monkeypatch, aliases):
+@pytest.mark.parametrize("case", ["separate", "aliases", "retained", "published", "conflict", "role-conflict", "role-alias"])
+def test_collection_observes_one_source_and_publishes_all_destinations(tmp_path, monkeypatch, case):
     from pathlib import Path
-    from kkrunner.execution import ExecutionStatus, RunState
     from kkrunner.files.manifest import OutputFiles
+    from kkrunner.files.versions import FileVersion
     from .transfer_helpers import LoopbackFileTransfer as _OperationLoopbackTransport
 
     local, remote = tmp_path / "local", tmp_path / "remote"
     (local / "actual").mkdir(parents=True)
     remote.mkdir()
     second_dir = local / "alias"
-    if aliases:
-        second_dir.symlink_to(local / "actual", target_is_directory=True)
-    else:
+    if case == "separate":
         second_dir.mkdir()
+    else:
+        second_dir.symlink_to(local / "actual", target_is_directory=True)
     source = remote / "file[1]"
     source.write_text("result")
     first = local / "actual" / source.name
     second = second_dir / source.name
+    if case in ("retained", "published", "conflict", "role-conflict", "role-alias"):
+        first.write_text("result")
+        inode = first.stat().st_ino
+    previous = FileVersion.capture(first, require_digest=True) if case == "published" else None
+    other_source = source
+    if case in ("conflict", "role-conflict"):
+        other_source = remote / "other"
+        other_source.write_text("result")
+    entries = (FileEntry(first, source, version=previous,
+                         availability_state="available" if previous else "pending"),
+               FileEntry(second, other_source))
+    mixed_roles = case.startswith("role-")
     files = FileManifest(
-        outputs=OutputFiles(declarations=None,members=tuple(FileEntry(path, source) for path in (first, second))),
-        mapping=FileMapping(local, remote), output_sync="always")
+        outputs=OutputFiles(declarations=None, members=entries[:1] if mixed_roles else entries,
+                            caches=entries[1:] if mixed_roles else ()), mapping=FileMapping(local, remote),
+        output_sync=FileSyncPolicy.CHANGED if case in ("retained", "conflict") else FileSyncPolicy.ALWAYS,
+    )
     original = transport.query_target_files
     calls = []
 
@@ -539,18 +525,36 @@ def test_collection_observes_one_source_and_publishes_all_destinations(tmp_path,
         receipts.update(result)
         return result
 
+    compared = []
+    original_hash = file_session_module.observe_file_contents
+
+    def compare(path, *args, **kwargs):
+        compared.append(path)
+        return original_hash(path, *args, **kwargs)
+
+    monkeypatch.setattr(file_session_module, "observe_file_contents", compare)
     monkeypatch.setattr(transport, "query_target_files", observe)
     monkeypatch.setattr(transport, "get_files", download)
     collected, error = file_session_module.collect_results(
         _OperationLoopbackTransport(), files, sync=False,
     )
+    if case == "conflict" or mixed_roles:
+        assert isinstance(error, ValueError)
+        assert ("Conflicting result roles" if mixed_roles else "Different result sources") in str(error)
+        assert not calls and not receipts
+        assert first.stat().st_ino == inode
+        return
     assert error is None
-    assert calls == [(str(source),)]
+    assert calls == ([] if case == "published" else [(str(source),)])
     for entry in ordinary_outputs(collected.outputs):
         assert entry.availability_state == "available"
         assert entry.version.is_current(entry.local_path)
         assert Path(entry.local_path).read_text() == "result"
         if entry.local_path in receipts:
             assert entry.version is receipts[entry.local_path]
-    assert set(receipts) == ({str(first)} if aliases else {str(first), str(second)})
-
+    if case in ("retained", "published"):
+        assert not receipts
+        assert first.stat().st_ino == inode
+        assert compared == ([str(first)] if case == "retained" else [])
+    else:
+        assert set(receipts) == ({str(first), str(second)} if case == "separate" else {str(first)})

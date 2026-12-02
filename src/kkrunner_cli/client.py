@@ -48,14 +48,14 @@ def _direct(args):
 
     backend = backend_for_handle(args.remote_id)
     target = SshTarget(args.host, options=args.ssh_option) if args.host else LocalTarget()
-    execution = ExecutionMetadata(target, WorkingDirectory("."), args.remote_id,
+    execution = ExecutionMetadata(target, WorkingDirectory.from_path("."), args.remote_id,
                                   backend=BackendConfig(backend.name))
     if args.action == "follow":
         return follow_saved_execution(
             execution, _emit_output, from_start=args.from_start,
             stdout_path=args.stdout_path, stderr_path=args.stderr_path,
         )
-    status = cancel_native(execution) if args.action == "cancel" else status_executions(execution)[0]
+    status = cancel_native(execution) if args.action == "cancel" else next(status_executions(execution))[1]
     return status_reply(status.state, status.return_code, failure_phase=status.failure_phase,
                         error=status.message, output_pending=status.output_pending,
                         file_error=status.file_error)

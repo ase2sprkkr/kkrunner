@@ -7,7 +7,7 @@ from dataclasses import replace
 from itertools import chain
 from threading import Lock
 
-from kkrunner.files.paths import file_references
+from kkrunner.files.paths import file_references, is_canonical_path
 from kkrunner.files.transport import requires_file_transfer
 from kkrunner.execution import RunFileState, RunState
 from kkrunner.runs.conflicts import (
@@ -18,7 +18,7 @@ from kkrunner.runs.processing import (
     ProcessingPending, complete_processing,
 )
 from kkrunner.runs.records import CorruptRunRecord, RunRecord, _now
-from kkrunner.runs.stores import claim_file_ownership, resolve_record, store_for, try_file_ownership
+from kkrunner.runs.stores import file_ownership, resolve_record, store_for
 
 # Internal, process-wide reservations are not application run history.
 _TEMPORARY_RESERVATIONS = {}
@@ -75,8 +75,8 @@ class RunManager:
 
     def retrieve_result_files(self, run):
         """Restore missing results, verifying captured digests before replacement."""
-        with try_file_ownership(run, self.store, required=True) as (record, _):
-            return run_files.retrieve_result_files(record, reserve=self._scoped_reservation)
+        with file_ownership(run, self.store) as (store, _):
+            return run_files.retrieve_result_files(resolve_record(run, store), reserve=self._scoped_reservation)
 
     @contextmanager
     def preprocessing_reservation(self, files, *, local_root=None):
@@ -107,16 +107,11 @@ class RunManager:
             for store in stores:
                 locks.enter_context(store.submission_lock())
 
-            temporary_view = None
-
             def temporary():
-                # Acquire once, only after the tracked history scan; keep
-                # the same lock through all checks and publication.
-                nonlocal temporary_view
-                if temporary_view is None:
-                    locks.enter_context(_RESERVATION_LOCK)
-                    temporary_view = _TEMPORARY_RESERVATIONS.values()
-                yield from temporary_view
+                # The single check consumes this after scanning tracked records.
+                # Hold the reservation lock through publication.
+                locks.enter_context(_RESERVATION_LOCK)
+                yield from _TEMPORARY_RESERVATIONS.values()
 
             def check(record):
                 conflicts = tuple(self._conflicts(record, stores, temporary(), all_details=True))
@@ -130,7 +125,7 @@ class RunManager:
         if key[0] is None and self.store is not None:
             key = (self.store.lock_key, key[1])
         unreadable = []
-        records = chain.from_iterable(store.runs(active=True, on_error=unreadable.append) for store in stores)
+        records = chain.from_iterable(store.active_records(on_error=unreadable.append) for store in stores)
         yield from conflicting_runs(
             record, (other for other in chain(records, temporary) if other.key != key),
             all_details=all_details,
@@ -138,7 +133,7 @@ class RunManager:
         yield from ((error, ()) for error in unreadable)
 
     def conflicts(self, record, *, all_details=False):
-        """Inspect observed reservations; a reservation transaction makes the atomic decision."""
+        """Inspect observed reservations in unspecified order, without making an atomic decision."""
         if isinstance(record, RunRecord):
             record.validate_file_namespace()
         stores = self._reservation_stores(record.store if isinstance(record, RunRecord) else None)
@@ -149,8 +144,6 @@ class RunManager:
 
     def reserve(self, record):
         """Reserve preprocessing atomically, before the native submission boundary."""
-        from kkrunner.targets import require_persistable_target
-        require_persistable_target(record.execution.target)
         if self.store is None:
             raise ValueError("Reservation requires a run store")
         if record.store is not None and record.store.lock_key != self.store.lock_key:
@@ -158,11 +151,9 @@ class RunManager:
 
         if record.state != RunState.NEW or record.file_state != RunFileState.NEW:
             raise ValueError("Only a new run can be reserved; use attach()")
-        record.validate_file_namespace()
         # New records are written through this manager's store even when
         # the caller's snapshot is bound to an equivalent store instance.
         with self._reservation_transaction() as check:
-            check(record)
             # Project deletion and reassignment use the same submission lock.
             # Only a new tracked run introduces a project reference.
             project_id = record.project_id
@@ -173,6 +164,7 @@ class RunManager:
             return self.store.save(
                 replace(record, file_state=RunFileState.PREPROCESSING, updated_at=_now(),
                         project_id=project_id, store=self.store),
+                check=lambda: check(record),
             )
 
     @contextmanager
@@ -184,26 +176,21 @@ class RunManager:
         returns. Unrelated submissions remain possible. Other processes cannot
         see the temporary reservation; no run is added to history.
         """
+        remote = remote_of is not None
+        if remote and not requires_file_transfer(remote_of.execution.target, shared_filesystem=remote_of.files.shared_filesystem):
+            raise ValueError("File mutation requires a separate target filesystem")
         entries = tuple(entries)
-        if remote_of is None:
-            if any(entry.local_path is None or entry.remote_path is not None for entry in entries):
-                raise ValueError("File mutation requires absolute local paths")
-            scope = FileReservation(
-                local=(frozenset(), file_references(entries)),
-            )
-            owner = None
-        else:
-            execution = remote_of.execution
-            if not requires_file_transfer(execution.target, shared_filesystem=remote_of.files.shared_filesystem):
-                raise ValueError("File mutation requires a separate target filesystem")
-            if any(entry.remote_path is None or entry.local_path is not None
-                   for entry in entries):
-                raise ValueError("Remote file mutation requires remote-only paths")
-            scope = FileReservation(
-                target=(frozenset(), file_references(entries, remote=True)),
-                namespace=filesystem_namespace(remote_of),
-            )
+        if any((entry.local_path if remote else entry.remote_path) is not None
+               or not is_canonical_path(entry.remote_path if remote else entry.local_path, remote=remote)
+               for entry in entries):
+            raise ValueError("File mutation requires canonical absolute paths on one filesystem")
+        accesses = (frozenset(), file_references(entries, remote=remote))
+        if remote:
+            scope = FileReservation(target=accesses, namespace=filesystem_namespace(remote_of))
             owner = store_for(remote_of, self.store)
+        else:
+            scope = FileReservation(local=accesses)
+            owner = None
         with self._scoped_reservation(scope, owner=owner):
             yield
 
@@ -216,7 +203,7 @@ class RunManager:
                     check(candidate)
                 return candidate
 
-            return record.update(update)
+            return record._update(update)
 
     def collect_files(self, run):
         """Finish confirmed output collection, including an explicit download retry.
@@ -226,7 +213,8 @@ class RunManager:
         collection; restoration and postprocessing are separate operations.
         """
         with ExitStack() as ownership:
-            current, _ = ownership.enter_context(try_file_ownership(run, self.store, required=True))
+            store, _ = ownership.enter_context(file_ownership(run, self.store))
+            current = resolve_record(run, store)
             if not current.file_completion_pending:
                 if current.file_state == RunFileState.DONE or current.files.outputs.captured_at is not None:
                     return current
@@ -244,9 +232,8 @@ class RunManager:
         """Retry a failed or interrupted processing attempt without rerunning a job."""
         if not callable(process_result):
             raise TypeError("Postprocessing retry requires a callable result processor")
-        with try_file_ownership(
-            run, self.store, required=True, busy_error=ProcessingPending("Another client owns postprocessing"),
-        ) as (record, _):
+        with file_ownership(run, self.store, busy_error=ProcessingPending("Another client owns postprocessing")) as (store, _):
+            record = resolve_record(run, store)
             if record.state == RunState.CANCELLED:
                 raise ValueError("Cancelled calculations cannot be postprocessed")
             if record.is_active:
@@ -289,11 +276,8 @@ class RunManager:
             if store is None:
                 raise RuntimeError("No run store is configured")
             return store.forget(run, force=force)
-        store, owner = claim_file_ownership(run, self.store)
-        try:
+        with file_ownership(run, self.store) as (store, _):
             return store.forget(run)
-        finally:
-            owner.release()
 
     def cancel(self, run):
         """Cancel a stored run; an already terminal record needs no backend call."""

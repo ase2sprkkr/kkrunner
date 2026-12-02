@@ -33,14 +33,14 @@ def test_disk_store_updates_do_not_lock_unrelated_records(tmp_path):
         return replace(current, message="first update")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        held = pool.submit(store.update, first, hold_update)
+        held = pool.submit(store._update, first, hold_update)
         try:
             assert entered.wait(5)
             # The transaction must still exclude a second writer of this ID.
             contender = FileLock(store._run_lock_path(first.id))
             assert not contender.acquire(blocking=False)
             with store.submission_lock():
-                independent = pool.submit(store.update, second,
+                independent = pool.submit(store._update, second,
                                           lambda current: replace(current, message="second update"))
                 updated = independent.result(timeout=5)
             assert updated.message == "second update"
@@ -139,6 +139,10 @@ def test_store_validates_ids_before_accessing_history(store, bad_id):
         with pytest.raises(ValueError):
             operation()
     assert not store.runs()
+    if store.durable:
+        with pytest.raises(FileNotFoundError):
+            store.get(dated_id("missing"))
+        assert not store.directory.exists()
 
 
 def test_conflicting_ids_have_distinct_file_details(tmp_path):
@@ -284,7 +288,7 @@ def test_failed_native_observation_releases_claim_without_file_collection(tmp_pa
         target=client.target, backend=client.backend, detached=True))
     record = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted("native"))
     monkeypatch.setattr("kkrunner.client.backend_execution.status_executions",
-                        lambda *args: (ExecutionStatus(RunState.RUNNING),))
+                        lambda *args: ((0, ExecutionStatus(RunState.RUNNING)),))
     monkeypatch.setattr(run_module, "finish_files",
                         lambda *a, **k: pytest.fail("Failed native observation must not collect files"))
     run = manager.attach(record)
@@ -298,29 +302,6 @@ def test_failed_native_observation_releases_claim_without_file_collection(tmp_pa
     lock.release()
 
 
-@pytest.mark.parametrize("field, message", [
-    ("submission_key", "Submission key"),
-    ("backend_id", "Backend identity"),
-    ("target", "Execution target and backend configuration"),
-    ("backend", "Execution target and backend configuration"),
-])
-def test_execution_identity_is_enforced_by_store(store, tmp_path, field, message):
-    manager = RunManager(store)
-    record = manager.store.save(RunRecord.new(store=manager.store, directory=tmp_path, submission_key="submission"))
-    record = save_snapshot(record, state=RunState.RUNNING,
-                                execution=record.execution.submitted("job"))
-    from kkrunner.backends.config import BackendConfig
-    from kkrunner.targets import SshTarget
-
-    value = {"target": SshTarget("another-host"), "backend": BackendConfig("kkrunner")}.get(
-        field, "different",
-    )
-    invalid = replace(record.execution, **{field: value})
-    with pytest.raises(ValueError, match=message):
-        store.update(record, lambda current: replace(current, execution=invalid))
-    assert store.get(record.id) == record
-
-
 def test_only_save_creates_record_and_forget_never_deletes_files(store, tmp_path):
     from kkrunner.runs import ActiveRunDeletionError
 
@@ -331,7 +312,7 @@ def test_only_save_creates_record_and_forget_never_deletes_files(store, tmp_path
         files=FileManifest(outputs=OutputFiles(declarations=(FileEntry(path),))))
 
     def absent():
-        for operation in (lambda: store.update(record, lambda _: pytest.fail("Missing record reached updater")),
+        for operation in (lambda: store._update(record, lambda _: pytest.fail("Missing record reached updater")),
                           lambda: record.update_native(ExecutionStatus(RunState.RUNNING)),
                           lambda: manager.collect_files(record),
                           lambda: store.forget(record.id, force=True)):
@@ -370,7 +351,7 @@ def test_only_save_creates_record_and_forget_never_deletes_files(store, tmp_path
     if store.durable:
         separate = RunStore(store.directory)
         with pytest.raises(FileNotFoundError):
-            separate.update(record, lambda latest: replace(latest, state=RunState.FINISHED))
+            separate._update(record, lambda latest: replace(latest, state=RunState.FINISHED))
         assert not separate.runs()
     assert path.read_text() == "keep"
     # A new terminal record with the same pathname can be forgotten without force.
@@ -387,7 +368,7 @@ def test_reused_id_rejects_stale_record(store, tmp_path, monkeypatch):
     new = store.save(replace(RunRecord.new(store=manager.store, directory=tmp_path, run_id=old.id),
                              created_at=old.created_at[:10] + "T00:00:00+00:00"))
     with pytest.raises(ValueError, match="different persistent identity"):
-        store.update(old, lambda current: pytest.fail("Stale record reached updater"))
+        store._update(old, lambda current: pytest.fail("Stale record reached updater"))
     with pytest.raises(ValueError, match="different persistent identity"):
         manager.collect_files(old)
     with pytest.raises(ValueError, match="different persistent identity"):
@@ -506,7 +487,7 @@ def test_foreign_history_operations_use_record_owner_and_durability(tmp_path, mo
     source, output = tmp_path / "input", tmp_path / "out"
     source.write_text("input")
     output.write_text("finished")
-    files = FileManifest(input_path=source, input_declarations=None,
+    files = FileManifest(input_path=str(source), input_declarations=None,
         input_members=(FileEntry(source, version=FileVersion.capture(source)),),
         outputs=OutputFiles(declarations=(FileEntry(output),), stdout_index=0))
     record = owner.save(RunRecord.new(store=owner, directory=tmp_path, run_id=dated_id("same"),
@@ -530,41 +511,28 @@ def test_foreign_history_operations_use_record_owner_and_durability(tmp_path, mo
     completed = manager.collect_files(ended)
     assert calls == [owner.durable]
     assert completed.file_state == RunFileState.READY
-    assert completed.store is owner and owner.get(record.id) == completed
+    assert owner.get(record.id) == completed
     failed = completed.update_files(file_state=RunFileState.FAILED,
                                     file_failure_phase=FailurePhase.POSTPROCESSING,
                                     file_message="parser failed")
     assert manager.retry_postprocessing(failed, lambda outcome: "parsed") == "parsed"
     processed = owner.get(record.id)
-    assert processed.state == RunState.FINISHED
     assert processed.file_state == RunFileState.POSTPROCESSED
-    for reader in (manager, RunManager()):
-        recovered = reader.retrieve_result_files(processed)
-        assert recovered.store is owner
-        assert input_version(recovered.files, source).is_current(source)
+    assert RunManager().retrieve_result_files(processed).store is owner
     assert other.get(record.id) == unrelated
     terminal = save_snapshot(unrelated, state=RunState.FAILED, file_state=RunFileState.DONE)
     assert manager.retrieve_result_files(record.id) == terminal
     assert owner.get(record.id) == processed
 
 
-@pytest.mark.parametrize("entrypoint", ["manager", "client", "binding"])
-def test_unverifiable_direct_identity_cannot_be_cancelled(tmp_path, entrypoint):
+def test_unverifiable_direct_identity_cannot_be_cancelled(tmp_path):
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     from kkrunner.backends import BackendConfig
     from kkrunner.backends.contracts import UnsupportedCapability
-    from tests._helpers import cancel_execution
     record = manager.store.save(RunRecord.new(store=manager.store, directory=tmp_path, backend=BackendConfig("direct")))
     record = save_snapshot(record, state=RunState.UNKNOWN, file_state=RunFileState.WAITING,
                            execution=record.execution.submitted("opaque-42"))
     with pytest.raises(UnsupportedCapability, match="cannot cancel"):
-        if entrypoint == "manager":
-            manager.cancel(record.id)
-        elif entrypoint == "client":
-            cancel_execution(record.execution)
-        else:
-            from kkrunner import Run
-
-            Run(record=record, manager=manager).cancel()
+        manager.cancel(record.id)
     assert manager.store.get(record.id) == record

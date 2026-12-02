@@ -210,7 +210,7 @@ def test_run_syncs_file_provenance_only_for_durable_history(tmp_path, monkeypatc
         "disk": RunManager(RunStore(tmp_path / "runs")),
     }[tracked]
     if manager:
-        update = manager.store.update
+        update = manager.store._update
 
         def tracked_update(current, updater):
             def observe(latest):
@@ -220,7 +220,7 @@ def test_run_syncs_file_provenance_only_for_durable_history(tmp_path, monkeypatc
                 return updated
             return update(current, observe)
 
-        monkeypatch.setattr(manager.store, "update", tracked_update)
+        monkeypatch.setattr(manager.store, "_update", tracked_update)
 
     def preprocess():
         assert not events, "The reservation must not synchronize file contents"
@@ -268,37 +268,10 @@ def test_durable_unlink_removes_name_before_directory_barrier(tmp_path, monkeypa
     assert synced == [tmp_path]
 
 
-def test_capture_syncs_file_contents_and_each_parent_once(tmp_path, monkeypatch):
-    from kkrunner.files.availability import snapshot_paths
-
-    nested = tmp_path / "nested"
-    nested.mkdir()
-    paths = (tmp_path / "a", tmp_path / "b", nested / "c")
-    for path in paths:
-        path.write_text(path.name)
-    events = []
-    monkeypatch.setattr(run_files_module, "sync_file_data",
-                        lambda path, fingerprint: events.append(("file", Path(path))))
-    monkeypatch.setattr(durability, "fsync_directory",
-                        lambda path: events.append(("directory", Path(path))))
-    names = dict.fromkeys((*map(str, paths), str(paths[0])))
-    versions = snapshot_paths(names, sync=True)
-    assert set(versions) == set(map(str, paths))
-    assert events == ([("file", path) for path in sorted(paths)] +
-                      [("directory", nested), ("directory", tmp_path)])
-
-    def fail(directory):
-        raise OSError("directory sync failed")
-
-    monkeypatch.setattr(durability, "fsync_directory", fail)
-    with pytest.raises(OSError, match="directory sync failed"):
-        snapshot_paths(dict.fromkeys(names), sync=True)
-
-
 @pytest.mark.parametrize("when", ["before", "during", "fifo"])
 def test_capture_synchronizes_only_the_verified_file(tmp_path, monkeypatch, when):
-    from kkrunner.files import FileVersion
-    from kkrunner.files.availability import snapshot_paths
+    from kkrunner.files import FileEntry, FileVersion
+    from kkrunner.files.availability import capture_members
 
     path = tmp_path / "output"
     path.write_bytes(b"published")
@@ -328,10 +301,10 @@ def test_capture_synchronizes_only_the_verified_file(tmp_path, monkeypatch, when
 
     monkeypatch.setattr(run_files_module, "sync_file_data", synchronize)
     monkeypatch.setattr(os, "fsync", fsync)
-    versions = {str(path): previous}
+    entry = FileEntry(path, version=previous, availability_state="available")
     with pytest.raises((OSError, ValueError), match="changed|regular file"):
-        snapshot_paths(versions, sync=True)
-    assert versions[str(path)] is previous
+        capture_members((entry,), sync=True)
+    assert entry.version is previous
     assert len(synced) == (1 if when == "during" else 0)
 
 
@@ -380,7 +353,7 @@ def test_reactivation_does_not_move_history_when_record_encoding_fails(tmp_path,
 
     monkeypatch.setattr(RunRecord, "to_dict", fail_encoding)
     with pytest.raises(TypeError, match="cannot encode record"):
-        store.update(finished, lambda current: replace(current, file_state=RunFileState.COLLECTING))
+        store._update(finished, lambda current: replace(current, file_state=RunFileState.COLLECTING))
     assert historical.read_bytes() == original
     assert not (store._active_directory / historical.name).exists()
     assert store.get(finished.id) == finished

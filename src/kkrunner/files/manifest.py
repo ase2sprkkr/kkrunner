@@ -12,12 +12,12 @@ from typing import Literal, Optional
 
 from kkrunner.files.versions import FileState, FileVersion, directory_state
 from kkrunner.files.fingerprints import FileFingerprint
-from kkrunner.files.paths import normalized_local_path, relative_local_path
+from kkrunner.files.paths import is_canonical_path, normalized_local_path, relative_local_path
 
 
 @dataclass(frozen=True)
 class FileEntry:
-    """One file declaration or concrete member with its captured identity."""
+    """A canonical file entry; raw declarations belong to FileManifest.from_declarations."""
 
     local_path: Optional[str] = None
     remote_path: Optional[str] = None
@@ -29,13 +29,10 @@ class FileEntry:
     version: Optional[FileVersion] = None
 
     def __post_init__(self):
-        if self.local_path is not None:
-            object.__setattr__(self, "local_path", normalized_local_path(self.local_path))
-        if self.remote_path is not None:
-            path = os.fsdecode(self.remote_path)
-            if not posixpath.isabs(path) or posixpath.normpath(path) != path:
-                raise ValueError(f"Recorded remote path must be canonical and absolute: {path}")
-            object.__setattr__(self, "remote_path", path)
+        for name in ("local_path", "remote_path"):
+            path = getattr(self, name)
+            if path is not None and not isinstance(path, str):
+                object.__setattr__(self, name, os.fsdecode(path))
         if self.local_path is None and self.remote_path is None:
             raise ValueError("A file entry must have at least one location")
         if self.availability_state not in ("pending", "available", "failed", "skipped"):
@@ -44,10 +41,8 @@ class FileEntry:
             raise ValueError("Only concrete file entries can be available")
         if self.availability_message is not None and self.availability_state != "failed":
             raise ValueError("An availability error belongs to a failed file")
-        if self.version is not None:
-            if self.kind != "file" or self.local_path is None:
-                raise ValueError("A file version must identify its concrete local file")
-
+        if self.version is not None and (self.kind != "file" or self.local_path is None):
+            raise ValueError("A file version must identify its concrete local file")
 
     def is_pattern(self):
         """Whether the entry itself declares a glob, independently of its role."""
@@ -82,17 +77,9 @@ class FileSyncPolicy(str, Enum):
         return self == FileSyncPolicy.CHANGED and not same_content
 
 
-def _validate_mapping(mapping):
-    """Validate filesystem identity independently of transfer policy."""
-    if type(mapping.shared_filesystem) is not bool:
-        raise TypeError("shared_filesystem must be a bool")
-    if mapping.filesystem_id is not None and (not isinstance(mapping.filesystem_id, str) or not mapping.filesystem_id):
-        raise ValueError("filesystem_id must be a nonempty string or None")
-
-
 def _sync_policy(name, value):
     try:
-        return FileSyncPolicy(value).value
+        return FileSyncPolicy(value)
     except ValueError as exc:
         raise ValueError(f"Invalid {name} file synchronization policy") from exc
 
@@ -115,7 +102,10 @@ class FileMapping:
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, os.fspath(value))
-        _validate_mapping(self)
+        if type(self.shared_filesystem) is not bool:
+            raise TypeError("shared_filesystem must be a bool")
+        if self.filesystem_id is not None and (not isinstance(self.filesystem_id, str) or not self.filesystem_id):
+            raise ValueError("filesystem_id must be a nonempty string or None")
 
     def resolve(self, target, local_root):
         """Construct the committed mapping from configuration and a frozen root."""
@@ -132,17 +122,17 @@ class FileMapping:
         if self.local_root is None or str(Path(self.local_root).resolve()) != self.local_root:
             raise ValueError(f"Recorded local root is no longer canonical: {self.local_root}")
 
-    def map_local(self, path, *, recorded=None):
-        """Validate local containment; preserve an explicitly recorded target name."""
-        relative = relative_local_path(path, Path(self.local_root))
-        return recorded if recorded is not None else posixpath.join(self.remote_root, *relative.parts)
+    def map_local(self, path):
+        """Map a newly selected local name using its resolved local location."""
+        return posixpath.join(self.remote_root, *relative_local_path(path, self.local_root).parts)
 
     def map_remote(self, path):
         """Map an absolute target name back, preserving its local spelling."""
-        path = posixpath.normpath(os.fspath(path))
         root = self.remote_root
         try:
             relative = PurePosixPath(path).relative_to(root)
+            if ".." in relative.parts:
+                raise ValueError("Parent traversal")
         except ValueError as exc:
             raise ValueError(f"Remote path {path} is outside mapped root {root}") from exc
         local_root = Path(self.local_root)
@@ -335,8 +325,8 @@ class FileManifest:
     input_members: tuple[FileEntry, ...] = ()
     outputs: OutputFiles = OutputFiles()
     mapping: Optional[FileMapping] = None
-    input_sync: str = FileSyncPolicy.CHANGED.value
-    output_sync: str = FileSyncPolicy.CHANGED.value
+    input_sync: FileSyncPolicy = FileSyncPolicy.CHANGED
+    output_sync: FileSyncPolicy = FileSyncPolicy.CHANGED
     # Named roles select local paths; their metadata belongs to the collection.
     # A role may retain its requested path even when staging finds no member.
     input_path: Optional[str] = None
@@ -459,8 +449,15 @@ class FileManifest:
     @classmethod
     def from_dict(cls, data):
         """Decode current persisted file data into the typed runtime model."""
+        def check_paths(fields, *names):
+            for name in names:
+                path = fields.get(name)
+                if path is not None and not is_canonical_path(path, remote=name == "remote_path"):
+                    raise ValueError(f"{name} must be a canonical absolute pathname")
+
         def entry(value):
             fields = dict(value)
+            check_paths(fields, "local_path", "remote_path")
             for name in ("optional", "write"):
                 if type(fields.get(name, False)) is not bool:
                     raise TypeError(f"FileEntry.{name} must be a bool")
@@ -520,23 +517,13 @@ class FileManifest:
         if manifest.input_declarations is None:
             if any(entry.kind not in ("file", "directory") for entry in manifest.input_members):
                 raise ValueError("Materialized inputs require literal file or directory entries")
-        else:
-            if manifest.input_members:
-                raise ValueError("Pending inputs require declarations and no materialized members")
-            for name in ("input_path", "stdin_path"):
-                path = getattr(manifest, name)
-                if path is not None and manifest._named_input(path) is None:
-                    raise ValueError(f"{name} must select a literal input declaration")
+            check_paths(fields, "input_path", "stdin_path")
+        elif manifest.input_members:
+            raise ValueError("Pending inputs require declarations and no materialized members")
+        elif any(path is not None and ((entry := manifest._named_input(path)) is None or entry.optional)
+                 for path in (manifest.input_path, manifest.stdin_path)):
+            raise ValueError("Named input paths must select a required literal input declaration")
         return manifest
-
-    def __post_init__(self):
-        for name in ("input_path", "stdin_path"):
-            path = getattr(self, name)
-            if path is not None:
-                object.__setattr__(self, name, normalized_local_path(path))
-        if self.shared_filesystem:
-            object.__setattr__(self, "input_sync", FileSyncPolicy.NEVER.value)
-            object.__setattr__(self, "output_sync", FileSyncPolicy.NEVER.value)
 
     @property
     def inputs(self):

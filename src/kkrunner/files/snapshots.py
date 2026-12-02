@@ -1,6 +1,8 @@
 """Observational copies of files still being written by a producer."""
 
 import os
+from functools import cache
+from itertools import chain
 from pathlib import Path
 from kkrunner.support.decorators import depends_on, portable
 
@@ -8,24 +10,23 @@ from kkrunner.files.availability import output_exclusion
 from kkrunner.files.manifest import FileEntry
 from kkrunner.files.paths import (
     FileReference, file_path, has_file_magic, local_path_identities,
-    local_references, open_regular_file, reference_projector,
+    local_references, open_regular_file, path_matches, quote_pattern_root, reference_projector,
 )
 
 
 def matching_file(manifest, path):
     """Find a declared concrete output, stream or cache without mutating the manifest."""
-    path = os.path.abspath(os.fspath(path))
+    path = os.fspath(path)
     root = manifest.mapping.local_root if manifest.mapping is not None else None
     # A name containing glob syntax outside the literal root requires an exact member.
     literal_only = has_file_magic(path, literal_root=root)
-    project = reference_projector(manifest, remote=False)
     patterns = {}
     for kind, entries in manifest.outputs.result_groups():
         for entry in entries:
             if not entry.is_pattern():
                 if entry.local_path == path:
                     return entry
-            elif not literal_only and kind not in patterns and project(entry).matches(path):
+            elif not literal_only and kind not in patterns and path_matches(path, quote_pattern_root(entry.local_path, root)):
                 patterns[kind] = entry
 
     # Exact entries in either role win. Only then consult the protected
@@ -38,8 +39,7 @@ def matching_file(manifest, path):
 
 def snapshot_request(manifest, directory, file, destination):
     """Resolve one observational copy against its declaration and destination."""
-    selected = file.local_path if isinstance(file, FileEntry) else file
-    path = file_path(selected, directory, required=True)
+    path = file.local_path if isinstance(file, FileEntry) else file_path(file, directory, required=True)
     if path is None:
         raise ValueError("Snapshot requires one concrete file, not a wildcard")
     entry = matching_file(manifest, path)
@@ -55,15 +55,12 @@ def snapshot_request(manifest, directory, file, destination):
 
 def check_destination(manifest, source, destination):
     """Reject destinations in the run's declared file namespace."""
-    targets = {FileReference(path) for path in local_path_identities(destination)}
-    if FileReference(os.path.realpath(source)) in targets:
-        raise ValueError("Snapshot destination overlaps a declared file")
     project = reference_projector(manifest, remote=False)
-    for entry in manifest.namespace_entries():
-        if (reference := project(entry)) is not None and any(
-                ref.overlaps(target) for ref in local_references((reference,), local_path_identities)
-                for target in targets):
-            raise ValueError("Snapshot destination overlaps a declared file")
+    references = chain((FileReference(os.fspath(source)),), filter(None, map(project, manifest.namespace_entries())))
+    identities = cache(local_path_identities)
+    targets = tuple(map(FileReference, identities(destination)))
+    if any(ref.overlaps(target) for ref in local_references(references, identities) for target in targets):
+        raise ValueError("Snapshot destination overlaps a declared file")
     return Path(destination)
 
 

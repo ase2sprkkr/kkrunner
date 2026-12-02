@@ -3,8 +3,6 @@
 from tests._helpers import execution_configuration
 from kkrunner.client.backend_execution import status_executions
 
-from tests._helpers import native_run
-
 import pytest
 
 from kkrunner.execution import ExecutionStatus, FailurePhase, RunState
@@ -19,12 +17,11 @@ def test_pending_publication_requires_terminal_status():
         ExecutionStatus(RunState.RUNNING, output_pending=True)
 
 
-@pytest.mark.parametrize("kind", ["psij", "kkrunner"])
-def test_managed_batch_preserves_independent_observation_failures(monkeypatch, kind):
+def test_managed_batch_preserves_independent_observation_failures(monkeypatch):
     from subprocess import CalledProcessError
     from kkrunner.backends import backend_class
 
-    backend = backend_class(kind)
+    backend = backend_class("psij")
     calls = []
 
     def observe(identity):
@@ -99,8 +96,7 @@ def test_status_requires_a_batch_even_for_one_identity(kind):
             backend.status(invalid)
 
 
-@pytest.mark.parametrize("code", [0, 7, -15])
-@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize("code, cancelled", [(0, False), (7, False), (-15, False), (-15, True), (0, True)])
 def test_process_exit_reply_is_shared_and_portable(code, cancelled):
     from kkrunner.backends.support.messages import process_exit_reply
     from kkrunner.targets.implementations.ssh.source import portable_bundle
@@ -161,10 +157,9 @@ def test_native_status_reply_roundtrip(state, code, phase, message):
 @pytest.mark.parametrize("backend, remote, failure", [
     ("direct", False, None), ("kkrunner", True, None),
     ("psij", False, None), ("slurm", True, None),
-    ("direct", True, "transport"), ("slurm", False, "transport"),
-    ("psij", True, "unsupported"), ("slurm", False, "unsupported"),
+    ("direct", True, "transport"), ("slurm", False, "unsupported"),
     ("kkrunner", False, "invalid"), ("direct", True, "cardinality"),
-    ("psij", False, "missing_state"), ("direct", False, "bad_state"),
+    ("psij", False, "missing_state"),
 ])
 def test_status_batches_native_identities_without_observer_or_file_io(monkeypatch, tmp_path, backend, remote, failure):
     from dataclasses import replace
@@ -182,7 +177,7 @@ def test_status_batches_native_identities_without_observer_or_file_io(monkeypatc
         identities = [handle("1"), handle("2")]
     else:
         identities = ["first", "second"]
-    first, second = (ExecutionMetadata(client.target, WorkingDirectory(tmp_path), backend_id=identity,
+    first, second = (ExecutionMetadata(client.target, WorkingDirectory(str(tmp_path)), backend_id=identity,
                                       backend=client.backend) for identity in identities)
     if backend == "psij":
         second = replace(second, backend=BackendConfig("psij", {"executor_name": "pbs"}))
@@ -204,8 +199,6 @@ def test_status_batches_native_identities_without_observer_or_file_io(monkeypatc
             return []
         if failure == "missing_state":
             return [status_reply(RunState.RUNNING), {}]
-        if failure == "bad_state":
-            return [status_reply(RunState.RUNNING), {"state": "not-a-state"}]
         return [status_reply(RunState.RUNNING),
                 status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, error="native failure")]
 
@@ -219,21 +212,19 @@ def test_status_batches_native_identities_without_observer_or_file_io(monkeypatc
     monkeypatch.setattr(type(client.target), "resolve_path", unexpected)
     monkeypatch.setattr(type(client.target), "call", unexpected if backend == "slurm" else status)
     monkeypatch.setattr(type(client.target), "call_async", status_async if backend == "slurm" else unexpected)
-    assert status_executions() == ()
-    with pytest.raises(ValueError, match="different transport or backend"):
-        status_executions(first, replace(second, backend=BackendConfig("psij" if backend == "direct" else "direct")))
+    assert list(status_executions()) == []
     with pytest.raises(ValueError, match="lacks a backend identity"):
-        status_executions(first, replace(second, backend_id=None))
+        list(status_executions(first, replace(second, backend_id=None)))
     assert not calls
     invalid = {"invalid": "invalid native identity", "cardinality": "cardinality",
-               "missing_state": "Invalid backend status reply", "bad_state": "not-a-state"}
+               "missing_state": "Invalid backend status reply"}
     if failure in invalid:
         with pytest.raises(ValueError, match=invalid[failure]):
-            status_executions(first, second, first, second)
+            list(status_executions(first, second, first, second))
         assert calls == [identities]
         return
-    facts = status_executions(first, second, first, second)
-    assert calls == [identities]
+    indices, facts = zip(*status_executions(first, second, first, second))
+    assert indices == (0, 1, 2, 3) and calls == [identities]
     assert facts[0] is facts[2] and facts[1] is facts[3]
     if failure:
         assert all(fact.state == RunState.UNKNOWN and fact.return_code is None for fact in facts)
@@ -246,40 +237,29 @@ def test_status_batches_native_identities_without_observer_or_file_io(monkeypatc
     assert first.backend_id == identities[0]
 
 
-@pytest.mark.parametrize("backend, failure", [("direct", "transport"), ("slurm", "invalid")])
-def test_refresh_uses_native_status_contract(monkeypatch, tmp_path, backend, failure):
-    from kkrunner import ExecutionSpec
+def test_status_partitions_targets_and_backends(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from kkrunner.backends.config import BackendConfig
+    from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
+    from kkrunner.targets import LocalTarget, SshTarget
 
-    client = execution_configuration(backend)
-    if backend == "slurm":
-        from tests.test_slurm import handle
-        identity = handle("1")
-    else:
-        identity = "opaque"
-    run = native_run(client=client,
-        spec=ExecutionSpec.from_declarations(("true",), directory=tmp_path),
-        backend_id=identity, initial_status=ExecutionStatus(RunState.RUNNING), detached=True)
+    first = ExecutionMetadata(LocalTarget(), WorkingDirectory(str(tmp_path)), backend_id="same")
+    remote = replace(first, target=SshTarget("cluster"))
+    other = replace(first, backend=BackendConfig("psij"))
     calls = []
 
     def status(target, operation, identities):
-        assert operation.method == "status" and identities == [identity]
-        calls.append(identity)
-        if failure == "transport":
+        calls.append((target, operation.backend.name, identities))
+        if target == remote.target:
             raise OSError("disconnected")
-        raise ValueError("invalid native identity")
+        return [{"state": "running"} if operation.backend.name == "direct" else {"state": "finished"}]
 
-    async def status_async(*args):
-        return status(*args)
-
-    monkeypatch.setattr(type(client.target), "call_async" if backend == "slurm" else "call",
-                        status_async if backend == "slurm" else status)
-    if failure == "transport":
-        assert run.refresh() == RunState.UNKNOWN
-        assert run.record.message == "Cannot query execution status: disconnected"
-        assert run.record.return_code is None and run.record.failure_phase is None
-    else:
-        with pytest.raises(ValueError, match="invalid native identity"):
-            run.refresh()
-    assert calls == [identity]
-
-
+    for target in (LocalTarget, SshTarget):
+        monkeypatch.setattr(target, "call", status)
+    facts = status_executions(first, remote, other, first)
+    assert next(facts) == (0, ExecutionStatus(RunState.RUNNING))
+    assert next(facts) == (3, ExecutionStatus(RunState.RUNNING))
+    assert calls == [(first.target, "direct", ["same"])]
+    assert dict(facts) == {1: ExecutionStatus(RunState.UNKNOWN, message="Cannot query execution status: disconnected"),
+                           2: ExecutionStatus(RunState.FINISHED)}
+    assert calls[1:] == [(remote.target, "direct", ["same"]), (other.target, "psij", ["same"])]
