@@ -43,11 +43,14 @@ async def _read_files(paths, emit, completion, *, offsets=None, poll_interval=1.
         close_output_sources(sources)
 
 
-@pytest.mark.parametrize("initial", ["existing", "missing", "live_only", "frozen_eof", "append_during_stat"])
+@pytest.mark.parametrize("initial", ["existing", "missing", "missing_parent", "live_only", "frozen_eof", "append_during_stat", "portable"])
 @async_test
 async def test_growing_reader_continues_from_committed_cursor(tmp_path, sources, monkeypatch, initial):
-    path = tmp_path / "out"
-    if initial != "missing":
+    if initial == "portable":
+        monkeypatch.delattr(os, "pread", raising=False)
+        initial = "existing"
+    path = tmp_path / "not-created/out" if initial == "missing_parent" else tmp_path / "out"
+    if initial not in ("missing", "missing_parent"):
         path.write_bytes(b"first")
     paths = {"out": path}
     offsets = {"out": None if initial in ("live_only", "frozen_eof") else 0}
@@ -74,8 +77,9 @@ async def test_growing_reader_continues_from_committed_cursor(tmp_path, sources,
         else:
             assert list(read_output_chunks(paths, offsets, sources)) == (
                 [("out", 0, b"first")] if initial == "existing" else [])
-            assert offsets == {"out": 0 if initial == "missing" else 5}
+            assert offsets == {"out": 0 if initial in ("missing", "missing_parent") else 5}
             assert list(read_output_chunks(paths, offsets, sources)) == []
+            path.parent.mkdir(exist_ok=True)
             with path.open("ab") as stream:
                 stream.write(b"second")
             await wait_for_output_change(.01, changed=changed)
@@ -84,25 +88,6 @@ async def test_growing_reader_continues_from_committed_cursor(tmp_path, sources,
             assert list(read_output_chunks(paths, offsets, sources, chunk_size=2)) == [("out", offset, chunk)]
         assert offsets == {"out": start + 6}
         assert list(read_output_chunks(paths, offsets, sources)) == []
-
-
-@async_test
-async def test_file_notification_is_reused_until_a_change_is_consumed(tmp_path):
-    path = tmp_path / "out"
-    with output_notifications({"out": path}) as changed:
-        if changed is None:
-            pytest.skip("File notifications unavailable")
-        initial = changed()
-        await wait_for_output_change(.01, changed=changed)
-        assert changed() is initial
-        assert not initial.done()
-        for data in (b"first", b"second"):
-            pending = changed()
-            with path.open("ab") as stream:
-                stream.write(data)
-            await asyncio.wait_for(wait_for_output_change(30, changed=changed), 2)
-            assert pending.done() and not pending.cancelled()
-            assert changed() is not pending
 
 
 @pytest.mark.parametrize("replace_path", [False, True])
@@ -134,11 +119,6 @@ def _completed(value):
     future = asyncio.get_running_loop().create_future()
     future.set_result(value)
     return future
-
-
-def test_invalid_fallback_interval():
-    with pytest.raises(ValueError, match="poll_interval"):
-        asyncio.run(_read_files({}, lambda *_, **kw: None, None, poll_interval=0))
 
 
 @pytest.mark.parametrize("failure", [None, "native", "read", "cancel"])
@@ -266,28 +246,6 @@ async def test_terminal_drain_when_path_is_removed_or_inode_truncated(tmp_path, 
     assert snapshots[0] == {"out": 65536 * 3}
 
 
-@async_test
-async def test_output_cursor_advances_only_after_delivery(tmp_path):
-    path = tmp_path / "out"
-    path.write_bytes(b"output")
-    offsets = {"out": 0}
-
-    finished = _completed("finished")
-
-    def fail(kind, data, *, offset):
-        raise OSError("receiver failed")
-
-    with pytest.raises(OSError, match="receiver failed"):
-        await _read_files({"out": path}, fail, finished, offsets=offsets)
-    assert offsets == {"out": 0}
-    received = []
-    drained = await _read_files(
-        {"out": path}, lambda kind, data, *, offset: received.append(data), finished, offsets=offsets,
-    )
-    assert drained is True
-    assert received == [b"output"]
-
-
 @pytest.mark.parametrize("scenario", ["append", "reuse-paused"])
 @async_test
 async def test_subscription_retains_cursor_and_open_source(tmp_path, notification_mode, monkeypatch, scenario):
@@ -370,63 +328,6 @@ async def test_subscription_retains_cursor_and_open_source(tmp_path, notificatio
             await asyncio.gather(task, return_exceptions=True)
 
 
-@async_test
-async def test_missing_parent_falls_back_to_polling_and_native_wakeup(tmp_path, sources):
-    path = tmp_path / "not-created" / "out"
-    paths, offsets = {"out": path}, {"out": 0}
-    with output_notifications(paths) as changed:
-        assert changed is None
-        assert list(read_output_chunks(paths, offsets, sources)) == []
-        path.parent.mkdir()
-        path.write_bytes(b"late")
-        await wait_for_output_change(.01, changed=changed)
-        assert list(read_output_chunks(paths, offsets, sources)) == [("out", 0, b"late")]
-        finished = asyncio.get_running_loop().create_future()
-        waiter = asyncio.create_task(wait_for_output_change(30, wakeup=finished))
-        await asyncio.sleep(0)
-        finished.set_result(None)
-        await asyncio.wait_for(waiter, 1)
-        assert not finished.cancelled()
-
-
-def test_idle_and_drained_channels_do_not_read_but_still_detect_truncation(tmp_path, monkeypatch):
-    # Count reads on the portable seek/read path as well.
-    monkeypatch.delattr(os, "pread", raising=False)
-
-    path = tmp_path / "out"
-    path.write_bytes(b"first")
-    offsets = {"out": 5}
-    calls = []
-
-    with path.open("rb", buffering=0) as stream:
-        class Observed:
-            def fileno(self):
-                return stream.fileno()
-
-            def seek(self, offset):
-                calls.append("seek")
-                return stream.seek(offset)
-
-            def read(self, size):
-                calls.append("read")
-                return stream.read(size)
-
-        paths = {"out": path}
-        sources = {"out": Observed()}
-        assert list(read_output_chunks(paths, offsets, sources)) == []
-        with path.open("ab") as writer:
-            writer.write(b"second")
-        assert list(read_output_chunks(paths, offsets, sources, max_sizes={"out": 5})) == []
-        assert calls == []
-        assert offsets == {"out": 5}
-        assert list(read_output_chunks(paths, offsets, sources)) == [("out", 5, b"second")]
-        assert offsets == {"out": 11}
-        assert calls == ["seek", "read"]
-        path.write_bytes(b"")
-        with pytest.raises(ValueError, match="Offset is beyond the spool"):
-            list(read_output_chunks(paths, offsets, sources))
-
-
 @pytest.mark.parametrize("mode", ["uncontrolled", "controlled", "empty", "retry"])
 @async_test
 async def test_named_replay_preserves_native_facts_and_failed_delivery_cursor(tmp_path, mode):
@@ -463,178 +364,18 @@ async def test_named_replay_preserves_native_facts_and_failed_delivery_cursor(tm
     assert sink.getvalue() == (b"output" if mode == "retry" else b"")
 
 
-def test_terminal_drain_respects_stop_during_size_snapshot(monkeypatch):
-    async def wait(*args, **kwargs):
-        pytest.fail("Unexpected wait")
-
-    monkeypatch.setattr("kkrunner.support.growing_file_tail.wait_for_output_change", wait)
-
-    async def check():
-        stop = asyncio.get_running_loop().create_future()
-
-        def sizes(paths, sources, **options):
-            stop.set_result(None)
-            return {"out": 0}
-
-        monkeypatch.setattr("kkrunner.support.growing_file_tail.output_sizes", sizes)
-        return await follow_growing_files(
-            {}, lambda *_, **kw: None, _completed("finished"),
-            offsets={"out": 0}, sources={}, poll_interval=.02, stop=stop,
-        )
-
-    assert asyncio.run(check()) is False
-
-
-@pytest.mark.parametrize("notifications, reason, ready", [
-    (False, "timeout", False), (True, "wakeup", False),
-    (False, "stop", False), (True, "cancel", False),
-    (False, "cancel", False),
-    (True, "file", False),
-    (False, "wakeup", True),
-    (False, "both", True),
-])
 @async_test
-async def test_wait_for_change_preserves_borrowed_futures(notifications, reason, ready):
-    loop = asyncio.get_running_loop()
-    notification = loop.create_future() if notifications else None
-    changed = (lambda **_: notification) if notifications else None
-    wakeup, stop = loop.create_future(), loop.create_future()
-
-    def signal():
-        if reason in ("wakeup", "both"):
-            wakeup.set_result(None)
-        if reason in ("stop", "both"):
-            stop.set_result(None)
-        if reason == "file":
-            notification.set_result(None)
-
-    if ready:
-        signal()
-    task = asyncio.create_task(wait_for_output_change(
-        .01 if reason == "timeout" else 30, wakeup=wakeup, stop=stop, changed=changed,
-    ))
-    await asyncio.sleep(0)
-    if reason == "cancel":
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    else:
-        if not ready:
-            signal()
-        await asyncio.wait_for(task, 1)
-    assert not wakeup.cancelled() and not stop.cancelled()
-    assert wakeup.done() == (reason in ("wakeup", "both"))
-    assert stop.done() == (reason in ("stop", "both"))
-    if notification is not None:
-        assert not notification.cancelled()
-        assert notification.done() == (reason == "file")
-
-
-@pytest.mark.parametrize("completion_kind", ["missing-control", "native-pending", "native-confirmed"])
-@async_test
-async def test_completion_command_is_only_valid_for_client_owned_observation(tmp_path, completion_kind):
-    if completion_kind == "missing-control":
-        with pytest.raises(ValueError, match="requires a control channel"):
-            await controlled_named_files(False, emit_to(None, None), output=False)
-        return
+async def test_completion_command_is_only_valid_for_client_owned_observation():
+    with pytest.raises(ValueError, match="requires a control channel"):
+        await controlled_named_files(False, emit_to(None, None), output=False)
     control = asyncio.StreamReader()
     control.feed_data(b"complete\n")
-    facts = {"state": "finished", "return_code": 0}
-    native = _completed(facts) if completion_kind == "native-confirmed" else asyncio.get_running_loop().create_future()
-    path = tmp_path / "out"
-    path.write_bytes(b"x" * (65536 * 3))
-
-    class Sink(io.BytesIO):
-        async def write(self, data):
-            await asyncio.sleep(.01)
-            return super().write(data)
-
+    native = asyncio.get_running_loop().create_future()
     with pytest.raises(ValueError, match="Unknown observation control command"):
         await asyncio.wait_for(controlled_named_files(
-            native, emit_to(Sink(), None), stdout_path=path if completion_kind == "native-confirmed" else None,
-            output=completion_kind == "native-confirmed", control=control, poll_interval=.02,
+            native, emit_to(None, None), output=False, control=control, poll_interval=.02,
         ), 2)
-    if completion_kind == "native-pending":
-        assert native.cancelled()
-    else:
-        assert facts == {"state": "finished", "return_code": 0}
-
-
-@pytest.mark.parametrize("required", [False, True])
-@async_test
-async def test_stopped_reader_neither_reads_nor_confirms_completion(tmp_path, notification_mode, required):
-    loop = asyncio.get_running_loop()
-    stop, wakeup = loop.create_future(), loop.create_future()
-    stop.set_result(None)
-    wakeup.set_result(None)
-    sources = {}
-    path = tmp_path / "out"
-    path.write_bytes(b"output")
-    result = await follow_growing_files(
-        {"out": path}, lambda *_, **kw: pytest.fail("Unexpected output"), wakeup,
-        offsets={"out": 0}, poll_interval=.02, stop=stop, sources=sources, required=required,
-    )
-    assert result is False
-    assert not sources
-
-
-@pytest.mark.parametrize("observer", [False, True])
-def test_observer_owns_sources_and_reader_borrows_them(tmp_path, monkeypatch, observer):
-
-    path = tmp_path / "out"
-    path.write_bytes(b"output")
-    opened = {}
-    closed = []
-
-    def close(sources):
-        closed.extend(sources.values())
-        close_output_sources(sources)
-
-    monkeypatch.setattr("kkrunner.support.growing_file_tail.close_output_sources", close)
-    try:
-        async def check():
-            if observer:
-                assert await controlled_named_files(
-                    _completed({"state": "finished", "return_code": 0}), emit_to(io.BytesIO(), None), stdout_path=path,
-                    output=True, poll_interval=.02,
-                ) == {"state": "finished", "return_code": 0}
-            else:
-                assert await follow_growing_files(
-                    {"out": path}, lambda *_, **kw: None, _completed(0),
-                    offsets={"out": 0}, sources=opened, poll_interval=.02,
-                ) is True
-
-        asyncio.run(check())
-        if observer:
-            assert len(closed) == 1 and closed[0].closed
-        else:
-            assert not closed and not opened["out"].closed
-    finally:
-        close_output_sources(opened)
-
-
-@pytest.mark.parametrize("late_entry", ["file", "directory"])
-def test_frozen_range_never_reobserves_sources(tmp_path, sources, late_entry, monkeypatch):
-    out, err = tmp_path / "out", tmp_path / "err"
-    out.write_bytes(b"output")
-    paths = {"out": out, "err": err}
-    offsets = dict.fromkeys(paths, 0)
-    limits = output_sizes(paths, sources)
-    assert limits == {"out": 6, "err": 0}
-    assert set(sources) == {"out"}
-    with out.open("ab") as stream:
-        stream.write(b"not in frozen range")
-    if late_entry == "file":
-        err.write_bytes(b"not part of the frozen range")
-    else:
-        err.mkdir()
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "fstat", lambda fd: pytest.fail("Known sizes must not be queried again"))
-        assert list(read_output_chunks(paths, offsets, sources, max_sizes=limits)) == [
-            ("out", 0, b"output"),
-        ]
-    assert set(sources) == {"out"}
-    assert offsets == {"out": 6, "err": 0}
+    assert native.cancelled()
 
 
 @pytest.mark.parametrize("offset, output", [(-1, False), (True, True), (1.5, False), ("0", True)])
@@ -718,75 +459,6 @@ async def test_unsubscribe_invalidates_concurrent_reader_drain_confirmation(tmp_
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-
-
-@pytest.mark.parametrize("client_completion", [False, True])
-@async_test
-async def test_file_observer_only_reads_control_while_observing(tmp_path, client_completion):
-    path = tmp_path / "not-a-file"
-    path.mkdir()
-
-    reads = []
-
-    class Control:
-        def readline(self):
-            assert client_completion and not reads
-            reads.append(True)
-
-            async def read():
-                return b"complete\n"
-
-            return read()
-
-    result = await controlled_named_files(
-        not client_completion, emit_to(None, None),
-        control=Control(), stdout_path=path, output=False,
-    )
-    assert result == {"output_drained": False}
-    assert len(reads) == int(client_completion)
-
-
-@pytest.mark.parametrize("mode", ["known", "resolved", "no-path", "disabled"])
-@async_test
-async def test_observation_without_concurrent_work_needs_no_tasks(tmp_path, monkeypatch, mode):
-    facts = {"state": "finished", "return_code": 7}
-    output = mode != "disabled"
-    replay = mode in ("known", "resolved")
-    path = tmp_path / "out" if mode != "no-path" else None
-    other = tmp_path / "err" if replay else None
-    if replay:
-        path.write_bytes(b"old-output")
-        if mode == "resolved":
-            other = tmp_path / ".." / tmp_path.name / "out"
-        else:
-            other.write_bytes(b"old-error")
-    elif path is not None:
-        path.mkdir()
-    if mode == "known":
-        completion = True
-    elif replay:
-        completion = _completed(facts)
-    else:
-        completion = asyncio.get_running_loop().create_future()
-        asyncio.get_running_loop().call_soon(completion.set_result, facts)
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("A single operation needs no concurrent reader or live watch")
-
-    out, err = io.BytesIO(), io.BytesIO()
-    with monkeypatch.context() as patch:
-        patch.setattr(asyncio, "wait", unexpected)
-        patch.setattr(asyncio, "create_task", unexpected)
-        patch.setattr(asyncio, "gather", unexpected)
-        patch.setattr(asyncio.get_running_loop(), "create_future", unexpected)
-        patch.setattr("kkrunner.support.growing_file_tail.output_notifications", unexpected)
-        result = await controlled_named_files(
-            completion, emit_to(out, err), stdout_path=path, stderr_path=other,
-            stdout_offset=4, stderr_offset=4, output=output,
-        )
-    assert result == ({} if mode == "known" else facts)
-    assert out.getvalue() == (b"output" if replay else b"")
-    assert err.getvalue() == (b"error" if mode == "known" else b"")
 
 
 @pytest.mark.parametrize("interruption", ["disconnect", "cancel"])

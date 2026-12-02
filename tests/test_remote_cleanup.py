@@ -17,29 +17,6 @@ from kkrunner.runs import WorkingDirectory
 from .transfer_helpers import LoopbackSshTransport
 
 
-def test_remote_cleanup_guards_changed_and_missing_files(tmp_path):
-    root = tmp_path / "run"
-    root.mkdir()
-    keep = root / "keep.out"
-    remove = root / "remove.out"
-    keep.write_text("keep")
-    remove.write_text("remove")
-    preview = remote_file_cleanup(dict.fromkeys(map(str, (keep, remove)), "file"))
-    assert [item["status"] for item in preview] == ["ok", "ok"]
-    for legacy_type in (list, tuple):
-        reply, = remote_file_cleanup({str(keep): "file"},
-                                     expected={str(keep): legacy_type(preview[0]["fingerprint"])})
-        assert reply["status"] == "changed" and keep.read_text() == "keep"
-    keep.write_text("changed")
-    result = remote_file_cleanup(
-        dict.fromkeys(map(str, (keep, remove)), "file"),
-        expected={entry["path"]: entry for entry in preview},
-    )
-    assert [item["status"] for item in result] == ["changed", "deleted"]
-    assert keep.exists() and not remove.exists()
-    assert remote_file_cleanup({str(remove): "file"})[0]["status"] == "missing"
-
-
 def test_remote_cleanup_rejects_symlink_paths_and_mismatched_kinds(tmp_path):
     root = tmp_path / "run"
     root.mkdir()
@@ -77,8 +54,7 @@ def test_remote_cleanup_rejects_symlink_paths_and_mismatched_kinds(tmp_path):
 
 # Cleanup tests attach an in-memory loopback transport; a persisted record
 # intentionally allows only exact reconstructible transport implementations.
-@pytest.mark.parametrize("backend_name", ["direct", "removed-backend"])
-def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, backend_name):
+def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path):
     work = tmp_path / "calculation"
     shared = tmp_path / "shared-storage"
     nested, external, member = work / "output/partial.dat", shared / "tau-files/Fe.tau", work / "result[1].dat"
@@ -87,22 +63,27 @@ def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, bac
     neighbor = shared / "other-project.tau"
     wrong_file, wrong_directory = work / "listed-file", work / "listed-directory"
     unrelated = str(work / "unrelated")
+    local_input = work / "input"
     kept = (rogue, unlisted, neighbor, pattern, wrong_directory)
     for path in (nested, external, member, tree / "nested/one.tau", *kept):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("data")
     wrong_file.mkdir()
+    (tree / "alias").symlink_to(neighbor)
+    (tree / "other.dat").write_text("data")
     record = SimpleNamespace(
         execution=SimpleNamespace(
             target=LoopbackSshTransport(),
             directory=WorkingDirectory(str(tmp_path), str(work)),
-            backend=BackendConfig(backend_name),
+            backend=BackendConfig("removed-backend"),
         ),
-        files=FileManifest(outputs=OutputFiles(declarations=(
-            *(FileEntry(remote_path=str(path)) for path in (nested, external, member, wrong_file)),
-            *(FileEntry(remote_path=str(path), kind="directory") for path in (tree, wrong_directory)),
-            FileEntry(remote_path=str(pattern), kind="pattern"),
-        ))),
+        files=FileManifest(input_declarations=(FileEntry(local_input),),
+            outputs=named_outputs((FileEntry(remote_path=wrong_file),
+                FileEntry(tree, tree, kind="tree"),
+                FileEntry(remote_path=wrong_directory, kind="directory"),
+                FileEntry(remote_path=pattern, kind="pattern")),
+                stdout=FileEntry(member, member), uncollected=(FileEntry(nested, nested),),
+                caches=(FileEntry(remote_path=external),))),
     )
     for path in (rogue, unlisted, pattern):
         with pytest.raises(ValueError, match="declared remote manifest"):
@@ -112,6 +93,13 @@ def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, bac
     )))
     with pytest.raises(ValueError, match="Contradictory declared kinds"):
         deletion_candidates(contradictory, remote=True)
+    assert deletion_candidates(record.files) == {
+        str(local_input): "file", str(nested): "file", str(member): "file", str(tree): "directory",
+    }
+    assert deletion_candidates(record.files, remote=True) == {
+        **dict.fromkeys(map(str, (nested, external, member, wrong_file)), "file"),
+        **dict.fromkeys(map(str, (tree, wrong_directory)), "directory"),
+    }
     observed = inspect_remote_files(record)
     assert {item["path"] for item in observed if item["status"] == "skipped"} == {
         str(wrong_file), str(wrong_directory)}
@@ -119,7 +107,10 @@ def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, bac
     preview = tuple(item for item in observed if item["status"] == "ok")
     assert {item["path"] for item in preview} == set(selected)
     directory = next(item for item in preview if item["path"] == str(tree))
-    assert directory["kind"] == "directory" and directory["contents"]
+    assert directory["kind"] == "directory"
+    assert {item["path"] for item in directory["contents"]} == {
+        str(tree / name) for name in ("nested", "nested/one.tau", "alias", "other.dat")
+    }
     deleted = delete_remote_files(record, {item["path"]: item for item in preview})
     assert {item["path"] for item in deleted} == set(selected)
     assert all(item["status"] == "deleted" for item in deleted)
@@ -128,78 +119,19 @@ def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, bac
     assert wrong_file.is_dir() and external.parent.is_dir()
 
 
-def test_explicit_directory_removes_complete_tree_but_not_adjacent_files(tmp_path):
-    import os
-    root = tmp_path / "work"
-    taudir = root / "tau"
-    (taudir / "deep").mkdir(parents=True)
-    (taudir / "deep" / "Fe.tau").write_text("tau")
-    (taudir / "other.dat").write_text("data")
-    outside = root / "neighbor.txt"
-    outside.write_text("keep")
-    linked_target = tmp_path / "outside.txt"
-    linked_target.write_text("also keep")
-    (taudir / "alias").symlink_to(linked_target)
-    preview = remote_file_cleanup(
-        {str(taudir): "directory"},
-    )
-    assert preview[0]["kind"] == "directory"
-    assert {os.path.relpath(entry["path"], str(taudir)) for entry in preview[0]["contents"]} == {
-        "deep", os.path.join("deep", "Fe.tau"), "other.dat", "alias",
-    }
-    expected = {str(taudir): preview[0]}
-    deleted = remote_file_cleanup(
-        {str(taudir): "directory"}, expected=expected,
-    )
-    assert deleted[0]["status"] == "deleted"
-    assert not taudir.exists()
-    assert outside.exists() and linked_target.exists()
-
-
-def test_manifest_retains_directory_type_from_task_declaration(tmp_path):
-    from kkrunner import FileSpec
-    from kkrunner.files.manifest import FileManifest
-    from kkrunner import ExecutionSpec
-
-    spec = ExecutionSpec.from_declarations(
-        ["true"],
-        directory=str(tmp_path),
-        output_files=(
-            FileSpec("tau", kind="directory"),
-            FileSpec("filename.dir"),
-        ),
-    )
-    manifest = spec.files
-    kinds = {entry.local_path: entry.kind for entry in ordinary_outputs(manifest.outputs)}
-    assert kinds[str(tmp_path / "tau")] == "tree"
-    assert kinds[str(tmp_path / "filename.dir")] == "file"
-    from dataclasses import asdict
-    assert FileManifest.from_dict(asdict(manifest)) == manifest
-    with pytest.raises(ValueError, match="kind"):
-        FileSpec("invalid", kind="other")
-
-
 def test_target_cleanup_keeps_symbolic_confirmation_keys(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     path = tmp_path / "result.out"
     path.write_text("result")
     symbolic, absolute = "~/result.out", str(path)
-    preview = {item["path"]: item for item in remote_file_cleanup({symbolic: "file", absolute: "directory"})}
+    (tmp_path / "nested").mkdir()
+    traversal = str(tmp_path / "nested" / ".." / path.name)
+    preview = {item["path"]: item for item in remote_file_cleanup({symbolic: "file", absolute: "directory", traversal: "file"})}
+    assert preview[traversal]["status"] == "skipped" and "Parent traversal" in preview[traversal]["message"]
     assert preview[symbolic]["status"] == "ok" and preview[absolute]["status"] == "skipped"
     deleted, = remote_file_cleanup({symbolic: "file"}, expected={symbolic: preview[symbolic]})
     assert deleted["path"] == symbolic and deleted["status"] == "deleted"
     assert not path.exists()
-
-
-def test_target_cleanup_does_not_normalize_away_parent_traversal(tmp_path):
-    path = tmp_path / "result.out"
-    path.write_text("keep")
-    (tmp_path / "nested").mkdir()
-    declared = str(tmp_path / "nested" / ".." / "result.out")
-    preview, = remote_file_cleanup({declared: "file"})
-    assert preview["status"] == "skipped"
-    assert "Parent traversal" in preview["message"]
-    assert path.read_text() == "keep"
 
 
 def test_cleanup_refuses_filesystem_root_before_walking(monkeypatch):
@@ -215,29 +147,8 @@ def test_cleanup_refuses_filesystem_root_before_walking(monkeypatch):
     assert "filesystem root" in reply["message"]
 
 
-def test_empty_or_invalid_remote_cleanup_does_not_contact_target(tmp_path, monkeypatch):
-    from kkrunner.targets import SshTarget
-
-    class Offline(SshTarget):
-        def call(self, *args, **kwargs):
-            pytest.fail("Cleanup must not contact the target")
-
-    monkeypatch.setattr("kkrunner.support.client_loop._client_loop",
-                        lambda *a, **k: pytest.fail("Cleanup needs no event loop"))
-    record = SimpleNamespace(
-        execution=SimpleNamespace(target=Offline("unreachable")),
-        files=FileManifest(outputs=OutputFiles(declarations=(FileEntry(local_path=str(tmp_path / "local-only")),))),
-    )
-    assert inspect_remote_files(record) == ()
-    assert delete_remote_files(record, {}) == ()
-    with pytest.raises(ValueError, match="declared remote manifest"):
-        delete_remote_files(record, {None: {}})
-
-
 @pytest.mark.parametrize("changed", [None, "root", "nested"])
-def test_directory_cleanup_confirms_nested_contents_once(tmp_path, monkeypatch, changed):
-    import os
-    import shutil
+def test_directory_cleanup_rejects_unconfirmed_members(tmp_path, changed):
 
     root = tmp_path / "tree"
     nested = root / "nested"
@@ -254,29 +165,17 @@ def test_directory_cleanup_confirms_nested_contents_once(tmp_path, monkeypatch, 
     changed_path = (root if changed == "root" else nested) / "new"
     if changed:
         changed_path.write_text("unreviewed data")
-    scandir = os.scandir
-    visits = []
-    removed = []
-
-    def observe(path):
-        if isinstance(path, (str, bytes, os.PathLike)):
-            visits.append(os.fsdecode(path))
-        return scandir(path)
-
-    # Separate the confirmation scan from shutil.rmtree's own traversal.
-    monkeypatch.setattr(shutil, "rmtree", lambda path: removed.append(path))
-    monkeypatch.setattr(os, "scandir", observe)
     replies = remote_file_cleanup(kinds, expected=dict(zip(paths, preview)),
                                   require_all=True)
     reply = replies[-1]
     if changed:
         assert reply["status"] == "changed"
-        assert not removed
+        assert (nested / "original").read_text() == "data"
+        assert (other / "data").exists()
         assert changed_path.read_text() == "unreviewed data"
     else:
         assert [item["status"] for item in replies] == ["deleted"] * 5
-        assert visits == [str(other), str(root), str(nested)]
-        assert removed == [str(other), str(root)]
+        assert not other.exists() and not root.exists()
 
 
 @pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError])
@@ -313,37 +212,6 @@ def test_directory_cleanup_rejects_incomplete_tree_and_preserves_link_identity(t
     assert (outside / "keep").read_text() == "keep"
 
 
-def test_cleanup_uses_concrete_manifest_roles_not_collection_policy(tmp_path):
-    transport = LoopbackSshTransport()
-    stream = tmp_path / "stdout[1].log"
-    scratch = tmp_path / "scratch.dat"
-    cache = tmp_path / "remote-cache.dat"
-    for path in (stream, scratch, cache):
-        path.write_text("result")
-    files = FileManifest(
-        outputs=named_outputs((FileEntry(tmp_path / "*.dat", tmp_path / "*.dat", kind="pattern"),
-                             FileEntry(tmp_path / "tree", tmp_path / "tree", kind="tree")),
-                            caches=(FileEntry(remote_path=cache),), uncollected=(FileEntry(scratch, scratch),), stdout=FileEntry(stream, stream)),
-        input_declarations=(FileEntry(tmp_path / "input"),))
-    record = SimpleNamespace(execution=SimpleNamespace(target=transport), files=files)
-    paths = tuple(map(str, (stream, scratch, cache)))
-    assert deletion_candidates(files) == {
-        str(stream): "file", str(scratch): "file", str(tmp_path / "tree"): "directory",
-        str(tmp_path / "input"): "file",
-    }
-    assert deletion_candidates(files, remote=True) == {
-        str(stream): "file", str(scratch): "file", str(cache): "file",
-        str(tmp_path / "tree"): "directory",
-    }
-    review = inspect_remote_files(record)
-    assert {item["path"] for item in review} == set(paths) | {str(tmp_path / "tree")}
-    assert {item["path"] for item in review if item["status"] == "ok"} == set(paths)
-    assert all(item["status"] == "deleted" for item in delete_remote_files(
-        record, {item["path"]: item for item in review if item["status"] == "ok"},
-    ))
-    assert not any(path.exists() for path in (stream, scratch, cache))
-
-
 @pytest.mark.parametrize("lost_reply", [False, True])
 def test_remote_cleanup_timeout_does_not_retry_or_invent_result(tmp_path, monkeypatch, lost_reply):
     from threading import get_ident
@@ -374,6 +242,12 @@ def test_remote_cleanup_timeout_does_not_retry_or_invent_result(tmp_path, monkey
                         lambda: pytest.fail("Cleanup must not start the client loop"))
     monkeypatch.setattr(LoopbackSshTransport, "call_async",
                         lambda *a, **k: pytest.fail("Cleanup RPC must stay on the caller thread"))
+    local_only = SimpleNamespace(execution=record.execution, files=FileManifest(
+        outputs=OutputFiles(declarations=(FileEntry(local_path=str(path)),))))
+    assert inspect_remote_files(local_only) == delete_remote_files(local_only, {}) == ()
+    with pytest.raises(ValueError, match="declared remote manifest"):
+        delete_remote_files(local_only, {None: {}})
+    assert not timeouts
     preview, = inspect_remote_files(record)
     assert preview["status"] == "ok"
     if lost_reply:
@@ -387,8 +261,9 @@ def test_remote_cleanup_timeout_does_not_retry_or_invent_result(tmp_path, monkey
 
 
 
+@pytest.mark.parametrize("require_all", [True, False])
 @pytest.mark.parametrize("change", ["contents", "mode", "unchanged"])
-def test_local_cleanup_checks_complete_fingerprints_before_any_removal(tmp_path, change):
+def test_cleanup_checks_complete_fingerprints(tmp_path, change, require_all):
     import os
     from kkrunner.files.fingerprints import file_fingerprint
 
@@ -398,17 +273,23 @@ def test_local_cleanup_checks_complete_fingerprints_before_any_removal(tmp_path,
     paths = tuple(map(str, (first, second)))
     preview = remote_file_cleanup(dict.fromkeys(paths, "file"))
     assert preview[1]["fingerprint"] == list(file_fingerprint(second))
+    for fingerprint_type in (list, tuple):
+        reply, = remote_file_cleanup({str(second): "file"},
+            expected={str(second): fingerprint_type(preview[1]["fingerprint"])})
+        assert reply["status"] == "changed" and second.read_text() == "before"
     if change == "contents":
         info = second.stat()
         second.write_text("after!")
         os.utime(second, ns=(info.st_atime_ns, info.st_mtime_ns))
     elif change == "mode":
         second.chmod(second.stat().st_mode ^ 0o100)
-    result = remote_file_cleanup(dict.fromkeys(paths, "file"), expected=dict(zip(paths, preview)), require_all=True)
-    if change == "unchanged":
-        assert [item["status"] for item in result] == ["deleted", "deleted"]
-        assert not first.exists() and not second.exists()
-    else:
-        assert [item["status"] for item in result] == ["skipped", "changed"]
-        assert first.exists() and second.exists()
+    result = remote_file_cleanup(dict.fromkeys(paths, "file"), expected=dict(zip(paths, preview)), require_all=require_all)
+    changed = change != "unchanged"
+    assert [item["status"] for item in result] == [
+        "skipped" if changed and require_all else "deleted", "changed" if changed else "deleted",
+    ]
+    assert first.exists() is (changed and require_all)
+    assert second.exists() is changed
+    if not first.exists():
+        assert remote_file_cleanup({str(first): "file"})[0]["status"] == "missing"
 

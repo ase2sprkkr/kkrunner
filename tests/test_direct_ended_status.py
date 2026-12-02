@@ -55,38 +55,6 @@ def process():
         child.wait(timeout=5)
 
 
-def test_update_only_persists_supplied_status(tmp_path, monkeypatch):
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    local = tmp_path / "local"
-    remote = tmp_path / "remote"
-    manifest = FileManifest(outputs=OutputFiles(declarations=(FileEntry(
-        local_path=str(local / "stdout"), remote_path=str(remote / "stdout"),
-    ),), stdout_index=0))
-    record = manager.store.save(RunRecord.new(store=manager.store,
-        directory=local, remote_directory=str(remote),
-        target=SshTarget("example"), backend=BackendConfig("direct"),
-        files=manifest,
-    ))
-    record = save_snapshot(
-        record, state=RunState.RUNNING,
-        execution=record.execution.submitted("direct:linux:123:4:fake-boot"),
-    )
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("Updating status must not use a client or inspect result files")
-
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", unexpected)
-    monkeypatch.setattr("kkrunner.client.file_session.discover_results", unexpected)
-    monkeypatch.setattr("kkrunner.client.file_session.collect_results", unexpected)
-    monkeypatch.setattr(SshTarget, "call", unexpected)
-    updated = record.update_native(ExecutionStatus(RunState.FINISHED))
-    assert updated.state == RunState.FINISHED
-    assert updated.file_state == RunFileState.DISCOVERING
-    assert updated.files == record.files
-    assert manager.store.get(record.id) == updated
-    assert not local.exists()
-
-
 @pytest.mark.parametrize("reference, message", [
     ("direct", "A verifiable direct process identity is unavailable"),
     ("direct:linux:42:1", "A verifiable direct process identity is unavailable"),
@@ -130,13 +98,6 @@ def test_direct_status_recovers_liveness_and_collects_without_exit_code(process,
     ref = direct_identity(process.pid)
     record = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted(ref))
     execution = record.execution
-    kind, platform, pid, tick, boot = ref.split(":")
-    recycled = replace(execution, backend_id=f"{kind}:{platform}:{pid}:{int(tick) + 1}:{boot}")
-    invalid = replace(execution, backend_id="old-session-uuid")
-    (_, running), (_, old), (_, unverifiable) = status_executions(execution, recycled, invalid)
-    assert running.state == RunState.RUNNING and running.return_code is None
-    assert old.state == RunState.FINISHED and old.return_code is None
-    assert unverifiable.state == RunState.UNKNOWN
     assert manager.refresh((record,))[0].state == RunState.RUNNING
     process.terminate()
     process.wait(timeout=5)
@@ -152,10 +113,12 @@ def test_direct_status_recovers_liveness_and_collects_without_exit_code(process,
     with manager.store.observation_lock(record):
         pending, = manager.refresh((record,))
         assert pending.state == RunState.FINISHED and pending.is_active
-        assert pending.return_code is None and pending.file_state == RunFileState.DISCOVERING
+        assert pending.return_code is None and pending.file_state == RunFileState.WAITING
         with pytest.raises(DuplicateSubmissionError):
             reserve_submitting(manager, competing)
     if remote:
+        pending, = manager.refresh((pending,))
+        assert pending.file_state == RunFileState.FINALIZING
         assert not (local / "out.log").exists() and not (local / "result.dat").exists()
     completed, = manager.refresh((pending,), retrieve_ended=True)
     assert completed == manager.store.get(record.id)

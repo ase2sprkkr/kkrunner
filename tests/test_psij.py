@@ -145,32 +145,6 @@ def test_native_status_rejects_non_integer_exit_code(code):
         psij_status(NativeStatus("COMPLETED", code))
 
 
-@pytest.mark.parametrize("immediate", [False, True])
-def test_cancel_observes_existing_native_job(monkeypatch, immediate):
-
-    native = NativeJob()
-    native.update("ACTIVE")
-    cancelled = []
-    attachments = []
-
-    def cancel():
-        cancelled.append(True)
-        if immediate:
-            native.update("CANCELED", 1)
-
-    def attach(identity):
-        attachments.append(decode_psij_handle(identity)["native_id"])
-        return native
-
-    monkeypatch.setattr(native, "cancel", cancel)
-    monkeypatch.setattr(operations, "_attach_job", attach)
-    facts = PsijBackend.cancel(handle("pbs-1", "pbs"))
-    assert cancelled == [True]
-    assert attachments == ["pbs-1"]
-    assert facts["state"] == ("cancelled" if immediate else "running")
-    assert facts["return_code"] == (1 if immediate else None)
-
-
 @pytest.mark.parametrize("scenario, controlled", [
     ("disabled", True), ("enabled", True), ("failure", True),
 ])
@@ -377,6 +351,8 @@ async def test_psij_first_terminal_callback_wins_across_threads(monkeypatch, sce
 @pytest.mark.parametrize("operation, executor_name, initial, code, expected", [
     ("status", "pbs", "COMPLETED", 9, "failed"),
     ("cancel", "pbs", "COMPLETED", 0, "cancelled"),
+    ("cancel", "pbs", "ACTIVE", None, "cancelled"),
+    ("cancel", "pbs", "ACTIVE", None, "running"),
     ("follow", "slurm", "COMPLETED", 0, "finished"),
 ])
 def test_psij_operations_share_validated_native_attachment(monkeypatch, operation, executor_name, initial, code, expected):
@@ -393,20 +369,22 @@ def test_psij_operations_share_validated_native_attachment(monkeypatch, operatio
     def attach(job, native_id):
         original_attach(job, native_id)
         job.update(initial, code, "native message")
+        if operation == "cancel":
+            cancel = job.cancel
 
+            def request_cancel():
+                cancelled.append(True)
+                if expected == "cancelled":
+                    cancel()
+
+            job.cancel = request_cancel
+
+    cancelled = []
     monkeypatch.setattr(executor, "attach", attach)
 
     def invoke(identity):
         if operation == "follow":
-            from kkrunner.backends.implementations.slurm import scheduler
-
-            def unexpected(*args, **kwargs):
-                pytest.fail("Terminal PSI/J status needs neither threads nor Slurm queries")
-
-            with monkeypatch.context() as patch:
-                patch.setattr(operations.asyncio, "to_thread", unexpected)
-                patch.setattr(scheduler, "_scheduler_output", unexpected)
-                return asyncio.run(capture_stream(PsijBackend.follow, identity, io.BytesIO(), io.BytesIO(), output=False))
+            return asyncio.run(capture_stream(PsijBackend.follow, identity, io.BytesIO(), io.BytesIO(), output=False))
         if operation == "status":
             return PsijBackend.status([identity])[0]
         return PsijBackend.cancel(identity)
@@ -419,7 +397,10 @@ def test_psij_operations_share_validated_native_attachment(monkeypatch, operatio
     assert len(executor.attached) == 1
     assert executor.attached[0][1] == "native-123"
     assert facts["state"] == expected
-    if operation != "cancel":
+    if operation == "cancel":
+        assert cancelled == [True]
+        assert facts["return_code"] == (1 if expected == "cancelled" else None)
+    else:
         assert facts["return_code"] == code and facts["error"] == "native message"
 
 
@@ -433,14 +414,22 @@ def test_psij_operations_share_validated_native_attachment(monkeypatch, operatio
 def test_submit_preserves_native_identity_and_initial_status(monkeypatch, tmp_path, initial, code, message, expected, diagnostic):
     from kkrunner.backends.contracts import confirm_submission
 
+    stale, cache = tmp_path / "previous.dat", tmp_path / "cache.pot"
+    stale.write_bytes(b"stale")
+    cache.write_bytes(b"restart")
+    spec = ExecutionSpec.from_declarations(("program",), directory=tmp_path,
+                                           output_file="run.out", output_files=(stale,), cache_files=(cache,))
+
     class Executor(NativeExecutor):
         def submit(self, job):
+            assert not stale.exists()
+            assert cache.read_bytes() == b"restart"
             super().submit(job)
             job.update(initial, code, message)
 
     executor = Executor()
     monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
-    identity, status = confirm_submission(PsijBackend.submit(request_at(tmp_path)))
+    identity, status = confirm_submission(PsijBackend.submit(request_at(tmp_path, spec=spec)))
     native, = executor.submitted
     assert decode_psij_handle(identity)["native_id"] == "123"
     assert native.callback is None

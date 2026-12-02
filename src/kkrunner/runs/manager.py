@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import replace
-from itertools import chain
 from threading import Lock
 
 from kkrunner.files.paths import file_references, is_canonical_path
@@ -107,28 +106,33 @@ class RunManager:
             for store in stores:
                 locks.enter_context(store.submission_lock())
 
-            def temporary():
-                # The single check consumes this after scanning tracked records.
-                # Hold the reservation lock through publication.
-                locks.enter_context(_RESERVATION_LOCK)
-                yield from _TEMPORARY_RESERVATIONS.values()
-
             def check(record):
-                conflicts = tuple(self._conflicts(record, stores, temporary(), all_details=True))
+                conflicts = tuple(self._conflicts(record, stores, locks=locks, all_details=True))
                 if conflicts:
                     raise DuplicateSubmissionError(record, conflicts)
 
             yield check
 
-    def _conflicts(self, record, stores, temporary, *, all_details):
+    def _conflicts(self, record, stores, *, all_details, locks=None):
         key = record.key
         if key[0] is None and self.store is not None:
             key = (self.store.lock_key, key[1])
         unreadable = []
-        records = chain.from_iterable(store.active_records(on_error=unreadable.append) for store in stores)
+
+        def candidates():
+            for store in stores:
+                yield from store.active_records(on_error=unreadable.append)
+            # Never hold the process-wide lock during tracked history I/O.
+            if locks is None:
+                with _RESERVATION_LOCK:
+                    temporary = tuple(_TEMPORARY_RESERVATIONS.values())
+            else:
+                locks.enter_context(_RESERVATION_LOCK)  # Hold through publication.
+                temporary = _TEMPORARY_RESERVATIONS.values()
+            yield from temporary
+
         yield from conflicting_runs(
-            record, (other for other in chain(records, temporary) if other.key != key),
-            all_details=all_details,
+            record, (other for other in candidates() if other.key != key), all_details=all_details,
         )
         yield from ((error, ()) for error in unreadable)
 
@@ -137,9 +141,7 @@ class RunManager:
         if isinstance(record, RunRecord):
             record.validate_file_namespace()
         stores = self._reservation_stores(record.store if isinstance(record, RunRecord) else None)
-        with _RESERVATION_LOCK:
-            temporary = tuple(_TEMPORARY_RESERVATIONS.values())
-        conflicts = self._conflicts(record, stores, temporary, all_details=all_details)
+        conflicts = self._conflicts(record, stores, all_details=all_details)
         return tuple(conflicts) if all_details else tuple(other for other, _ in conflicts)
 
     def reserve(self, record):
@@ -151,8 +153,6 @@ class RunManager:
 
         if record.state != RunState.NEW or record.file_state != RunFileState.NEW:
             raise ValueError("Only a new run can be reserved; use attach()")
-        # New records are written through this manager's store even when
-        # the caller's snapshot is bound to an equivalent store instance.
         with self._reservation_transaction() as check:
             # Project deletion and reassignment use the same submission lock.
             # Only a new tracked run introduces a project reference.
@@ -163,7 +163,7 @@ class RunManager:
                 project_id = self.project_repository.project(project_id).id
             return self.store.save(
                 replace(record, file_state=RunFileState.PREPROCESSING, updated_at=_now(),
-                        project_id=project_id, store=self.store),
+                        project_id=project_id),
                 check=lambda: check(record),
             )
 
@@ -185,25 +185,16 @@ class RunManager:
                for entry in entries):
             raise ValueError("File mutation requires canonical absolute paths on one filesystem")
         accesses = (frozenset(), file_references(entries, remote=remote))
-        if remote:
-            scope = FileReservation(target=accesses, namespace=filesystem_namespace(remote_of))
-            owner = store_for(remote_of, self.store)
-        else:
-            scope = FileReservation(local=accesses)
-            owner = None
+        owner = store_for(remote_of, self.store) if remote else None
+        scope = (FileReservation(target=accesses, namespace=filesystem_namespace(remote_of))
+                 if remote else FileReservation(local=accesses))
         with self._scoped_reservation(scope, owner=owner):
             yield
 
-    def _reactivate_file_reservation(self, record, file_state):
-        """Check the new phase's footprint and publish it under the same reservation locks."""
-        with self._reservation_transaction(record.store) as check:
-            def update(latest):
-                candidate = latest._with_files(file_state=file_state)
-                if candidate.is_active:
-                    check(candidate)
-                return candidate
-
-            return record._update(update)
+    def _claim_file_phase(self, record, file_state):
+        """Retain an active reservation or atomically admit its new footprint."""
+        with (nullcontext() if record.is_active else self._reservation_transaction(record.store)) as check:
+            return record.update_files(file_state=file_state, check=check)
 
     def collect_files(self, run):
         """Finish confirmed output collection, including an explicit download retry.
@@ -215,30 +206,28 @@ class RunManager:
         with ExitStack() as ownership:
             store, _ = ownership.enter_context(file_ownership(run, self.store))
             current = resolve_record(run, store)
-            if not current.file_completion_pending:
-                if not current.collection_retry_required():
-                    return current
-                current = self._reactivate_file_reservation(current, RunFileState.COLLECTING)
+            phase = current.collection_phase(explicit=True)
+            if phase is None:
+                return current
+            if phase != current.file_state:
+                current = self._claim_file_phase(current, phase)
             current = run_observation.finish_observed_files(current, ownership, retrieve_ended=True)
             if current.file_state.is_finalizing:
                 raise ValueError("File collection requires an available target")
             return current
 
     def retry_postprocessing(self, run, process_result):
-        """Retry a failed or interrupted processing attempt without rerunning a job."""
+        """Return (committed record, result) without rerunning the job."""
         if not callable(process_result):
             raise TypeError("Postprocessing retry requires a callable result processor")
         with file_ownership(run, self.store, busy_error=ProcessingPending("Another client owns postprocessing")) as (store, _):
             record = resolve_record(run, store)
             if record.state == RunState.CANCELLED:
                 raise ValueError("Cancelled calculations cannot be postprocessed")
-            if record.is_active:
-                claimed = record.update_files(file_state=RunFileState.POSTPROCESSING)
-            else:
-                claimed = self._reactivate_file_reservation(record, RunFileState.POSTPROCESSING)
+            claimed = self._claim_file_phase(record, RunFileState.POSTPROCESSING)
             # Purely local processing; receipt cleanup, if still needed,
             # belongs to explicit acknowledgement reconciliation.
-            return complete_processing(claimed, process_result)[1]
+            return complete_processing(claimed, process_result)
 
     def reconcile_acknowledgements(self, run):
         """Retry the final receipt ACK for one selected run."""
@@ -246,11 +235,10 @@ class RunManager:
         return run_files.acknowledge_receipt(record)
 
     def refresh(self, records=None, *, on_error=None, retrieve_ended=False):
-        """Refresh selected records or scan this manager's active history."""
+        """Refresh selected records or scan active history in unspecified order."""
         already_read = records is None
         if already_read:
-            options = {} if on_error is None else {"on_error": on_error}
-            records = self.store.runs(active=True, **options)
+            records = self.store.active_records(on_error=on_error)
         return run_observation.refresh_records(
             records, already_read=already_read, retrieve_ended=retrieve_ended,
         )

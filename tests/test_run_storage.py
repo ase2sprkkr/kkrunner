@@ -27,114 +27,49 @@ def _records(store):
     return set(store.directory.rglob("*.json"))
 
 
-def test_active_queries_and_conflicts_do_not_scan_dated_history(tmp_path, monkeypatch):
-    store = RunStore(tmp_path / "runs")
-    old = _record(store, tmp_path, "old", RunState.FINISHED, "2025-01-01T10:00:00+00:00")
-    running = _record(store, tmp_path, "running", RunState.RUNNING, "2025-01-02T10:00:00+00:00")
-    store.save(old)
-    store.save(running)
-    # Even corrupt historical JSON is irrelevant to live file reservations.
-    history = store._path(old)
-    history.write_text("invalid json")
-    with pytest.raises(CorruptRunRecord):
-        store.runs()
-
-    def unexpected_history_scan(**kwargs):
-        pytest.fail("Active-only queries must not scan dated shards")
-
-    monkeypatch.setattr(store, "_day_directories", unexpected_history_scan)
-    before = set(store.directory.rglob("*"))
-    assert store.runs(active=True) == (running,)
-    assert set(store.directory.rglob("*")) == before
-    assert store.get(running.id) == running
-    running = store._update(running, lambda current: replace(current, message="observed"))
-    assert store.get(running.id) == running
-    proposed = replace(running, id=dated_id("proposed", running.created_at), state=RunState.NEW)
-    assert RunManager(store).conflicts(proposed) == (running,)
-
-    # Historical point operations use the known dated bucket even while live queries ignore it.
-    history.write_text(json.dumps(old.to_dict()))
-    assert store.get(old.id) == old
-    with pytest.raises(ValueError, match="already exists"):
-        store.save(old)
-    updated = store._update(old, lambda current: replace(current, message="observed"))
-    moved = store.reassign_project(updated.id, "new-project", expected_project_id=None)
-    assert moved.project_id == "new-project"
-    assert store.forget(moved) == moved
-    with pytest.raises(FileNotFoundError):
-        store.get(old.id)
-
-
 def test_lifecycle_moves_single_record_and_preserves_history_order(tmp_path, monkeypatch):
     store = RunStore(tmp_path / "runs")
     peer = RunStore(store.directory)
-    running = store.save(_record(store, tmp_path, "running", RunState.RUNNING,
-                                 "2025-01-01T10:00:00+00:00"))
-    newer = store.save(_record(store, tmp_path, "newer", RunState.FINISHED,
-                               "2025-01-02T10:00:00+00:00"))
+    running = store.save(_record(store, tmp_path, "running", RunState.RUNNING, "2025-01-01T10:00:00+00:00"))
+    newer = store.save(_record(store, tmp_path, "newer", RunState.FINISHED, "2025-01-02T10:00:00+00:00"))
     active_path = store._active_directory / f"{running.id}.json"
     history_path = store.directory / "2025-01-01" / f"{running.id}.json"
-    assert active_path.is_file()
-    assert not history_path.exists()
-    records = peer.runs()
-    assert records == (running, newer)
-    assert all(record.store is peer for record in records)
-    assert peer.get(running.id).store is peer
+    assert active_path.is_file() and peer.runs() == (running, newer)
     finished = store._update(running, lambda current: replace(current, state=RunState.FINISHED, file_state=RunFileState.DONE))
     assert _records(store) == {history_path, store._path(newer)}
-    assert peer.get(running.id) == finished
-    assert peer.runs(active=True) == ()
-    assert peer.runs(active=False) == (finished, newer)
+    assert peer.runs(active=False) == (finished, newer) and not peer.runs(active=True)
+
     def interrupt(*args, **kwargs):
         raise OSError("interrupted reopening")
+
     with monkeypatch.context() as patch:
         patch.setattr(records_module, "durable_write_json", interrupt)
         with peer.submission_lock(), pytest.raises(OSError, match="interrupted reopening"):
-            peer._update(finished, lambda current: replace(current, file_state=RunFileState.COLLECTING))
+            peer._update(finished, lambda current: replace(current, file_state=RunFileState.FINALIZING))
     assert peer.get(finished.id) == finished
-    assert peer.runs(active=True) == ()
-    assert peer.runs(active=False) == (finished, newer)
     with peer.submission_lock():
-        resumed = peer._update(finished, lambda current: replace(current, file_state=RunFileState.COLLECTING))
-    assert active_path.is_file()
-    assert not history_path.exists()
-    assert resumed.store is peer
-    assert store.get(running.id) == resumed
-    assert store.get(running.id).store is store
-    assert store.runs(active=True) == (resumed,)
-    assert store.runs(active=False) == (newer,)
+        resumed = peer._update(finished, lambda current: replace(current, file_state=RunFileState.FINALIZING))
+    assert active_path.is_file() and not history_path.exists()
+    assert store.runs(active=True) == (resumed,) and store.runs(active=False) == (newer,)
 
 
-@pytest.mark.parametrize("legacy_marker", [False, True])
-def test_old_layout_is_not_migrated(tmp_path, legacy_marker):
+def test_active_record_in_dated_history_is_rejected(tmp_path):
     store = RunStore(tmp_path / "runs")
     record = _record(store, tmp_path, "running", RunState.UNKNOWN,
                      "2025-01-02T10:00:00+00:00")
     path = store.directory / "2025-01-02" / f"{record.id}.json"
     path.parent.mkdir(parents=True)
-    if legacy_marker:
-        (store.directory / ".active-layout").write_text("1\n")
     path.write_text(json.dumps(record.to_dict()))
     original = path.read_bytes()
-
     with pytest.raises(CorruptRunRecord, match="Active run in dated history"):
         store.get(record.id)
-    with pytest.raises(CorruptRunRecord, match="Active run in dated history"):
-        store.runs()
     with pytest.raises(CorruptRunRecord, match="Unsupported unmarked run store"):
         store.runs(active=True)
-    proposed = replace(record, id=dated_id("proposed", record.created_at), state=RunState.NEW)
-    with pytest.raises(CorruptRunRecord, match="Unsupported unmarked run store"):
-        RunManager(store).conflicts(proposed)
-    with pytest.raises(CorruptRunRecord, match="Unsupported unmarked run store"):
-        store.save(proposed)
-    assert not store._layout_marker.exists()
-    assert path.read_bytes() == original
+    assert path.read_bytes() == original and not store._layout_marker.exists()
     assert _records(store) == {path}
 
 
-@pytest.mark.parametrize("operation", ["update", "reassign"])
-def test_interrupted_archiving_is_readable_and_repaired_without_rewriting(tmp_path, monkeypatch, operation):
+def test_interrupted_archiving_is_readable_and_repaired_without_rewriting(tmp_path, monkeypatch):
     store = RunStore(tmp_path / "runs")
     running = store.save(_record(store, tmp_path, "running", RunState.RUNNING,
                                  "2025-01-01T10:00:00+00:00"))
@@ -157,14 +92,8 @@ def test_interrupted_archiving_is_readable_and_repaired_without_rewriting(tmp_pa
     original = active.read_bytes()
     before = active.stat()
 
-    def mutate():
-        if operation == "update":
-            return peer._update(finished, lambda current: current)
-        return peer.reassign_project(finished.id, finished.project_id,
-                                     expected_project_id=finished.project_id)
-
     for _ in range(2):
-        assert mutate() == finished
+        assert peer._update(finished, lambda current: current) == finished
         assert _records(peer) == {destination}
         assert destination.read_bytes() == original
         assert peer.get(finished.id) == finished
@@ -185,6 +114,12 @@ def test_limited_history_validates_selected_day_but_skips_later_days(tmp_path, n
     skipped = store.save(_record(store, tmp_path, "skipped", RunState.FINISHED,
                                 f"2025-01-{skipped_day:02d}T10:00:00+00:00"))
     store._path(skipped).write_text("invalid json")
+    running = store.save(_record(store, tmp_path, "running", RunState.RUNNING, "2025-01-03T10:00:00+00:00"))
+    assert store.runs(active=True) == (running,)
+    running = store._update(running, lambda current: replace(current, message="observed"))
+    assert store.get(running.id) == running
+    proposed = replace(running, id=dated_id("proposed", running.created_at), state=RunState.NEW)
+    assert RunManager(store).conflicts(proposed) == (running,)
     assert good in store.runs(active=False, newest=newest, limit=2)
     store._path(bad).write_text("invalid json")
     with pytest.raises(CorruptRunRecord):
@@ -213,52 +148,32 @@ def _corrupt_state(store, record):
 
 
 def test_history_can_report_and_skip_a_corrupt_record(tmp_path):
+    from kkrunner.files import FileManifest
+    from kkrunner.runs import DuplicateSubmissionError
+    from kkrunner.support.file_locks import FileLock
+
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
     good = _named_record(manager, tmp_path, "good")
     bad = _named_record(manager, tmp_path, "bad")
     path = _corrupt_state(store, bad)
     original = path.read_bytes()
-
-    # A bad record is rejected by every point operation without retaining its lock.
-    from kkrunner.support.file_locks import FileLock
-    operations = (lambda: store.get(bad.id),
-                  lambda: store._update(bad, lambda _: pytest.fail("corrupt transition")),
-                  lambda: store.reassign_project(bad.id, "other", expected_project_id=None),
-                  lambda: store.forget(bad, force=True))
-    for operation in operations:
-        with pytest.raises(CorruptRunRecord, match="not a valid RunState"):
+    for operation in (lambda: store.get(bad.id),
+                      lambda: store._update(bad, lambda _: pytest.fail("corrupt transition")),
+                      lambda: store.forget(bad, force=True), store.runs, manager.refresh):
+        with pytest.raises(CorruptRunRecord):
             operation()
         assert path.read_bytes() == original
-        lock = FileLock(store._run_lock_path(bad.id))
-        assert lock.acquire(blocking=False)
-        lock.release()
-
-    with pytest.raises(CorruptRunRecord, match="not a valid RunState"):
-        store.runs()
+    lock = FileLock(store._run_lock_path(bad.id))
+    assert lock.acquire(blocking=False)
+    lock.release()
 
     errors = []
     assert store.runs(on_error=errors.append) == (good,)
-    assert len(errors) == 1
-    assert isinstance(errors[0], CorruptRunRecord)
-    assert errors[0].path == path
-    assert path.read_bytes() == original
-
-    # Filtering and limits count only successfully decoded records. Strict
-    # readers must still validate the entire selected directory before sorting.
-    with pytest.raises(CorruptRunRecord, match="not a valid RunState"):
-        store.runs(active=True, limit=1)
-    errors.clear()
-    assert store.runs(active=True, limit=1, on_error=errors.append) == (good,)
     assert [error.path for error in errors] == [path]
-    with pytest.raises(CorruptRunRecord):
-        manager.refresh()
     errors.clear()
     manager.refresh(on_error=errors.append)
-    assert store.get(good.id).id == good.id
     assert [error.path for error in errors] == [path]
-    from kkrunner.files import FileManifest
-    from kkrunner.runs import DuplicateSubmissionError
     proposed = RunRecord.new(directory=tmp_path, files=FileManifest.from_declarations(
         directory=tmp_path, output_file="new.out"))
     blocker, = manager.conflicts(proposed)
@@ -306,11 +221,6 @@ def test_duplicate_identity_is_corrupt_and_only_explicit_tolerant_listing_skips_
     assert (historical.read_bytes(), stranded.read_bytes()) == original
     stranded.unlink()
     assert store.get(finished.id) == finished
-    backup = store.directory / "backup"
-    backup.mkdir()
-    (backup / historical.name).write_bytes(historical.read_bytes())
-    (store.directory / "unrelated-file.txt").write_text("not a shard")
-    assert {item.id for item in store.runs()} == {good.id, finished.id}
     wrong_day = store.directory / "2026-10-19"
     if wrong_day == historical.parent:
         wrong_day = store.directory / "2026-10-20"

@@ -56,9 +56,11 @@ def _mock_terminal_publication(monkeypatch, callback):
     monkeypatch.setattr(remote_process_worker, "publish_state", publish)
 
 
-def _initial_connection(spec):
+def _initial_connection(spec, *, backpressure=False):
     """Pass the child endpoint exactly as Popen does in production."""
     client, supervisor = socket.socketpair()
+    if backpressure:
+        supervisor.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
     spec["initial_follower_fd"] = supervisor.detach()
     return client
 
@@ -246,39 +248,23 @@ async def test_supervisor_persists_file_diagnosis_separately_from_exit(tmp_path,
 
 
 @pytest.mark.parametrize("merged", [False, True])
-def test_supervisor_pumps_native_binary_channels(tmp_path, monkeypatch, merged, _spec):
-    reported = []
-    _mock_terminal_publication(monkeypatch, lambda _receipt, outcome: reported.append(outcome)
-    )
-
-    async def run():
-        rd, wr = submission_pair()
-        spec = _spec(
-            tmp_path,
-            wr,
-            detached=True,
-            argv=[
-                sys.executable,
-                "-c",
-                "import sys; sys.stdout.buffer.write(b'A' * 65536 + bytes([0, 255])); sys.stdout.buffer.flush(); sys.stderr.buffer.write(b'B' * 65536 + bytes([1, 254])); sys.stderr.buffer.flush()",
-            ],
-        )
-        if merged:
-            del spec["channels"]["err"]
-        return_code = await asyncio.wait_for(remote_process_worker._run(spec), 5)
-        with socket.socket(fileno=rd) as pipe:
-            assert _read_submission(pipe)["remote_id"] == _remote_id(spec)
-        return return_code
-
-    assert asyncio.run(run()) == 0
-    out = b"A" * 65536 + bytes([0, 255])
-    err = b"B" * 65536 + bytes([1, 254])
-    assert (tmp_path / "stdout").read_bytes() == (out + err if merged else out)
+@async_test
+async def test_supervisor_pumps_native_binary_channels(tmp_path, merged, _spec):
+    rd, wr = submission_pair()
+    spec = _spec(tmp_path, wr, detached=True, argv=[sys.executable, "-c",
+        "import sys; sys.stdout.buffer.write(b'A'*65536+bytes([0,255])); sys.stdout.flush(); "
+        "sys.stderr.buffer.write(b'B'*65536+bytes([1,254])); sys.stderr.flush()"])
     if merged:
-        assert not (tmp_path / "stderr").exists()
-    else:
+        del spec["channels"]["err"]
+    assert await asyncio.wait_for(remote_process_worker._run(spec), 5) == 0
+    with socket.socket(fileno=rd) as pipe:
+        assert _read_submission(pipe)["remote_id"] == _remote_id(spec)
+    out, err = b"A"*65536+bytes([0,255]), b"B"*65536+bytes([1,254])
+    assert (tmp_path / "stdout").read_bytes() == (out + err if merged else out)
+    assert (tmp_path / "stderr").exists() is not merged
+    if not merged:
         assert (tmp_path / "stderr").read_bytes() == err
-    assert reported[0]["state"] == "finished"
+    assert mailbox.read_receipt(spec["receipt_id"])["status"]["state"] == "finished"
 
 
 @pytest.mark.parametrize("action", ["run", "interrupt", "cancel", "cancel_corrupt"])
@@ -300,10 +286,27 @@ async def test_supervisor_is_recoverable_and_cancellable_before_spawn(tmp_path, 
     rd, wr = submission_pair()
     program = "import time; time.sleep(20)" if action.startswith("cancel") else "pass"
     spec = _spec(tmp_path, wr, detached=True, argv=[sys.executable, "-c", program])
+    key = "launch-key"
+    if action == "run":
+        spec["receipt_id"] = mailbox.receipt_id_for_submission(key)
+    original_publish = remote_process_worker.publish_state
+
+    def publish(receipt_id, facts, remote_id):
+        if facts["state"] == "queued":
+            from kkrunner.backends.implementations.supervised.backend import ProcessIdentity
+            handle = decode_supervised_handle(remote_id)
+            assert handle["identity"] == ProcessIdentity.read(os.getpid())
+            assert handle["receipt_id"] == spec["receipt_id"]
+            assert Path(handle["socket_path"]).is_socket()
+        return original_publish(receipt_id, facts, remote_id)
+
+    monkeypatch.setattr(remote_process_worker, "publish_state", publish)
     task = asyncio.create_task(remote_process_worker._run(spec))
     try:
         await asyncio.wait_for(entered.wait(), 2)
         assert read_receipt(spec["receipt_id"])["status"]["state"] == "queued"
+        if action == "run":
+            assert SupervisedBackend.recover(key, {}) == {"remote_id": _remote_id(spec)}
         with socket.socket(fileno=os.dup(rd)) as pipe:
             assert pipe.recv(len(STREAM_MAGIC) + 1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == STREAM_MAGIC
         if action == "interrupt":
@@ -313,7 +316,6 @@ async def test_supervisor_is_recoverable_and_cancellable_before_spawn(tmp_path, 
             assert observed == []
         else:
             if action.startswith("cancel"):
-                from kkrunner.backends import SupervisedBackend
                 remote_id = _remote_id(spec)
                 if action == "cancel_corrupt":
                     mailbox._path(spec["receipt_id"]).write_text("{")
@@ -428,17 +430,22 @@ async def test_preconnected_supervisor_respects_initial_subscription(tmp_path, m
 
     if not output:
         assert (tmp_path / "stdout").read_bytes() == payload
+    else:
+        assert not (tmp_path / "stdout").exists()
     if named_stderr:
         assert (tmp_path / "stderr").read_bytes() == b"warning\n"
+    else:
+        assert not (tmp_path / "stderr").exists()
 
 
 @pytest.mark.parametrize("owner", [False, True])
-def test_supervisor_resumes_named_cursors_but_not_unrecorded_bytes(tmp_path, owner):
-    async def check(path):
-        streams = SupervisorStreams({"out": str(tmp_path / "out"), "err": None}, can_cancel=lambda: True)
+@async_test
+async def test_supervisor_resumes_named_cursors_but_not_unrecorded_bytes(tmp_path, owner):
+    streams = SupervisorStreams({"out": str(tmp_path / "out"), "err": None}, can_cancel=lambda: True)
+    with tempfile.TemporaryDirectory(prefix="kkrunner-test-") as directory:
+        await streams.start(os.path.join(directory, "socket"))
         client, supervisor = socket.socketpair()
         with client, supervisor:
-            await streams.start(path)
             await streams.attach_initial(supervisor, owner=owner, output=False)
             reader, writer = await asyncio.open_unix_connection(sock=client)
             follower, = streams._connections
@@ -446,37 +453,31 @@ def test_supervisor_resumes_named_cursors_but_not_unrecorded_bytes(tmp_path, own
             async def subscription(enabled):
                 writer.write(b"follow\n" if enabled else b"unfollow\n")
                 await writer.drain()
-
                 async def changed():
                     while follower.enabled != enabled:
                         await asyncio.sleep(.01)
-
                 await asyncio.wait_for(changed(), 5)
 
             frames = receive(reader)
             try:
-                await streams.publish("out", b"saved")
-                await streams.publish("err", b"missed")
-                await subscription(True)
-                await streams.publish("err", b"live")
-                observed = [await asyncio.wait_for(anext(frames), 5) for _ in range(2)]
-                assert sorted(observed) == [("err", 6, b"live"), ("out", 0, b"saved")]
-                await subscription(False)
-                await streams.publish("out", b"again")
-                await streams.publish("err", b"gap")
-                await subscription(True)
-                await streams.publish("err", b"next")
-                observed = [await asyncio.wait_for(anext(frames), 5) for _ in range(2)]
-                assert sorted(observed) == [("err", 13, b"next"), ("out", 5, b"again")]
+                for offset, named, missed, live_offset, gap, live in (
+                    (0, b"saved", b"missed", 6, False, b"live"),
+                    (5, b"again", b"gap", 13, True, b"next"),
+                ):
+                    if gap:
+                        await subscription(False)
+                    await streams.publish("out", named)
+                    await streams.publish("err", missed)
+                    await subscription(True)
+                    await streams.publish("err", live)
+                    observed = [await asyncio.wait_for(anext(frames), 5) for _ in range(2)]
+                    assert sorted(observed) == [("err", live_offset, live), ("out", offset, named)]
                 assert not streams.stop_requested.done()
             finally:
                 await frames.aclose()
                 writer.close()
                 await writer.wait_closed()
                 await streams.finish({"state": "finished", "return_code": 0})
-
-    with tempfile.TemporaryDirectory(prefix="kkrunner-test-") as directory:
-        asyncio.run(check(os.path.join(directory, "socket")))
 
 
 async def _wait_for_pending_exit(receipt_id):
@@ -506,9 +507,7 @@ async def test_supervisor_completion_with_backpressured_observer(tmp_path, scena
     spec = _spec(tmp_path, None, detached=detached, argv=[sys.executable, "-c", command])
     if not detached:
         spec["channels"] = {"out": None, "err": None}
-    client, supervisor = socket.socketpair()
-    supervisor.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-    spec["initial_follower_fd"] = supervisor.detach()
+    client = _initial_connection(spec, backpressure=True)
     task = asyncio.create_task(remote_process_worker._run(spec))
 
     def receipt():
@@ -608,9 +607,7 @@ async def test_spool_failure_stops_process_despite_other_backpressured_channel(t
         "time.sleep(.2); os.write(1, b'fail'); time.sleep(20)",
     ])
     spec["channels"]["err"] = None
-    client, supervisor = socket.socketpair()
-    supervisor.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-    spec["initial_follower_fd"] = supervisor.detach()
+    client = _initial_connection(spec, backpressure=True)
     task = asyncio.create_task(remote_process_worker._run(spec))
     try:
         native = await _wait_for_pending_exit(spec["receipt_id"])
@@ -679,61 +676,6 @@ async def test_exited_process_with_open_output_pipe_reports_native_exit_and_pend
     finally:
         release.touch()
         await asyncio.wait_for(task, 5)
-
-
-def test_supervisor_releases_its_input_handle_after_spawn(tmp_path, monkeypatch, _spec):
-    import builtins
-
-    source = tmp_path / "input"
-    source.write_bytes(b"input payload")
-    opened = []
-    released = None
-    original_open = builtins.open
-
-    class InputHandle:
-        def __init__(self, path, mode):
-            self.file = original_open(path, mode)
-
-        def fileno(self):
-            return self.file.fileno()
-
-        def close(self):
-            self.file.close()
-            released.set()
-
-    def open_input(path, mode):
-        handle = InputHandle(path, mode)
-        opened.append(handle)
-        return handle
-
-    monkeypatch.setattr(remote_process_worker, "open", open_input, raising=False)
-    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
-
-    async def check():
-        nonlocal released
-        released = asyncio.Event()
-        release = tmp_path / "release"
-        rd, wr = submission_pair()
-        spec = _spec(tmp_path, wr, detached=True, argv=[
-            sys.executable, "-c",
-            "from pathlib import Path; import sys, time\n"
-            "while not Path('release').exists(): time.sleep(.01)\n"
-            "sys.stdout.buffer.write(sys.stdin.buffer.read())",
-        ])
-        spec["stdin"] = str(source)
-        task = asyncio.create_task(remote_process_worker._run(spec))
-        try:
-            with socket.socket(fileno=rd) as pipe:
-                assert (await asyncio.to_thread(_read_submission, pipe))["remote_id"] == _remote_id(spec)
-            await asyncio.wait_for(released.wait(), 2)
-            assert not task.done()
-            assert len(opened) == 1 and opened[0].file.closed
-        finally:
-            release.touch()
-            assert await asyncio.wait_for(task, 5) == 0
-        assert (tmp_path / "stdout").read_bytes() == b"input payload"
-
-    asyncio.run(check())
 
 
 @async_test

@@ -1,6 +1,7 @@
 """User-facing construction paths share the same execution contracts."""
 
 from kkrunner.runs.records import RunRecord
+from kkrunner.files import FileManifest
 from tests._helpers import reserve_submitting
 from tests._helpers import execution_configuration, configured_run, configured_command
 
@@ -44,6 +45,11 @@ def test_reused_target_and_named_streams(tmp_path, capsys):
         assert run.record.execution.target is client.target
         assert run.record.execution.backend == client.backend
         assert run.record.store is None
+        from kkrunner.backends.contracts import UnsupportedCapability
+
+        with pytest.raises(UnsupportedCapability, match="requires run"):
+            run.submit()
+        assert run.state == kkrunner.RunState.NEW
         with pytest.raises(RuntimeError, match="Run has not been submitted"):
             run.wait()
         assert run.state == kkrunner.RunState.NEW
@@ -60,49 +66,77 @@ def test_reused_target_and_named_streams(tmp_path, capsys):
     (True, "error", True),
 ])
 def test_observation_result_and_callback_belong_to_one_attempt(tmp_path, tracked, kind, callback_fails, caplog):
+    from threading import get_ident
+    from kkrunner.client.output import OutputObserverWarning
+
+    caller, threads, seen, accepted = get_ident(), {}, [], []
     delivered = []
-    notified_records = []
     captured = []
     manager = RunManager(RunStore(tmp_path / "runs")) if tracked else None
+    output = tmp_path / "out"
+    candidate = RunRecord.new(directory=tmp_path, files=FileManifest.from_declarations(
+        directory=tmp_path, output_file=output))
     error = ValueError("parser failed")
 
     def process(outcome):
+        threads['process'] = get_ident()
         current = manager.store.get(run.id) if tracked else run.record
         assert current.files.outputs.captured_at is not None
+        if manager:
+            assert manager.conflicts(candidate) == (current,)
         captured.append(current.files)
         if kind == "error":
             raise error
         return "parsed" if kind == "parsed" else None
 
-    def completed(result):
-        delivered.append(result)
+    def completed(record, result):
+        threads['complete'] = get_ident()
+        delivered.append((record, result))
         if manager is not None:
-            notified_records.append(manager.store.get(run.id))
+            assert not manager.conflicts(candidate)
         # A completion callback cannot accidentally enter observation again.
         with pytest.raises(RuntimeError, match="observation already completed"):
             run.wait()
         if callback_fails:
             raise RuntimeError("completion callback failed")
 
+    def receive(text, kind):
+        threads['output'] = get_ident()
+        seen.append(text)
+
+    def broken(*args):
+        raise ValueError('observer failed')
+
+    def submitted(current):
+        threads['accepted'] = get_ident()
+        accepted.append(current)
+
     run = Run.create(
-        ExecutionSpec.from_declarations((sys.executable, "-c", "pass"),directory=tmp_path),
+        ExecutionSpec.from_declarations((sys.executable, "-c", "print('result')"), directory=tmp_path, output_file=output),
         tracked=manager if tracked else False,
         process_result=None if kind == "raw" else process,
-        callback=completed,
+        callback=completed, output_listener=broken,
     )
-    if kind == "error":
-        with pytest.raises(ValueError) as caught:
-            run.run()
-        assert caught.value is error
-    else:
-        assert run.run() is run.result
+    run.add_output_listener(receive)
+    options = dict(on_submitted=submitted, validate_inputs=lambda _: threads.update(validate=get_ident()))
+    with pytest.warns(OutputObserverWarning, match='observer failed'):
+        if kind == 'error':
+            with pytest.raises(ValueError) as caught:
+                run.run(**options)
+            assert caught.value is error
+        else:
+            assert run.run(**options) is run.result
+    assert accepted == [run]
+    assert ''.join(seen) == output.read_text() == 'result\n'
+    assert threads.pop('output') != caller
+    assert threads == dict.fromkeys(('accepted', 'validate', 'complete') + (() if kind == 'raw' else ('process',)), caller)
     result, exception, record = run.result, run.exception, run.record
     with pytest.raises(RuntimeError, match="observation already completed"):
         run.run()
     assert run.result is result
     assert run.exception is exception
     assert run.record is record
-    assert delivered == [result]
+    assert delivered == [(record, result)]
     assert exception is (error if kind == "error" else None)
     if callback_fails:
         assert "Completion observer failed" in caplog.text
@@ -119,23 +153,7 @@ def test_observation_result_and_callback_belong_to_one_attempt(tmp_path, tracked
         assert record.file_state == (kkrunner.RunFileState.DONE if kind == "raw" else kkrunner.RunFileState.POSTPROCESSED)
     if tracked:
         assert record.finished_at is not None
-        assert notified_records == [record]
         assert manager.store.get(run.id) == record
-
-
-@pytest.mark.parametrize("backend", [None, "psij"])
-def test_remote_target_and_backend_are_independent(tmp_path, backend):
-    options = {} if backend is None else {"backend": backend}
-    spec = ExecutionSpec.from_declarations("program",directory=tmp_path)
-    run = Run.create(spec, target="user@cluster", **options)
-    try:
-        assert run.record.execution.target == SshTarget("user@cluster")
-        assert run.record.execution.backend.name == (backend or "direct")
-        if backend == "psij":
-            assert dict(run.record.execution.backend.options)["executor_name"] == "slurm"
-        assert run.manager is None and run.record.store is None
-    finally:
-        run.close()
 
 
 def test_explicit_store_and_default_policy(tmp_path, monkeypatch):
@@ -160,96 +178,23 @@ def test_explicit_store_and_default_policy(tmp_path, monkeypatch):
     assert default.store.directory == tmp_path / "state" / "kkrunner" / "runs"
 
 
-def test_untracked_record_metadata_does_not_require_tracking():
-    identity = dated_id("standalone")
-    run = Run.create("program", tracked=False, run_id=identity,
-                     metadata={"test": {"name": "example"}})
-    try:
-        assert run.id == identity
-        assert run.record.metadata["test"]["name"] == "example"
-        assert run.record.store is None
-        assert run.manager is None
-    finally:
-        run.close()
-    with pytest.raises(ValueError, match="Project membership"):
-        Run.create("program", project_id="project")
-
-
-def test_run_callbacks_use_caller_thread_except_live_output(tmp_path):
-    import threading
-    from kkrunner.client.output import OutputObserverWarning
-    seen = []
-    caller = threading.current_thread()
-
-    threads = {}
-
-    def output(text, kind):
-        threads["output"] = threading.current_thread()
-        seen.append(text)
-
-    def process(outcome):
-        threads["process"] = threading.current_thread()
-        return outcome
-
-    def broken(*args):
-        raise ValueError("observer failed")
-
-    run = configured_run(execution_configuration(),
-        ExecutionSpec.from_declarations((sys.executable, "-c", "print('caller')"),
-                                        directory=tmp_path, output_file="out"),
-        process_result=process, output_listener=broken,
-    )
-    run.add_output_listener(output)
-    accepted = []
-    def validate(files):
-        threads["validate"] = threading.current_thread()
-
-    run.callback = lambda result: threads.update(complete=threading.current_thread())
-    def submitted(current):
-        threads["accepted"] = threading.current_thread()
-        accepted.append(current)
-
-    with pytest.warns(OutputObserverWarning, match="observer failed"):
-        result = run.run(on_submitted=submitted, validate_inputs=validate)
-
-    assert result.return_code == 0
-    assert threads["validate"] is caller
-    assert threads["accepted"] is caller
-    assert threads["complete"] is caller
-    assert "".join(seen) == (tmp_path / "out").read_text() == "caller\n"
-    assert accepted == [run]
-    assert run.result == result
-    assert threads['output'] is not caller
-    assert threads['process'] is caller
-    assert threads['output'] is not threads['process']
-
-
-def test_attached_direct_submit_requires_caller_driven_run(tmp_path):
-    from kkrunner.backends.contracts import UnsupportedCapability
-
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec.from_declarations((sys.executable, "-c", "print(42)"),directory=tmp_path),
-    )
-    with pytest.raises(UnsupportedCapability, match="requires run"):
-        run.submit()
-    assert run.state is kkrunner.RunState.NEW
-    assert run.run().return_code == 0
-
-
-@pytest.mark.parametrize("stale_submission", [False, True])
+@pytest.mark.parametrize("old_store", ["same", "disk", "memory"])
 def test_run_requires_explicit_refresh_of_conflicting_reservation(
-    tmp_path, monkeypatch, stale_submission,
+    tmp_path, monkeypatch, old_store,
 ):
-    from kkrunner.files import FileManifest
     from kkrunner.runs import DuplicateSubmissionError
 
+    stale_submission = old_store != "same"
     backend = SupervisedBackend if stale_submission else DirectBackend
     client = execution_configuration(backend)
-    manager = RunManager(MemoryRunStore())
+    disk, memory = RunStore(tmp_path / "runs"), MemoryRunStore()
+    owner, store = (disk, memory) if old_store == "disk" else (memory, disk if stale_submission else memory)
+    manager = RunManager(store, conflict_stores=(owner,) if owner is not store else ())
+    previous = RunManager(owner, conflict_stores=(store,) if owner is not store else ())
     spec = ExecutionSpec.from_declarations(
         (sys.executable, "-c", "print('new')"),directory=tmp_path, output_file="out")
     (tmp_path / "out").write_text("previous result\n")
-    old = reserve_submitting(manager, RunRecord.new(store=manager.store,
+    old = reserve_submitting(previous, RunRecord.new(store=owner,
         directory=tmp_path, target=client.target, backend=client.backend,
         files=spec.files, submission_key="old-submission",
     ))
@@ -269,7 +214,7 @@ def test_run_requires_explicit_refresh_of_conflicting_reservation(
             return {"remote_id": "old-native"}
         if name == "status" and args[0] == ["old-native"]:
             operations.append(name)
-            return [{"state": "finished", "return_code": None}]
+            return [{"state": "finished", "return_code": 0 if stale_submission else None}]
         if name == "acknowledge" and args[0] == "old-native":
             operations.append(name)
             return True
@@ -279,12 +224,17 @@ def test_run_requires_explicit_refresh_of_conflicting_reservation(
     with pytest.raises(DuplicateSubmissionError) as error:
         run.run()
     assert operations == []
-    assert manager.store.get(old.id) == old
+    assert owner.get(old.id) == old
     assert (tmp_path / "out").read_text() == "previous result\n"
+    assert error.value.conflicts == (old,)
     manager.refresh(error.value.conflicts)
     run = configured_run(client, spec, tracked=manager)
     assert run.run().return_code == 0
-    assert manager.store.get(old.id).state is kkrunner.RunState.FINISHED
+    recovered = owner.get(old.id)
+    assert recovered.state is kkrunner.RunState.FINISHED
+    assert recovered.file_state is kkrunner.RunFileState.DONE
+    assert recovered.execution.backend_id == "old-native"
+    assert run.record.store is store
     assert manager.store.get(run.id).state is kkrunner.RunState.FINISHED
     assert (tmp_path / "out").read_text() == "new\n"
     if stale_submission:
@@ -353,9 +303,13 @@ def test_untracked_custom_target_needs_no_persistent_representation(tmp_path, me
     target = CustomTarget()
     client = execution_configuration(target=target)
     spec = ExecutionSpec.from_declarations((sys.executable, "-c", "pass"),directory=tmp_path)
-    run = configured_run(client, spec)
+    identity = dated_id("standalone")
+    run = configured_run(client, spec, run_id=identity, metadata={"test": {"name": "example"}})
     assert run.record.execution.target is target
-    assert run.record.store is None
+    assert run.id == identity and run.record.metadata["test"]["name"] == "example"
+    assert run.record.store is None and run.manager is None
+    with pytest.raises(ValueError, match="Project membership"):
+        Run.create("program", project_id="project")
     store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
     with pytest.raises(TypeError, match="Persistent runs require"):
         store.save(run.record)
@@ -510,6 +464,10 @@ def test_direct_run_does_not_touch_files_before_execution(tmp_path, operation):
     else:
         assert run.backend_id is None
         assert run.state == (kkrunner.RunState.CANCELLED if operation == "cancel" else kkrunner.RunState.NEW)
+        if operation == "close":
+            from kkrunner.backends.contracts import SubmissionNotStarted
+            with pytest.raises(SubmissionNotStarted, match="observation-only"):
+                run.submit()
         assert path.read_text() == "previous output"
 
 

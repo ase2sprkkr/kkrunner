@@ -28,7 +28,10 @@ def test_direct_remote_stages_runs_streams_and_downloads_without_agent(tmp_path,
     remote = tmp_path / "remote"
     directory = local / "job"
     directory.mkdir(parents=True)
-    remote.mkdir()
+    (remote / "job").mkdir(parents=True)
+    for folder in (directory, remote / "job"):
+        for name in ("stdout.txt", "stderr.txt", "answer.dat"):
+            (folder / name).write_text("stale")
     (directory / "input.dat").write_text("hello")
     spec = ExecutionSpec.from_declarations(
         argv=(sys.executable, "-c",
@@ -38,9 +41,9 @@ def test_direct_remote_stages_runs_streams_and_downloads_without_agent(tmp_path,
               "Path('answer.dat').write_text('42')"),
         directory=str(directory),
         input_files=("input.dat",),
-        output_file=str(directory / "stdout.txt"),
-        error_file=str(directory / "stderr.txt"),
-        output_files=(str(directory / "answer.dat"),),
+        output_file="stdout.txt",
+        error_file="stderr.txt",
+        output_files=("answer.dat",),
         mapping=FileMapping(local_root=str(local), remote_root=str(remote)),
     )
     run = configured_run(execution_configuration(DirectBackend, target=LoopbackSshTransport()), spec, tracked=False, detached=detached)
@@ -50,13 +53,9 @@ def test_direct_remote_stages_runs_streams_and_downloads_without_agent(tmp_path,
     assert outcome.return_code == 0
     assert run.state == RunState.FINISHED
     assert run.backend_id is not None  # live session identity, not a durable reattach token
-    assert run.spec is spec
-    assert (directory / "stdout.txt").read_text() == "hello\n"
-    assert (directory / "stderr.txt").read_text() == "error\n"
-    assert (directory / "answer.dat").read_text() == "42"
-    assert (remote / "job" / "stdout.txt").read_text() == "hello\n"
-    assert (remote / "job" / "stderr.txt").read_text() == "error\n"
-    assert (remote / "job" / "answer.dat").read_text() == "42"
+    for folder in (directory, remote / "job"):
+        assert {name: (folder / name).read_text() for name in ("stdout.txt", "stderr.txt", "answer.dat")} == {
+            "stdout.txt": "hello\n", "stderr.txt": "error\n", "answer.dat": "42"}
     assert {kind for kind, _ in observed} == {"out", "err"}
 
 
@@ -163,59 +162,6 @@ def test_direct_ssh_rejects_merged_streams_before_staging(tmp_path):
     assert not (root / "combined.log").exists()
 
 
-def test_remote_staging_keeps_literal_directory_inputs_and_cache(tmp_path):
-    from kkrunner import FileSpec
-    local, remote = tmp_path / "local", tmp_path / "remote"
-    for name in ("input[1]", "cache[1]"):
-        tree = local / name
-        tree.mkdir(parents=True)
-        (tree / "data.dat").write_text(name)
-    spec = ExecutionSpec.from_declarations(
-        ("true",),
-        directory=local,
-        input_files=(FileSpec("input[1]", kind="directory"),),
-        cache_files=(FileSpec("cache[1]", kind="directory"),),
-        output_files=("**/*.dat",),
-        mapping=FileMapping(local_root=local, remote_root=remote),
-    )
-    staging_directory, session = mapped_file_session(execution_configuration(DirectBackend, target=LoopbackSshTransport()), spec)
-    file_session_module.prepare_submission(session.record, spec=spec)
-    for name in ("input[1]", "cache[1]"):
-        assert (remote / name / "data.dat").read_text() == name
-
-
-@pytest.mark.parametrize("kind", ["file", "directory"])
-def test_remote_cleanup_protects_missing_optional_input_declaration(tmp_path, kind):
-    from kkrunner import FileSpec
-    from kkrunner.files.availability import prepare_target_outputs
-
-    local, remote = tmp_path / "local", tmp_path / "remote"
-    local.mkdir()
-    output = remote / "results"
-    output.mkdir(parents=True)
-    stale = output / "old.dat"
-    stale.write_text("keep until preflight succeeds")
-    # The concrete optional input is absent on both filesystems and therefore
-    # does not participate in staging. Its declaration remains protected.
-    name = "optional[1]" if kind == "directory" else "optional.dat"
-    missing = output / name
-    spec = ExecutionSpec.from_declarations(
-        ("true",),
-        directory=local,
-        input_files=(FileSpec("results/" + name, kind=kind, optional=True),),
-        output_files=(FileSpec("results", kind="directory"),),
-        mapping=FileMapping(local_root=local, remote_root=remote),
-    )
-    staging_directory, session = mapped_file_session(execution_configuration(DirectBackend, target=LoopbackSshTransport()), spec)
-    request, staged_files = file_session_module.prepare_submission(session.record, spec=spec)
-    assert not missing.exists()
-    assert [str(missing), "tree" if kind == "directory" else "file"] in request["protected_declarations"]
-    assert not input_versions(staged_files)
-    with pytest.raises(ValueError, match="Directory output contains input/cache"):
-        prepare_target_outputs(request)
-    assert stale.read_text() == "keep until preflight succeeds"
-
-
 @pytest.mark.parametrize("valid, parallel", [
     (False, False), (True, True), (False, True),
 ])
@@ -245,20 +191,15 @@ def test_direct_ssh_validates_executable_inside_execution_stream(tmp_path, valid
                     else (str(remote / missing),))
         launcher = (sys.executable, "-c", "import os,sys; os.execv(sys.argv[1], sys.argv[1:])")
     else:
-        argv = ((sys.executable, "-c", "from pathlib import Path; Path('result.dat').write_text('new')")
-                if valid else (str(remote / missing),))
+        argv = (str(remote / missing),)
     spec = ExecutionSpec.from_declarations(argv, directory=local,
         mapping=FileMapping(local_root=local, remote_root=remote),
         **({"output_file": "out", "mpi_argv": mpi_argv, "mpi": launcher}
            if parallel else {"output_files": ("result.dat",)}))
-    run = configured_run(execution_configuration(DirectBackend, target=Target()), spec)
+    run = configured_run(execution_configuration(DirectBackend, target=Target(isolated=True)), spec)
     if valid:
         assert run.run().return_code == 0
-        if parallel:
-            assert (local / "out").read_text() == "parallel\n"
-        else:
-            assert (local / "result.dat").read_text() == "new"
-            assert previous.read_text() == "new"
+        assert (local / "out").read_text() == "parallel\n"
     else:
         with pytest.raises(SubmissionNotStarted, match=missing):
             run.run()

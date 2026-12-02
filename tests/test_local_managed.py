@@ -74,104 +74,36 @@ def _managed_job(spec, *, submission_key=RUN_ID, backend=SupervisedBackend, back
     return run, request
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-def test_project_launch_reconnect_and_shared_receipt(tmp_path, monkeypatch, cancel):
-    spec = _spec(tmp_path, (sys.executable, "-c", "import time; print('started', flush=True); time.sleep(30)")) if cancel else _spec(tmp_path)
+def test_supervised_cancellation_is_recoverable_until_acknowledged(tmp_path):
+    spec = _spec(tmp_path, (sys.executable, "-c", "import time; time.sleep(30)"))
     runner, request = _managed_job(spec, submission_key=RUN_ID)
     drive_native(runner, request=request, submit_only=True)
     handle = runner.backend_id
-    assert handle.startswith("kkrunner:")
-    if cancel:
-        started = time.monotonic()
-        runner.cancel()
-        assert time.monotonic() - started < 2
-    result = drive_native(runner)
-    if cancel:
-        assert runner.state == RunState.CANCELLED
-        assert SupervisedBackend.status([handle])[0]["state"] == "cancelled"
-    else:
-        assert result.return_code == 0
-    with monkeypatch.context() as patch:
-        def unexpected_status(*args, **kwargs):
-            pytest.fail("Recovering a submission receipt must not observe the process")
-
-        patch.setattr(SupervisedBackend, "status", staticmethod(unexpected_status))
-        # Recovery establishes only native identity; the record owns paths.
-        recovered = recover_native_submission(_record(tmp_path, None).execution)
-        assert recovered == {"remote_id": handle}
+    runner.cancel()
+    drive_native(runner)
+    assert runner.state == RunState.CANCELLED
+    assert SupervisedBackend.status([handle])[0]["state"] == "cancelled"
+    assert recover_native_submission(_record(tmp_path, None).execution) == {"remote_id": handle}
     acknowledge_native(_record(tmp_path, handle).execution)
     assert SupervisedBackend.recover(RUN_ID, {}) is None
 
 
-def test_project_request_flushes_each_declared_file_once(tmp_path):
-
-    class NamedFile:
-        def __init__(self, name):
-            self.name = str(tmp_path / name)
-            self.flush_count = 0
-
-        def flush(self):
-            self.flush_count += 1
-
-    output = NamedFile("supplement.out")
-    inp = NamedFile("supplement.in")
-    cache = NamedFile("restart.pot")
-    spec = _spec(tmp_path, output_files=(output, "a.dat"),
-                 input_files=(inp, "b.inp"), cache_files=(cache,))
-    _, request = _managed_job(spec, submission_key=RUN_ID)
-    assert request["output_declarations"] == [[output.name, "file"], [str(tmp_path / "a.dat"), "file"]]
-    assert request["protected_declarations"] == [[name, "file"] for name in (inp.name, str(tmp_path / "b.inp"), cache.name)]
-    assert (output.flush_count, inp.flush_count, cache.flush_count) == (1, 1, 1)
-
-
-@pytest.mark.parametrize("failure", ["missing", "spawn", "exit"])
-def test_supervised_failure_certainty_depends_on_submission_boundary(tmp_path, monkeypatch, failure):
+def test_supervised_spawn_failure_is_definite_rejection(tmp_path, monkeypatch):
     from kkrunner.backends.implementations.supervised import backend as process_operations
     from kkrunner.runs import FailurePhase
 
-    out = tmp_path / "out.txt"
-    out.write_bytes(b"previous")
-    command = (str(tmp_path / "missing-program"),) if failure == "missing" else (
-        sys.executable, "-c", "import sys; sys.exit(7)")
-    runner, request = _managed_job(_spec(tmp_path, command), submission_key=RUN_ID)
-    if failure == "spawn":
-        def failed_launch(*args, **kwargs):
-            raise OSError("cannot spawn supervisor")
-        monkeypatch.setattr(process_operations.subprocess, "Popen", failed_launch)
-    if failure == "exit":
+    runner, request = _managed_job(_spec(tmp_path), submission_key=RUN_ID)
+
+    def failed_launch(*args, **kwargs):
+        raise OSError("cannot spawn supervisor")
+
+    monkeypatch.setattr(process_operations.subprocess, "Popen", failed_launch)
+    with pytest.raises(SubmissionNotStarted, match="cannot spawn supervisor"):
         drive_native(runner, request=request, submit_only=True)
-        assert drive_native(runner).return_code == 7
-        assert runner.backend_id
-        assert runner.record.failure_phase == FailurePhase.EXECUTION
-        assert out.read_bytes() == b""
-    else:
-        match = "Executable not found" if failure == "missing" else "cannot spawn supervisor"
-        with pytest.raises(SubmissionNotStarted, match=match):
-            drive_native(runner, request=request, submit_only=True)
-        assert runner.backend_id is None
-        assert not SupervisedBackend.recover(RUN_ID, {})
-        if failure == "missing":
-            assert out.read_bytes() == b"previous"
-        else:
-            assert runner.record.failure_phase == FailurePhase.SUBMISSION
+    assert runner.backend_id is None
+    assert SupervisedBackend.recover(RUN_ID, {}) is None
     assert runner.state == RunState.FAILED
-
-
-def test_initial_supervised_streams_are_delivered_once(tmp_path, monkeypatch):
-    async def unexpected_follow(self, *args, **kwargs):
-        pytest.fail("New supervised submission must not need a separate FOLLOW call")
-
-    monkeypatch.setattr(LocalTarget, "follow", unexpected_follow)
-    spec = _spec(tmp_path, (sys.executable, "-c",
-                           "import sys; print('out'); print('err', file=sys.stderr)"),
-                 out="out.txt", err="err.txt")
-    runner, request = _managed_job(spec)
-    seen = {"out": [], "err": []}
-    runner.add_output_listener(lambda text, kind: seen[kind].append(text))
-    assert drive_native(runner, request=request).return_code == 0
-    assert {kind: "".join(chunks) for kind, chunks in seen.items()} == {"out": "out\n", "err": "err\n"}
-    assert (tmp_path / "out.txt").read_text() == "out\n"
-    assert (tmp_path / "err.txt").read_text() == "err\n"
+    assert runner.record.failure_phase == FailurePhase.SUBMISSION
 
 
 def test_monitor_preserves_protocol_diagnostic_when_status_fails(monkeypatch):

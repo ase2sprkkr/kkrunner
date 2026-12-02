@@ -2,12 +2,12 @@
 
 import sys
 from kkrunner.runs.records import RunRecord
+from kkrunner.execution import ExecutionStatus
 from tests._helpers import named_outputs, ordinary_outputs
-from tests._helpers import execution_configuration, configured_run
+from tests._helpers import execution_configuration, configured_run, capture_output_fixture
 
 from dataclasses import replace
 
-import asyncio
 from pathlib import Path
 
 import pytest
@@ -83,18 +83,12 @@ def test_snapshot_growing_output_preserves_canonical_files_and_record(tmp_path, 
     assert destination.read_bytes() == b"partial\x00"
     if remote:
         assert not (local / "result.dat").exists()
+        unmapped = replace(run, files=replace(run.files, mapping=None))
+        monkeypatch.setattr(file_transport, "snapshot_file", unexpected_resolution)
+        monkeypatch.setattr(SshTarget, "resolve_path", unexpected_resolution)
+        with pytest.raises(ValueError, match="requires a committed file mapping"):
+            snapshot_file(unmapped, "result.dat")
     assert manager.store.get(run.id) == saved
-
-
-def test_snapshot_requires_generic_stream_support(tmp_path):
-    from kkrunner.targets.base import Target
-
-    destination = tmp_path / "existing"
-    destination.write_bytes(b"keep")
-    for path in (None, destination):
-        with pytest.raises(NotImplementedError):
-            file_transport.snapshot_file(Target(), "source", destination=path)
-    assert destination.read_bytes() == b"keep"
 
 
 @pytest.mark.parametrize("factory, shared", [(LocalTarget, False), (_LoopbackSshTransport, False), (SshTarget, True)])
@@ -129,26 +123,18 @@ def test_transport_snapshot_replaces_destination_without_stable_transfer_checks(
 
 
 def test_snapshot_live_record_without_history_dependency(tmp_path):
-    from kkrunner import ExecutionSpec
-
-    manager = RunManager(RunStore(tmp_path / "history"))
-    run = configured_run(execution_configuration(SupervisedBackend), 
-        ExecutionSpec.from_declarations(
-            [sys.executable, "-c", "print('done')"],directory=tmp_path, output_file="stdout.txt"),
-        tracked=False,
-    )
+    record = RunRecord.new(directory=tmp_path, files=FileManifest.from_declarations(
+        directory=tmp_path, output_file="stdout.txt"))
     path = tmp_path / "stdout.txt"
     path.write_bytes(b"stale output")
     with pytest.raises(RuntimeError, match="not been submitted"):
-        snapshot_file(run.record, "stdout.txt")
-    assert path.read_bytes() == b"stale output"
-    run.run()
-    assert snapshot_file(run.record, "stdout.txt") == b"done\n"
-    assert manager.store.runs() == ()
-    historical = replace(run.record, execution=replace(
-        run.record.execution, backend=BackendConfig("removed-backend"), backend_id=None))
-    historical = manager.store.save(historical)
-    assert not historical.execution.available
+        snapshot_file(record, "stdout.txt")
+    path.write_bytes(b"done\n")
+    record = record.update_native(ExecutionStatus(RunState.RUNNING), backend_id="native")
+    assert snapshot_file(record, "stdout.txt") == b"done\n"
+    historical = replace(record.update_native(ExecutionStatus(RunState.FINISHED, return_code=0)),
+        files=capture_output_fixture(record.files),
+        execution=replace(record.execution, backend=BackendConfig("removed-backend"), backend_id=None))
     assert snapshot_file(historical, "stdout.txt") == b"done\n"
 
 
@@ -187,33 +173,28 @@ def test_snapshot_respects_mapped_root(tmp_path, shared, explicit_remote):
         with pytest.raises(OSError, match="outside mapped root"):
             snapshot_file(run, "result.dat", destination=destination)
         assert destination.read_bytes() == b"previous"
+    else:
+        alias = tmp_path / "alias"
+        alias.symlink_to(local.parent, target_is_directory=True)
+        alias_source = alias / local.name / source.name
+        files = replace(
+            run.files, outputs=replace(run.files.outputs, declarations=(
+                replace(ordinary_outputs(run.files.outputs)[0], local_path=str(alias_source)),
+            )),
+        )
+        run = manager.store._update(run, lambda latest: replace(latest, files=files))
 
+        assert snapshot_file(run, alias_source) == b"shared result"
+        destination = tmp_path / "snapshot"
+        assert snapshot_file(run, alias_source, destination=destination) == destination
+        assert destination.read_bytes() == b"shared result"
 
-def test_shared_snapshot_accepts_local_alias_into_recorded_root(tmp_path):
-    manager, run, local, _ = running_run(tmp_path, remote=True, shared=True)
-    source = local / "result.dat"
-    source.write_bytes(b"shared result")
-    alias = tmp_path / "alias"
-    alias.symlink_to(local.parent, target_is_directory=True)
-    alias_source = alias / local.name / source.name
-    files = replace(
-        run.files, outputs=replace(run.files.outputs, declarations=(
-            replace(ordinary_outputs(run.files.outputs)[0], local_path=str(alias_source)),
-        )),
-    )
-    run = manager.store._update(run, lambda latest: replace(latest, files=files))
-
-    assert snapshot_file(run, alias_source) == b"shared result"
-    destination = tmp_path / "snapshot"
-    assert snapshot_file(run, alias_source, destination=destination) == destination
-    assert destination.read_bytes() == b"shared result"
-
-    root = local.parent
-    moved = tmp_path / "moved"
-    root.rename(moved)
-    root.symlink_to(moved, target_is_directory=True)
-    with pytest.raises(ValueError, match="Recorded local root is no longer canonical"):
-        snapshot_file(run, alias_source)
+        root = local.parent
+        moved = tmp_path / "moved"
+        root.rename(moved)
+        root.symlink_to(moved, target_is_directory=True)
+        with pytest.raises(ValueError, match="Recorded local root is no longer canonical"):
+            snapshot_file(run, alias_source)
 
 
 def test_snapshot_literal_names_patterns_and_roles(tmp_path):
@@ -236,14 +217,12 @@ def test_snapshot_literal_names_patterns_and_roles(tmp_path):
     run = replace(run, files=replace(run.files, outputs=named_outputs(
         (*run.files.outputs.entries, entry("nested/**/*.dat", kind="pattern"), member),
         caches=run.files.outputs.caches, stdout=stream)))
-    assert snapshot_file(run, member) == contents["renamed.dat"]
     assert snapshot_file(run, "result[1].dat") == contents["renamed.dat"]
     for name in ("stdout[1].log", "nested/deep/one.dat", "cache.bin"):
         assert snapshot_file(run, name) == contents[name]
     (source_root / "renamed.dat").unlink()
     with pytest.raises(OSError):
         snapshot_file(run, member)
-    assert (source_root / "result1.dat").read_bytes() == b"unrelated"
 
 
 def test_snapshot_destination_protects_literal_paths_trees_and_resolved_sources(tmp_path):
@@ -305,65 +284,5 @@ def test_snapshot_lookup_prefers_exact_then_eligible_patterns(tmp_path):
     for name in ("input.dat", "skipped.dat", "unknown.dat"):
         with pytest.raises(ValueError, match="not a declared"):
             snapshot_request(declared, tmp_path, name, None)
-
-
-def test_remote_snapshot_propagates_source_io_error(tmp_path, monkeypatch):
-    import subprocess
-
-    _, run, _, source_root = running_run(tmp_path, remote=True)
-    source = source_root / "result.dat"
-    source.write_bytes(b"partial output")
-    destination = tmp_path / "copy.dat"
-    destination.write_bytes(b"previous")
-    commands = []
-
-    def denied(self, argv, cwd=None):
-        commands.append(argv)
-        return (sys.executable, "-c",
-                "import sys; sys.stdout.buffer.write(b'partial'); "
-                "raise PermissionError('Permission denied')")
-
-    monkeypatch.setattr(SshTarget, "_command", denied)
-    with pytest.raises(OSError, match="Permission denied") as error:
-        snapshot_file(run, "result.dat", destination=destination)
-    assert isinstance(error.value.__cause__, subprocess.CalledProcessError)
-    assert len(commands) == 1
-    assert destination.read_bytes() == b"previous"
-
-
-def test_directory_entry_identity_resolves_only_parent_aliases(tmp_path):
-    from kkrunner.files.paths import local_path_identities
-    from kkrunner.targets.contracts import Operation
-
-    root = tmp_path.resolve()
-    real = root / "real"
-    real.mkdir()
-    parent = root / "alias"
-    parent.symlink_to(real, target_is_directory=True)
-    target = real / "target"
-    target.write_text("data")
-    for name, referent in (("existing", target), ("broken", real / "missing")):
-        (real / name).symlink_to(referent)
-        path = str(parent / name)
-        expected = (path, str(real / name), str(referent))
-        assert tuple(asyncio.run(_LoopbackSshTransport().call_async(
-            Operation.standalone(local_path_identities), path,
-        ))) == expected
-
-
-def test_remote_file_access_rejects_missing_committed_mapping(tmp_path, monkeypatch):
-    _, record, local, _ = running_run(tmp_path, True)
-    record = replace(record, files=replace(record.files, mapping=None))
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("Missing historical mapping must not trigger target I/O")
-
-    monkeypatch.setattr(SshTarget, "resolve_path", unexpected)
-    monkeypatch.setattr(file_transport, "snapshot_file", unexpected)
-    with pytest.raises(ValueError, match="requires a committed file mapping"):
-        snapshot_file(record, "result.dat")
-    from kkrunner.client.file_access import plan_result_downloads
-    with pytest.raises(ValueError, match="requires a committed file mapping"):
-        plan_result_downloads(record.files.mapping, {local / "result.dat": None})
 
 

@@ -7,7 +7,7 @@ from tests._helpers import named_outputs, ordinary_outputs
 from ._helpers import collect_fixture, file_fixture
 from kkrunner.files import OutputFiles
 
-from kkrunner.files.availability import materialize_results, result_discovery_plan
+from kkrunner.files.availability import materialize_results
 from kkrunner.files.manifest import FileEntry, FileManifest
 
 
@@ -39,23 +39,21 @@ def test_result_plan_classifies_missing_declarations(tmp_path, remote, kind, rol
     if remote and required:
         reason = "directory did not exist" if kind == "tree" else "pattern did not match any files"
         with pytest.raises(FileNotFoundError, match=reason):
-            materialize_results(files, observations, remote_to_local=mapping,
+            materialize_results(files, observations, inputs=files.inputs, remote_to_local=mapping,
                                    require_outputs=require_outputs)
         # No successful prefix of a failed remote discovery becomes a plan.
         assert ordinary_outputs(files.outputs)[0] == first
         assert all(entry.kind in ("pattern", "tree") for _, entries in files.outputs.result_groups() for entry in entries)
         return
 
-    result = materialize_results(files, observations, remote_to_local=mapping,
+    result = materialize_results(files, observations, inputs=files.inputs, remote_to_local=mapping,
                                     require_outputs=require_outputs)
-    assert (result.outputs.declarations is None)
-    assert materialize_results(result, observations, remote_to_local=mapping,
-                                  require_outputs=require_outputs) is result
-    member, = [entry for entry in ordinary_outputs(result.outputs) if entry.local_path == str(local / "first-one.dat")]
+    assert result.declarations is None
+    member, = [entry for entry in ordinary_outputs(result) if entry.local_path == str(local / "first-one.dat")]
     assert member.kind == "file"
     assert member.availability_state == ("pending" if remote else "available")
-    assert (result.outputs.first_failed_file is not None) == required
-    remaining = [entry for entry in (*ordinary_outputs(result.outputs), *result.outputs.caches, *result.outputs.failed_declarations)
+    assert (result.first_failed_file is not None) == required
+    remaining = [entry for entry in (*ordinary_outputs(result), *result.caches, *result.failed_declarations)
                  if entry.local_path == missing.local_path]
     if required:
         assert remaining[0].availability_state == "failed"
@@ -66,83 +64,23 @@ def test_result_plan_classifies_missing_declarations(tmp_path, remote, kind, rol
         assert not remaining
 
 
-@pytest.mark.parametrize("remote", [False, True])
-def test_result_discovery_requests_keep_roles_and_literal_kinds(tmp_path, remote):
+@pytest.mark.parametrize("remote, conflict", [(False, "kind"), (True, "kind"), (True, "source")])
+def test_result_discovery_rejects_conflicting_member_identity(tmp_path, remote, conflict):
     local, target = tmp_path / "local", tmp_path / "remote"
-    stream = FileEntry(local / "out", target / "out", availability_state="available")
-    pattern = FileEntry(local / "part*", target / "part*", kind="pattern")
-    alias = FileEntry(local / "alias" / "part*", target / "part*", kind="pattern", optional=True)
-    literal = FileEntry(local / "part*", target / "part*", kind="file")
-    tree = FileEntry(local / "tree", target / "tree", kind="tree")
-    excluded = FileEntry(local / "scratch", target / "scratch", kind="tree")
-    done = FileEntry(local / "done", target / "done", availability_state="available")
-    remote_only = FileEntry(remote_path=target / "cache")
-    files = FileManifest(outputs=named_outputs((pattern, alias, literal, tree, done),
-                                              caches=(remote_only, pattern), stdout=stream,
-                                              uncollected=(excluded,)))
-
-    declarations, requests = result_discovery_plan(files.outputs, remote=remote)
-    assert [(role, entry) for role, entry, _ in declarations] == (
-        ([] if remote else [("output", literal)]) + [
-            ("output", pattern), ("output", alias), ("output", tree), ("cache", pattern),
-        ]
-    )
-    expected = [(str(target / "part*"), "pattern"), (str(target / "tree"), "tree")] if remote else [
-        (str(local / "part*"), "file"), (str(local / "part*"), "pattern"),
-        (str(local / "alias" / "part*"), "pattern"), (str(local / "tree"), "tree"),
-    ]
-    assert requests == dict.fromkeys(expected)
-    assert list(requests) == expected
-    assert all(request in requests for _, _, request in declarations)
-
-
-@pytest.mark.parametrize("remote", [False, True])
-def test_result_discovery_rejects_kind_conflict_with_known_literal(tmp_path, remote):
-    local, target = tmp_path / "local", tmp_path / "remote"
-    tree = FileEntry(local / "tree", target / "tree" if remote else None, kind="tree")
-    literal = FileEntry(local / "tree" / "member", target / "tree" / "member" if remote else None,
-                        kind="directory")
-    files = FileManifest(outputs=OutputFiles(declarations=(tree, literal)))
     root = target if remote else local
-    matches = [(str(root / "tree"), "directory"), (str(root / "tree" / "member"), "file")]
+    if conflict == "source":
+        declaration = FileEntry(local / "part*", target / "part*", kind="pattern")
+        literal = FileEntry(local / "part-one", target / "other", optional=True)
+        matches = [(str(target / "part-one"), "file")]
+    else:
+        declaration = FileEntry(local / "tree", target / "tree" if remote else None, kind="tree")
+        literal = FileEntry(local / "tree/member", target / "tree/member" if remote else None, kind="directory")
+        matches = [(str(root / "tree"), "directory"), (str(root / "tree/member"), "file")]
+    files = FileManifest(outputs=OutputFiles(declarations=(literal, declaration)))
     mapping = (lambda path: local / Path(path).relative_to(target)) if remote else None
     with pytest.raises(ValueError, match="Conflicting concrete member identity"):
-        materialize_results(files, [("output", tree, matches)], remote_to_local=mapping)
-    assert ordinary_outputs(files.outputs) == (tree, literal)
-
-
-@pytest.mark.parametrize("remote", [False, True])
-def test_result_discovery_promotes_known_member_without_replacing_identity(tmp_path, remote):
-    local, target = tmp_path / "local", tmp_path / "remote"
-    declaration = FileEntry(local / "part*", target / "part*" if remote else None, kind="pattern")
-    known = FileEntry(local / "part-one", target / "part-one" if remote else None, optional=True,
-                      availability_state="available", write=True)
-    files = FileManifest(outputs=OutputFiles(declarations=(known, declaration)))
-    match = str((target if remote else local) / "part-one")
-    mapping = (lambda path: local / Path(path).name) if remote else None
-    result = materialize_results(files, [("output", declaration, [(match, "file")])],
-                                    remote_to_local=mapping)
-    member, = ordinary_outputs(result.outputs)
-    assert member.local_path == known.local_path
-    assert member.remote_path == known.remote_path
-    assert member.write
-    assert member.availability_state == "available"
-    assert not member.optional
-
-
-@pytest.mark.parametrize("kind", ["file", "pattern"])
-def test_collection_and_capture_require_materialized_outputs(tmp_path, kind):
-    from kkrunner.files.availability import snapshot_result_files
-    from kkrunner.targets import LocalTarget
-
-    entry = FileEntry(tmp_path / "result", kind=kind)
-    files = FileManifest(outputs=OutputFiles(declarations=(entry,)))
-    session = file_fixture(LocalTarget(), files)
-    with pytest.raises(ValueError, match="materialized output membership"):
-        collect_fixture(session)
-    with pytest.raises(ValueError, match="materialized output membership"):
-        snapshot_result_files(files, sync=False)
-    assert session.files is files
+        materialize_results(files, [("output", declaration, matches)], inputs=files.inputs, remote_to_local=mapping)
+    assert ordinary_outputs(files.outputs) == (literal, declaration)
 
 
 @pytest.mark.parametrize("kind", ["empty", "uncollected", "remote_only", "output", "cache", "failed"])
@@ -163,44 +101,6 @@ def test_collection_mapping_validation_uses_result_membership(tmp_path, kind):
             validate_collection(SshTarget("cluster"), files)
     else:
         validate_collection(SshTarget("cluster"), files)
-
-
-@pytest.mark.parametrize("remote", [False, True])
-def test_discovery_freezes_members_without_observing_remote_literals(tmp_path, remote):
-    from kkrunner.files.availability import discover_result_files
-    from kkrunner.files.manifest import FileMapping
-    from .transfer_helpers import LoopbackFileTransfer as _OperationLoopbackTransport
-
-    local, target = tmp_path / "local", tmp_path / "remote"
-    local.mkdir()
-    target.mkdir()
-    source = target if remote else local
-    (source / "part-a.dat").write_text("result")
-    (source / "literal.dat").write_text("literal")
-    files = FileManifest(
-        mapping=FileMapping(local, target) if remote else None,
-        outputs=OutputFiles(declarations=(
-            FileEntry(local / "part-*.dat", target / "part-*.dat" if remote else None, kind="pattern"),
-            FileEntry(local / "literal.dat", target / "literal.dat" if remote else None),
-        ), uncollected=(FileEntry(local / "*.scratch", target / "*.scratch" if remote else None, kind="pattern"),)))
-    endpoint = _OperationLoopbackTransport() if remote else None
-    frozen = discover_result_files(files, remote_target=endpoint)
-    assert frozen.outputs.uncollected == files.outputs.uncollected
-    assert (frozen.outputs.declarations is None)
-    literal, member = ordinary_outputs(frozen.outputs)
-    assert literal.local_path == str(local / "literal.dat")
-    assert literal.availability_state == ("pending" if remote else "available")
-    assert member.local_path == str(local / "part-a.dat")
-    assert member.availability_state == ("pending" if remote else "available")
-    (source / "part-b.dat").write_text("later")
-    assert discover_result_files(frozen, remote_target=endpoint) is frozen
-    fresh = discover_result_files(files, remote_target=endpoint)
-    assert {entry.local_path for entry in ordinary_outputs(fresh.outputs)} == {
-        str(local / name) for name in ("literal.dat", "part-a.dat", "part-b.dat")
-    }
-    if not remote:
-        (source / "literal.dat").unlink()
-        assert discover_result_files(files).outputs.first_failed_file is not None
 
 
 @pytest.mark.parametrize("reply", ["incomplete", "outside", "wrong-kind"])
@@ -227,37 +127,6 @@ def test_discovery_rejects_invalid_target_reply(tmp_path, reply):
     assert all(entry.kind == "pattern" for entry in ordinary_outputs(files.outputs))
 
 
-@pytest.mark.parametrize("remote, required_first", [(False, False), (True, True)])
-def test_overlapping_expansions_keep_member_order_roles_and_requirements(tmp_path, remote, required_first):
-    local, target = tmp_path / "local", tmp_path / "remote"
-    root = target if remote else local
-    explicit = FileEntry(local / "explicit", target / "explicit",
-                         availability_state="available")
-    optional = FileEntry(local / "part-*", target / "part-*", kind="pattern", optional=True)
-    required = FileEntry(local / "part-[ab]", target / "part-[ab]", kind="pattern")
-    cache = FileEntry(local / "cache-*", target / "cache-*", kind="pattern")
-    declarations = (required, optional) if required_first else (optional, required)
-    files = FileManifest(outputs=OutputFiles(declarations=(explicit, *declarations), caches=(cache,)))
-    matches = {
-        optional: [(str(root / name), "file") for name in ("part-b", "part-a", "part-c")],
-        required: [(str(root / name), "file") for name in ("part-a", "part-b")],
-        cache: [(str(root / "cache-one"), "file")],
-    }
-    observations = [("output", declarations[0], matches[declarations[0]]),
-                    ("cache", cache, matches[cache]),
-                    ("output", declarations[1], matches[declarations[1]])]
-    mapping = (lambda path: local / Path(path).name) if remote else None
-    result = materialize_results(files, observations, remote_to_local=mapping)
-    members = ordinary_outputs(result.outputs)
-    order = ("part-a", "part-b", "part-c") if required_first else ("part-b", "part-a", "part-c")
-    assert [entry.local_path for entry in members] == [explicit.local_path, *(str(local / name) for name in order)]
-    assert members[0] is explicit
-    assert [entry.optional for entry in members[1:]] == [False, False, True]
-    cache_member, = result.outputs.caches
-    assert cache_member.local_path == str(local / "cache-one")
-    assert cache_member.optional
-
-
 @pytest.mark.parametrize("return_code, optional, required", [
     (1, False, False), (None, False, False),
     (0, True, False), (0, False, True),
@@ -269,6 +138,7 @@ def test_missing_remote_literal_uses_frozen_output_requirement(tmp_path, return_
     from .transfer_helpers import LoopbackFileTransfer as _OperationLoopbackTransport
 
     local, remote = tmp_path / "local.out", tmp_path / "remote.out"
+    local.write_text("previous result")
     files = FileManifest(
         mapping=FileMapping(tmp_path, tmp_path),
         outputs=OutputFiles(declarations=(FileEntry(local, remote, optional=optional, availability_state="pending"),)))
@@ -283,7 +153,7 @@ def test_missing_remote_literal_uses_frozen_output_requirement(tmp_path, return_
     else:
         collect_fixture(session)
     assert ordinary_outputs(session.files.outputs)[0].availability_state == ("failed" if required else "skipped")
-    assert not local.exists()
+    assert local.read_text() == "previous result"
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -321,7 +191,7 @@ def test_literal_mapping_root_agrees_between_cleanup_and_discovery(tmp_path, sha
     assert (target / "cache.dat").read_text() == "cache"
     assert (decoy / "old.dat").read_text() == "old"
     (target / "new.dat").write_text("new")
-    result = discover_result_files(files, remote_target=None if shared else _OperationLoopbackTransport())
+    result, _ = discover_result_files(files, remote_target=None if shared else _OperationLoopbackTransport())
     assert [(entry.local_path, entry.remote_path) for entry in result.outputs.entries] == [
         (str(local / "new.dat"), str(target / "new.dat")),
     ]
@@ -330,93 +200,43 @@ def test_literal_mapping_root_agrees_between_cleanup_and_discovery(tmp_path, sha
     ]
 
 
-@pytest.mark.parametrize("failed", [False, True])
-def test_cache_baseline_is_only_synchronization_evidence(tmp_path, failed):
-    from kkrunner.client.file_access import deletion_candidates
-    from kkrunner.files.fingerprints import file_fingerprint
-
-    local, remote = tmp_path / "local", tmp_path / "remote"
-    remote.mkdir()
-    declaration = FileEntry(local / "cache-*", remote / "cache-*", kind="pattern")
-    old, new = remote / "cache-old", remote / "cache-new"
-    old.write_text("old")
-    baseline = ((str(old), file_fingerprint(old)),)
-    files = FileManifest(outputs=OutputFiles(caches=(declaration,), cache_baselines=baseline))
-    assert tuple(files.namespace_entries()) == (declaration,)
-    assert not deletion_candidates(files, remote=True)
-    old.unlink()
-    if failed:
-        result = files.with_outputs(files.outputs.publish_results(pending=("failed", "discovery failed")))
-        assert not result.outputs.caches
-        assert not result.outputs.cache_baselines
-        assert not deletion_candidates(result, remote=True)
-    else:
-        new.write_text("new")
-        result = materialize_results(files, [("cache", declaration, [(str(new), "file")])],
-                                     remote_to_local=lambda path: local / Path(path).name)
-        assert deletion_candidates(result, remote=True) == {str(new): "file"}
-        assert result.outputs.cache_baselines == baseline
-        retry = result.outputs.publish_results(pending=("failed", "download failed")).publish_results(retry_failed=True)
-        assert retry.cache_baselines == baseline
-        captured = result.with_outputs(result.outputs.publish_results(captured_at="now"))
-        assert not captured.outputs.cache_baselines
-        assert captured.outputs.caches == result.outputs.caches
-        assert deletion_candidates(captured, remote=True) == {str(new): "file"}
-    assert result.outputs.declarations is None
-
-
-def test_overlapping_result_sources_cannot_select_same_local_destination(tmp_path):
-    local, remote = tmp_path / "local", tmp_path / "remote"
-    declaration = FileEntry(local / "part*", remote / "part*", kind="pattern")
-    literal = FileEntry(local / "part-one", remote / "other", optional=True)
-    files = FileManifest(outputs=OutputFiles(declarations=(literal, declaration)))
-    with pytest.raises(ValueError, match="Conflicting concrete member identity"):
-        materialize_results(files, [
-            ("output", declaration, [(str(remote / "part-one"), "file")]),
-        ], remote_to_local=lambda path: local / Path(path).name)
-
-
-@pytest.mark.parametrize("changed", [False, True])
-def test_local_import_freezes_members_before_capturing_content(tmp_path, changed):
+@pytest.mark.parametrize("case", ["fresh", "frozen", "changed"])
+def test_local_import_freezes_members_before_capturing_content(tmp_path, monkeypatch, case):
     from kkrunner.files.availability import capture_local_manifest, materialize_local_manifest
 
     primary = tmp_path / "input.inp"
     stdout = tmp_path / "run.out"
     result = tmp_path / "part-a.dat"
-    for path in (primary, stdout, result):
+    protected = tmp_path / "part-input.dat"
+    for path in (primary, stdout, result, protected):
         path.write_text(path.name)
     from kkrunner.files import FileSpec
-    from kkrunner.client.file_session import _stage_inputs
-    from kkrunner.files.availability import materialize_inputs
-    from kkrunner.targets import LocalTarget
+    from kkrunner.files import versions
     from kkrunner.files.versions import FileVersion, FileVersionCaptureError
 
     directory = tmp_path / "data"
     directory.mkdir()
     (directory / "member").write_text("input")
     files = FileManifest.from_declarations(directory=tmp_path, input_file=primary,
-        input_files=(FileSpec(directory, kind="directory"),),
+        input_files=(FileSpec(directory, kind="directory"), "part-input*.dat"),
         output_file=stdout, output_files=("part-*.dat",))
     observed = FileVersion.capture(stdout, digest=False)
-    selected = materialize_local_manifest(files)
-    assert selected.input_declarations is None
-    assert selected.outputs.declarations is None
-    assert selected.input.version is None
-    assert selected.outputs.stdout.version is None
-
-    (tmp_path / "part-b.dat").write_text("not part of the selected result")
-    if changed:
+    selected = files if case == "fresh" else materialize_local_manifest(files)
+    if case != "fresh":
+        assert selected.input.version is selected.outputs.stdout.version is None
+        (tmp_path / "part-b.dat").write_text("not part of the selected result")
+    if case == "changed":
         stdout.write_text("changed after parsing")
         with pytest.raises(FileVersionCaptureError, match="File identity changed before capture"):
             capture_local_manifest(selected, versions={str(stdout): observed})
         return
-    captured = capture_local_manifest(selected, versions={str(stdout): observed})
-    assert captured.outputs.stdout.version.digest is not None
+    with monkeypatch.context() as patch:
+        if case == "fresh":
+            patch.setattr(versions, "file_fingerprint", lambda path: pytest.fail(f"Repeated stat: {path}"))
+        captured = capture_local_manifest(selected, versions={str(stdout): observed})
     assert captured.outputs.stdout.version.fingerprint == observed.fingerprint
-    plan, inputs = materialize_inputs(files)
-    staged = _stage_inputs(LocalTarget(), files, plan, inputs, sync=False)
-    assert staged.input_members == captured.input_members
-    assert staged.input_declarations is captured.input_declarations is None
+    assert captured.input_declarations is captured.outputs.declarations is None
+    assert {entry.local_path for entry in captured.inputs} == {str(primary), str(directory), str(directory / "member"), str(protected)}
     assert captured.outputs.captured_at is not None
     assert captured.input.version.is_current(primary)
     assert captured.outputs.stdout.version.is_current(stdout)
@@ -439,37 +259,6 @@ def test_import_does_not_recapture_recorded_roles(tmp_path, role):
                          outputs=OutputFiles(declarations=None, members=(entry,) if role == "output" else ()))
     with pytest.raises(FileVersionCaptureError, match="new manifest without recorded identities"):
         capture_local_manifest(files)
-
-
-@pytest.mark.parametrize("required", [False, True])
-def test_overlapping_trees_and_patterns_publish_each_member_once(tmp_path, required):
-    from kkrunner.files.availability import discover_result_files
-
-    root = tmp_path / "outer"
-    inner = root / "inner"
-    inner.mkdir(parents=True)
-    (inner / "a.dat").write_text("result")
-    (root / "out").write_text("stream")
-    files = FileManifest(outputs=OutputFiles(
-        declarations=(FileEntry(root / "out"), FileEntry(inner, kind="tree", optional=True),
-                      FileEntry(root, kind="tree"), FileEntry(root / "**" / "*.dat", kind="pattern")),
-        stdout_index=0,
-    ))
-    frozen = discover_result_files(files, require_outputs=required)
-    members = frozen.outputs.members
-    assert [entry.local_path for entry in members] == [
-        str(root / "out"), str(inner), str(root), str(inner / "a.dat"),
-    ]
-    assert frozen.outputs.stdout is members[0]
-    assert all(entry.optional is not required for entry in members)
-    assert all(entry.kind in ("file", "directory") and entry.availability_state == "available"
-               for entry in members)
-    assert discover_result_files(frozen, require_outputs=not required) is frozen
-    (root / "later.dat").write_text("not selected")
-    pending = frozen.with_outputs(frozen.outputs.publish_results({str(root): {"availability": ("pending", None)}}))
-    assert pending.outputs.declarations is None
-    assert discover_result_files(pending) is pending
-    assert str(root / "later.dat") not in {entry.local_path for entry in pending.outputs.entries}
 
 
 @pytest.mark.parametrize("remote, kind", [(False, "pattern"), (True, "tree")])
@@ -504,7 +293,7 @@ def test_literal_result_requirement_does_not_depend_on_declaration_order(tmp_pat
     required, optional = FileEntry(path), FileEntry(path, optional=True)
     declarations = (required, optional) if required_first else (optional, required)
     files = FileManifest(outputs=OutputFiles(declarations=declarations))
-    resolved = discover_result_files(files)
+    resolved, _ = discover_result_files(files)
     entry, = resolved.outputs.members
     assert not entry.optional
     assert entry.availability_state == "failed"

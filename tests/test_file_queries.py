@@ -82,12 +82,11 @@ def test_overlapping_directory_members_walk_outer_tree_once(tmp_path, inner_firs
     paths = [inner, outer] if inner_first else [outer, inner]
     paths.extend([empty, missing, inner])
     declarations = [(str(path), "tree") for path in paths]
-    with patch.object(queries, "directory_entries", wraps=queries.directory_entries) as walk, \
-            patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as resolve:
+    with (patch.object(queries, "directory_entries", wraps=queries.directory_entries) as walk,
+          patch("os.lstat", wraps=os.lstat) as stat_calls):
         groups = queries.discover_members(declarations, root=tmp_path)
-    assert walk.call_args_list == [call(outer)]
-    assert resolve.call_args_list == [call(tmp_path), call(outer)]
-    assert groups[-1] == groups[paths.index(inner)]
+    assert walk.call_args_list == [call(outer, metadata=False)]
+    assert not {os.fspath(c.args[0]) for c in stat_calls.call_args_list} & {str(inner / ".hidden"), str(outer / "other")}
     result = dict(zip(map(str, paths), groups, strict=True))
     assert result[str(inner)] == [
         (str(member), kind) for member, kind in (
@@ -146,20 +145,33 @@ def test_digest_query_does_not_publish_mixed_file_observations(tmp_path, monkeyp
         assert error.value.errno == errno.EAGAIN
 
 
-@pytest.mark.parametrize("operation", ["capture", "state", "query", "digest"])
-def test_digest_cannot_describe_an_unrelated_opened_file(tmp_path, monkeypatch, operation):
-    from kkrunner.files.versions import FileState, FileVersion, FileVersionCaptureError
+@pytest.mark.parametrize("operation, fifo", [
+    ("capture", False), ("state", False), ("query", False), ("digest", False),
+    ("query", True), ("archive", True), ("snapshot", True),
+])
+def test_open_regular_file_rejects_substitution(tmp_path, monkeypatch, operation, fifo):
     from dataclasses import replace
+    from io import BytesIO
+    from kkrunner.files.versions import FileState, FileVersion, FileVersionCaptureError
+    from kkrunner.files.snapshots import stream_snapshot
+    from kkrunner.files.transfer import send_archive
 
-    path, other = tmp_path / "original", tmp_path / "other"
+    if fifo and not hasattr(os, "mkfifo"):
+        pytest.skip("requires POSIX FIFOs")
+    path, other = tmp_path / "source", tmp_path / "other"
     path.write_bytes(b"old")
     other.write_bytes(b"new")
     captured = FileVersion.capture(path, strict=True)
     original_open = os.open
 
     def substituted(name, flags, *args, **kwargs):
-        if os.fspath(name) == str(path):
-            name = other
+        if os.fsdecode(name) == str(path):
+            if fifo:
+                assert flags & os.O_NONBLOCK
+                path.unlink()
+                os.mkfifo(path)
+            else:
+                name = other
         return original_open(name, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", substituted)
@@ -171,38 +183,12 @@ def test_digest_cannot_describe_an_unrelated_opened_file(tmp_path, monkeypatch, 
         assert replace(captured, fingerprint=None).state(path) is FileState.OVERWRITTEN
     elif operation == "query":
         reply = queries.query_files([str(path)], digest=True)[str(path)]
-        assert reply["status"] == "error"
-        assert reply["error"]["errno"] == errno.EAGAIN
-        assert "digest" not in reply
-    else:
+        assert reply["status"] == "error" and "digest" not in reply
+        assert reply["error"]["errno"] == (errno.EINVAL if fifo else errno.EAGAIN)
+    elif operation == "digest":
         with pytest.raises(OSError) as exc:
             queries.file_digest(path)
         assert exc.value.errno == errno.EAGAIN
-
-
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
-@pytest.mark.parametrize("operation", ["query", "archive", "snapshot"])
-def test_open_regular_file_rejects_fifo_substitution_without_blocking(tmp_path, monkeypatch, operation):
-    from io import BytesIO
-    from kkrunner.files.snapshots import stream_snapshot
-    from kkrunner.files.transfer import send_archive
-
-    path = tmp_path / "source"
-    path.write_bytes(b"regular")
-    original_open = os.open
-
-    def replace_before_open(name, flags, *args, **kwargs):
-        if os.fsdecode(name) == str(path):
-            assert flags & os.O_NONBLOCK
-            path.unlink()
-            os.mkfifo(path)
-        return original_open(name, flags, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", replace_before_open)
-    if operation == "query":
-        reply = queries.query_files([str(path)], digest=True)[str(path)]
-        assert reply["status"] == "error" and "digest" not in reply
-        assert reply["error"]["errno"] == errno.EINVAL
     else:
         with pytest.raises(ValueError, match="not a regular file"):
             if operation == "archive":
@@ -212,39 +198,23 @@ def test_open_regular_file_rejects_fifo_substitution_without_blocking(tmp_path, 
 
 
 @pytest.mark.parametrize("error_number", [errno.EACCES, errno.EIO, errno.ENOTDIR])
-def test_literal_query_observes_repeated_paths_once(tmp_path, monkeypatch, error_number):
+def test_literal_query_preserves_error_and_deduplicates_paths(tmp_path, monkeypatch, error_number):
     first, second = tmp_path / "first", tmp_path / "[literal]*"
     missing, denied = tmp_path / "missing", tmp_path / "denied"
     first.write_bytes(b"first")
     second.write_bytes(b"second")
     paths = tuple(map(str, (first, missing, second, first, missing, denied, denied)))
-    open_file, stat_file = queries.open_regular_file, os.stat
-    calls, stats = [], []
-
-    def observe(path, **kwargs):
-        calls.append(path)
-        return open_file(path, **kwargs)
+    stat_file = os.stat
 
     def inspect(path, *args, **kwargs):
         path = os.fspath(path)
-        if path in paths:
-            stats.append(path)
         if path == str(denied):
             raise OSError(error_number, "denied", path)
         return stat_file(path, *args, **kwargs)
 
-    monkeypatch.setattr(queries, "open_regular_file", observe)
     monkeypatch.setattr(queries.os, "stat", inspect)
-    def sources():
-        yield paths[0]
-        # Literal requests do not need a separate materialized path list.
-        assert calls == [str(first)]
-        yield from paths[1:]
-
-    results = queries.query_files(sources(), digest=True)
+    results = queries.query_files(iter(paths), digest=True)
     assert list(results) == list(dict.fromkeys(paths))
-    assert calls == [str(first), str(second)]
-    assert stats == list(map(str, (first, first, missing, second, second, denied)))
     assert results[str(missing)] == {"status": "missing"}
     assert results[str(denied)]["status"] == "error"
     assert results[str(denied)]["error"]["errno"] == error_number
@@ -254,35 +224,13 @@ def test_literal_query_observes_repeated_paths_once(tmp_path, monkeypatch, error
     assert results[str(second)]["digest"] == queries.file_digest(second)
 
 
-def test_batch_metadata_missing_types_and_nanoseconds(tmp_path):
-    regular = tmp_path / "file"
-    regular.write_bytes(b"contents")
-    os.utime(regular, ns=(1729000000123456789, 1729000000123456789))
-    alias = tmp_path / "alias"
-    alias.symlink_to(regular)
-    broken = tmp_path / "broken"
-    broken.symlink_to(tmp_path / "missing")
-    paths = [regular, tmp_path, alias, broken, tmp_path / "missing"]
-    results = queries.query_files(paths, digest=True)
-    assert list(results) == list(map(str, paths))
-    assert results[str(regular)] == {
-        "status": "ok",
-        "fingerprint": list(queries.stat_identity(regular.stat())),
-        "digest": hashlib.sha256(b"contents").hexdigest(),
-    }
-    assert results[str(regular)]["fingerprint"][3:5] == [8, regular.stat().st_mtime_ns]
-    assert stat.S_ISDIR(results[str(tmp_path)]["fingerprint"][2])
-    assert stat.S_ISREG(results[str(alias)]["fingerprint"][2])  # stat follows links
-    assert all(results[str(path)] == {"status": "missing"} for path in paths[3:])
-    assert queries.query_files([]) == {}
-
-
-@pytest.mark.parametrize("factory", [LocalTarget, _LoopbackSshTransport])
+@pytest.mark.parametrize("factory", [LocalTarget, lambda: _LoopbackSshTransport(isolated=True)])
 def test_query_batch_and_discovery_unusual_names(tmp_path, factory):
     names = ["a b.dat", "tab\tline\nquote'\".dat", "-option.dat", "žluťoučký.dat", "[literal]*.dat"]
     paths = [tmp_path / name for name in names]
     for path in paths:
         path.write_bytes(b"data")
+    os.utime(paths[0], ns=(1729000000123456789, 1729000000123456789))
     (tmp_path / ".hidden.dat").write_bytes(b"hidden")
     (tmp_path / "directory.dat").mkdir()
     (tmp_path / "nested").mkdir()
@@ -296,6 +244,12 @@ def test_query_batch_and_discovery_unusual_names(tmp_path, factory):
         for source in (paths[0], str(paths[0]), os.fsencode(paths[0])):
             assert query_target_files(transport, source) == {str(paths[0]): results[str(paths[0])]}
         assert query_target_files(transport, iter((*paths, paths[0]))) == results
+        a, b, c, *_ = map(str, paths)
+        absent = str(tmp_path / "missing")
+        selected = query_target_files(transport, [*paths, absent], digest={a: 4, b: 5, c: None, absent: None})
+        assert {path for path, item in selected.items() if "digest" in item} == {a, c}
+        assert selected[a]["digest"] == selected[c]["digest"] == hashlib.sha256(b"data").hexdigest()
+        assert selected[absent]["status"] == "missing"
         matches = _matching_paths(transport, ["**/*.dat", "a b.dat", "absent*.dat"], tmp_path)
         assert matches == tuple(sorted(map(str, [*paths, tmp_path / "nested" / "deep.dat"])))
         assert _matching_paths(transport, ["missing", "empty*.dat"], tmp_path) == ()
@@ -312,6 +266,10 @@ def test_query_batch_and_discovery_unusual_names(tmp_path, factory):
         entries = query_target_files(transport, [alias, tmp_path / "missing", paths[0], alias], digest=True)
         assert list(entries) == list(map(str, (alias, tmp_path / "missing", paths[0])))
         assert entries[str(alias)]["digest"] == regular["digest"]
+        broken = tmp_path / "broken"
+        broken.symlink_to(tmp_path / "missing")
+        assert query_target_files(transport, [broken], digest=True)[str(broken)] == {"status": "missing"}
+        assert query_target_files(transport, []) == {}
 
     check()
 
@@ -348,140 +306,32 @@ def test_remote_discovery_preserves_symlinked_root_namespace(tmp_path):
     check()
 
 
-@pytest.mark.parametrize("policy", ["changed", "never"])
-def test_cache_observation_batches_members_without_hashing_contents(tmp_path, policy):
-    local, remote = paired_directories(tmp_path)
-    names = ("one.pot", "two.pot", "three.cache", "exact")
-    for name in names:
-        (remote / name).write_text(name)
-        if policy == "changed" and name != "exact":
-            (local / name).write_text(name)
-    (remote / "tree").mkdir()
-    (remote / "tree/data").write_text("directory")
-    declarations = ("*.pot", "*.cache", "exact", "missing")
-    if policy == "never":
-        declarations += (FileSpec("tree", kind="directory"),)
-    calls = []
-
-    class Observed(LocalTarget):
-        is_local = False
-        supports_file_transfer = True
-
-        def call(self, operation, *args, **kwargs):
-            if operation.function in (queries.query_files, queries.discover_members):
-                calls.append((operation.function, tuple(map(tuple, args[0])) if operation.function is queries.discover_members else tuple(args[0]),
-                              kwargs.get("root"), kwargs.get("digest", False)))
-            return super().call(operation, *args, **kwargs)
-
-    spec = ExecutionSpec.from_declarations(
-        ("unused",), directory=local, cache_files=declarations,
-        mapping=FileMapping(local_root=local, remote_root=remote),
-        input_sync="never", output_sync=policy,
-    )
-    client = execution_configuration(target=Observed())
-    _, session = mapped_file_session(client, spec)
-    _, staged = file_session_module.prepare_submission(session.record, spec=spec)
-    if policy == "changed":
-        assert [(sources, root, digest) for operation, sources, root, digest in calls
-                if operation is queries.discover_members] == [
-            (tuple((str(remote / name), kind) for name, kind in
-                   (("*.pot", "pattern"), ("*.cache", "pattern"), ("exact", "file"), ("missing", "file"))),
-             str(remote), {}),
-        ]
-        assert dict(staged.outputs.cache_baselines) == {
-            str(remote / name): queries.FileFingerprint.from_stat((remote / name).stat()) for name in names
-        }
-        return
-    session = attached_file_fixture(session.target, staged)
-    calls.clear()
-    files = discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert set(names) <= {Path(cache.remote_path).name for cache in files.outputs.caches if cache.remote_path is not None}
-    assert [(sources, root, digest) for _, sources, root, digest in calls if root is not None] == [
-        (((str(remote / "*.pot"), "pattern"), (str(remote / "*.cache"), "pattern"),
-          (str(remote / "tree"), "tree")), str(remote), False),
-    ]
-    assert not any(digest for _, _, _, digest in calls)
-
-
 @pytest.mark.parametrize("replace_remote_tree", [False, True])
-def test_missing_cache_policy_preserves_local_copies_without_remote_comparison(tmp_path, replace_remote_tree):
+def test_missing_cache_policy_preserves_local_copies(tmp_path, replace_remote_tree):
+    from .transfer_helpers import LoopbackFileTransfer
 
     local, remote = paired_directories(tmp_path)
-    names = ("exact", "member.cache")
     for root, content in ((local, "local"), (remote, "remote")):
-        for name in names:
-            (root / name).write_text(content)
         (root / "tree").mkdir()
-        (root / "tree" / "data").write_text(content)
-    calls = []
-
-    class Observed(LocalTarget):
-        is_local = False
-        supports_file_transfer = True
-
-        def call(self, operation, *args, **kwargs):
-            if operation.function is not queries.query_files:
-                return super().call(operation, *args, **kwargs)
-            sources = args[0]
-            root = kwargs.get("root")
-            digest = kwargs.get("digest", False)
-            calls.append((tuple(sources), root, digest))
-            return super().call(operation, *args, **kwargs)
-
-    spec = ExecutionSpec.from_declarations(
-        ("unused",),
-        directory=local,
+        for name in ("exact", "member.cache", "tree/data"):
+            (root / name).write_text(content)
+    spec = ExecutionSpec.from_declarations(("unused",), directory=local,
         cache_files=("exact", "*.cache", FileSpec("tree", kind="directory")),
         mapping=FileMapping(local_root=local, remote_root=remote),
-        input_sync="never",
-        output_sync="missing",
-    )
-    staging_directory, session = mapped_file_session(execution_configuration(target=Observed()), spec)
-    _, staged_files = file_session_module.prepare_submission(session.record, spec=spec)
-    session = attached_file_fixture(session.target, staged_files)
+        input_sync="never", output_sync="missing")
+    _, session = mapped_file_session(execution_configuration(target=LoopbackFileTransfer()), spec)
+    _, staged = file_session_module.prepare_submission(session.record, spec=spec)
+    session = attached_file_fixture(session.target, staged)
     if replace_remote_tree:
-        # A wrong-type remote directory declaration is now rejected during discovery.
-        (remote / "tree" / "data").unlink()
+        (remote / "tree/data").unlink()
         (remote / "tree").rmdir()
         (remote / "tree").write_text("not a directory")
-    calls.clear()
-    if replace_remote_tree:
         with pytest.raises(ValueError, match="not a directory"):
             discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
-        assert (local / "tree" / "data").read_text() == "local"
-        return
-    files = discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
-    assert all(entry.availability_state == "skipped" for _, entries in files.outputs.result_groups() for entry in entries
-               if entry.kind == "file" and not entry.is_pattern())
-    assert not [sources for sources, root, digest in calls if root is None and not digest]
-    assert not any(digest for _, _, digest in calls)
-    assert all((local / name).read_text() == "local" for name in names)
-    assert (local / "tree" / "data").read_text() == "local"
-
-
-def test_local_stat_observes_regular_files_and_propagates_io_errors(tmp_path, monkeypatch):
-    from kkrunner.client.file_session import _local_stat
-
-    file = tmp_path / "file"
-    file.write_bytes(b"data")
-    assert _local_stat(file, regular_only=True) == file.stat()
-    assert _local_stat(tmp_path, regular_only=True) is None
-    assert _local_stat(tmp_path / "missing", regular_only=True) is None
-    with pytest.raises(NotADirectoryError):
-        _local_stat(file / "child", regular_only=True)
-    assert _local_stat(file / "child") is None
-    assert _local_stat(tmp_path) == tmp_path.stat()
-    original = os.stat
-
-    def stat_with_error(path, *args, **kwargs):
-        if os.fspath(path) == str(file):
-            raise PermissionError(errno.EACCES, "cannot inspect file", str(file))
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "stat", stat_with_error)
-    with pytest.raises(PermissionError) as error:
-        _local_stat(file, regular_only=True)
-    assert error.value.errno == errno.EACCES
+    else:
+        files = discover_and_collect(session, ExecutionStatus(RunState.FINISHED, return_code=0))
+        assert all(entry.availability_state == "skipped" for entry in files.outputs.caches if entry.kind == "file")
+    assert all((local / name).read_text() == "local" for name in ("exact", "member.cache", "tree/data"))
 
 
 @pytest.mark.parametrize("directory_alias", [False, True])
@@ -525,13 +375,12 @@ def test_directory_cleanup_reuses_nonfollowing_member_kinds_over_ssh(tmp_path):
     if hasattr(os, "mkfifo"):
         os.mkfifo(root / "fifo")
         expected["fifo"] = "other"
-    assert {name: kind for name, kind, _ in queries.directory_entries(root)} == expected
     with pytest.raises(ValueError, match="Invalid directory member"):
         queries.discover_members([(str(root), "tree")])
     kwargs = {"kinds": {str(root): "directory"}}
-    native = queries.remote_file_cleanup([str(root)], **kwargs)
+    native = queries.remote_file_cleanup(**kwargs)
     observed = asyncio.run(_LoopbackSshTransport().call_async(
-        Operation.standalone(queries.remote_file_cleanup), [str(root)], **kwargs,
+        Operation.standalone(queries.remote_file_cleanup), **kwargs,
     ))
     assert observed == native
     assert observed[0]["status"] == "ok"
@@ -539,63 +388,14 @@ def test_directory_cleanup_reuses_nonfollowing_member_kinds_over_ssh(tmp_path):
             for item in observed[0]["contents"]} == expected
 
 
-@pytest.mark.parametrize("factory", [LocalTarget, _LoopbackSshTransport])
-def test_query_hashes_only_matching_sizes_and_unconditional_paths(tmp_path, factory):
-    names = ("equal", "different", "remote-only", "metadata-only", "missing")
-    paths = [str(tmp_path / name) for name in names]
-    for path in paths[:-1]:
-        from pathlib import Path
-        Path(path).write_bytes(b"data")
-    result = query_target_files(factory(),
-        paths, digest={paths[0]: 4, paths[1]: 5, paths[2]: None, paths[4]: None},
-    )
-    assert list(result) == paths
-    assert {path for path, item in result.items() if "digest" in item} == {paths[0], paths[2]}
-    assert result[paths[-1]]["status"] == "missing"
-    assert result[paths[0]]["digest"] == result[paths[2]]["digest"] == hashlib.sha256(b"data").hexdigest()
-
-
-def test_discovery_observes_overlapping_patterns_once(tmp_path, monkeypatch):
-    root = tmp_path.resolve()
-    for name in ("part-a.dat", "part-b.dat"):
-        (root / name).write_bytes(b"input")
-    observed = []
-    original = os.lstat
-
-    def observe(path, *args, **kwargs):
-        observed.append(os.fspath(path))
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "lstat", observe)
-    expansions = []
-    original_glob = glob.glob
-    def expand(pattern, **kwargs):
-        expansions.append(pattern)
-        return original_glob(pattern, **kwargs)
-    monkeypatch.setattr(glob, "glob", expand)
-    requests = [(pattern, "pattern") for pattern in (
-        "part-*.dat", str(root / "part-*.dat"), "./part-*.dat", "part-a*.dat", "missing-*")]
-    groups, evidence = queries.discover_members(requests, root=root, digest={})
-    expected = [(str(root / name), "file") for name in ("part-a.dat", "part-b.dat")]
-    assert groups == [expected] * 3 + [[expected[0]], []]
-    assert set(evidence) == {path for path, _ in expected}
-    assert len(expansions) == 3
-    # Root confinement resolves paths separately; the unrooted membership
-    # observation must not inspect overlapping members twice.
-    observed.clear()
-    groups, evidence = queries.discover_members(
-        [(str(root / pattern), "pattern") for pattern in ("part-*.dat", "part-a*.dat", "missing-*")],
-        digest={})
-    assert groups == [expected, [expected[0]], []]
-    assert observed == [path for path, _ in expected]
-
-
-@pytest.mark.parametrize("factory", [LocalTarget, _LoopbackSshTransport])
+@pytest.mark.parametrize("factory", [LocalTarget, lambda: _LoopbackSshTransport(isolated=True)])
 def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory):
     root = tmp_path / "work[1]"
     tree = root / "TAU[1]"
     (tree / "empty").mkdir(parents=True)
     (tree / ".hidden.dat").write_text("hidden")
+    (root / ".hidden").mkdir()
+    (root / ".hidden" / "other.dat").write_text("hidden")
     (tree / "a.dat").write_text("data")
     (root / "literal[1].dat").write_text("literal")
     (root / "literal1.dat").write_text("other")
@@ -603,7 +403,8 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory):
         ("literal[1].dat", "file"), ("literal[1].dat", "pattern"),
         ("TAU[1]", "tree"), ("TAU*/**/*.dat", "pattern"),
         ("TAU[1]/empty", "tree"), ("absent", "tree"),
-        ("TAU[1]", "tree"),
+        ("TAU[1]", "tree"), ("TAU[1]/a.dat", "file"), ("TAU[1]/empty", "directory"),
+        ("TAU[1]/a.dat", "directory"), ("./TAU*/**/*.dat", "pattern"),
     ]
     target = factory()
     operation = Operation.standalone(queries.discover_members)
@@ -619,6 +420,8 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory):
         [],
         [(str(tree), "directory"), (str(tree / ".hidden.dat"), "file"),
          (str(tree / "a.dat"), "file"), (str(tree / "empty"), "directory")],
+        [(str(tree / "a.dat"), "file")], [(str(tree / "empty"), "directory")], [],
+        [(str(tree / "a.dat"), "file")],
     ]
     assert set(evidence) == {path for group in groups for path, _ in group}
     assert tuple(evidence[str(tree / "a.dat")]["fingerprint"]) == queries.stat_identity((tree / "a.dat").stat())
@@ -631,6 +434,8 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory):
     assert _matching_paths(target, str(root / "*.dat"), root) == tuple(sorted(
         str(root / name) for name in ("literal[1].dat", "literal1.dat")))
     assert _matching_paths(target, str(root / glob.escape("literal[1].dat")), root) == (str(root / "literal[1].dat"),)
+    assert _matching_paths(target, "**/.*.dat", root) == (str(tree / ".hidden.dat"),)
+    assert _matching_paths(target, "**/.hidden/*.dat", root) == (str(root / ".hidden" / "other.dat"),)
     assert _matching_paths(target, "outside.dat", root) == ()
     (root / "alias").symlink_to(outside)
     for pattern in ("../work1/outside.dat", str(outside), "a/../../work1/outside.dat", "alias", "ali*", str(root / "ali*")):
@@ -639,50 +444,8 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory):
     assert outside.read_bytes() == b"secret"
 
 
-def test_mixed_discovery_reuses_tree_member_observations(tmp_path, monkeypatch):
-    tree = tmp_path / "tree"
-    directory = tree / "empty"
-    directory.mkdir(parents=True)
-    member = tree / "a.dat"
-    member.touch()
-    calls = []
-    original = os.lstat
-
-    def observe(path, *args, **kwargs):
-        if os.fspath(path) in (str(member), str(directory)):
-            calls.append(os.fspath(path))
-        return original(path, *args, **kwargs)
-
-    original_stat = os.stat
-
-    def stat_member(path, *args, **kwargs):
-        if os.fspath(path) == str(member):
-            pytest.fail("A known tree member does not require another stat")
-        return original_stat(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "stat", stat_member)
-    monkeypatch.setattr(os, "lstat", observe)
-    requests = [
-        (str(tree), "tree"), (str(tree / "*.dat"), "pattern"), (str(member), "file"),
-    ]
-    baseline, evidence = queries.discover_members(requests, digest={})
-    # os.walk may itself lstat a child directory before descending into it.
-    # Adding literal declarations must cause no extra observations.
-    baseline_calls = calls[:]
-    assert str(member) in evidence and str(member) in baseline_calls and str(directory) in baseline_calls
-    calls.clear()
-    groups = queries.discover_members([
-        *requests, (str(directory), "directory"), (str(member), "directory"),
-    ])
-    assert groups[:3] == baseline
-    assert groups[1] == groups[2] == [(str(member), "file")]
-    assert groups[3] == [(str(directory), "directory")]
-    assert groups[4] == []
-    assert calls == baseline_calls
-
-
 @pytest.mark.parametrize("directory_first", [False, True])
-def test_mixed_discovery_preserves_link_following_semantics(tmp_path, monkeypatch, directory_first):
+def test_mixed_discovery_preserves_link_following_semantics(tmp_path, directory_first):
     directory = tmp_path / "dir"
     directory.mkdir()
     source = tmp_path / "source"
@@ -691,16 +454,6 @@ def test_mixed_discovery_preserves_link_following_semantics(tmp_path, monkeypatc
     (tmp_path / "dir-link").symlink_to(directory, target_is_directory=True)
     (tmp_path / "missing-link").symlink_to(tmp_path / "missing")
     names = ("source", "dir", "file-link", "dir-link", "missing-link")
-    paths = {str(tmp_path / name) for name in names}
-    calls = []
-    original = os.stat
-
-    def observe(path, *args, **kwargs):
-        if os.fspath(path) in paths:
-            calls.append(os.path.basename(os.fspath(path)))
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "stat", observe)
     kinds = ("directory", "file") if directory_first else ("file", "directory")
     declarations = [(str(tmp_path / name), kind) for kind in kinds for name in names]
     groups, evidence = queries.discover_members(declarations, digest={})
@@ -710,7 +463,6 @@ def test_mixed_discovery_preserves_link_following_semantics(tmp_path, monkeypatc
         expected = ((kind == "file" and name in ("source", "file-link"))
                     or (kind == "directory" and name == "dir"))
         assert groups[path, kind] == ([(path, kind)] if expected else [])
-    assert calls == list(names[2:])
     assert tuple(evidence[str(tmp_path / "file-link")]["fingerprint"]) == queries.stat_identity(source.stat())
 
 

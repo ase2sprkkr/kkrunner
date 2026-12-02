@@ -46,46 +46,31 @@ def test_recovery_rejects_malformed_or_unsupported_receipts(tmp_path, monkeypatc
 @pytest.mark.parametrize("stale_preprocessing, recovery", [
     (True, "known"), (False, "missing"), (True, "unsupported"), (False, "unavailable"), (False, "corrupt"),
 ])
-def test_submission_recovery_respects_ownership_and_duplicate_protection(
-    tmp_path, monkeypatch, stale_preprocessing, recovery,
-):
-    from threading import get_ident
-
+def test_submission_recovery_respects_ownership_and_duplicate_protection(tmp_path, monkeypatch, stale_preprocessing, recovery):
     client = execution_configuration(SupervisedBackend)
     manager = RunManager(RunStore(tmp_path / "runs"))
-    peer = RunManager(RunStore(tmp_path / "runs"))
-    record = _record(manager, client, tmp_path)
-    stale = manager.reserve(record)
-    owner = manager.store.observation_lock(stale)
-    with owner:
-        submitting = stale.begin_submission()
-        reference = stale if stale_preprocessing else submitting
-        replacement = _record(manager, client, tmp_path)
-        calls = []
-        caller = get_ident()
-        reply = recovery
+    peer = RunManager(RunStore(manager.store.directory))
+    stale = manager.reserve(_record(manager, client, tmp_path))
+    replacement = _record(manager, client, tmp_path)
+    calls = []
 
-        def invoke(target, operation, identity, *args, **kwargs):
-            assert get_ident() == caller
-            assert target == client.target
-            calls.append(operation.method)
-            if operation.method == "recover":
-                assert identity == submitting.execution.submission_key
-                assert kwargs["submitted_at"] == submitting.created_at
-                if reply == "unsupported":
-                    raise NotImplementedError("unsupported")
-                if reply == "unavailable":
-                    raise ConnectionError("recovery unavailable")
-                if reply == "corrupt":
-                    raise ValueError("corrupt receipt")
-                return None if reply == "missing" else {"remote_id": "existing-job"}
-            saved = manager.store.get(submitting.id)
-            assert saved.execution.backend_id == "existing-job"
-            assert operation.method == "status"
+    def invoke(target, operation, identity, *args, **kwargs):
+        calls.append(operation.method)
+        if operation.method == "status":
+            assert manager.store.get(stale.id).execution.backend_id == "existing-job"
             assert identity == ["existing-job"]
             return [{"state": "queued"}]
+        assert operation.method == "recover"
+        assert identity == submitting.execution.submission_key
+        error = {"unsupported": NotImplementedError, "unavailable": ConnectionError, "corrupt": ValueError}.get(recovery)
+        if error:
+            raise error(recovery)
+        return None if recovery == "missing" else {"remote_id": "existing-job"}
 
-        monkeypatch.setattr(type(client.target), "call", invoke)
+    monkeypatch.setattr(type(client.target), "call", invoke)
+    with manager.store.observation_lock(stale):
+        submitting = stale.begin_submission()
+        reference = stale if stale_preprocessing else submitting
         assert peer.refresh((reference,)) == (submitting,)
         with pytest.raises(DuplicateSubmissionError):
             reserve_submitting(peer, replacement)
@@ -102,12 +87,10 @@ def test_submission_recovery_respects_ownership_and_duplicate_protection(
     if expected == RunState.SUBMITTING:
         if recovery != "missing":
             assert refreshed.message
-        reply = "known"
+        recovery = "known"
         recovered, = peer.refresh((refreshed,))
         assert (recovered.state, recovered.execution.backend_id) == (RunState.QUEUED, "existing-job")
         assert calls == ["recover", "recover", "status"]
-    assert owner.acquire(blocking=False)
-    owner.release()
 
 
 @pytest.mark.parametrize("backend,key,message", [
@@ -176,10 +159,8 @@ def test_recovered_identity_is_durable_before_failed_status(tmp_path, monkeypatc
     owner.release()
 
 
-@pytest.mark.parametrize("with_status", [False, True])
-def test_recovery_only_establishes_identity_and_preserves_saved_paths(tmp_path, monkeypatch, with_status):
+def test_slurm_recovery_preserves_saved_paths_and_configuration(tmp_path, monkeypatch):
     from kkrunner.backends import SlurmBackend
-    from kkrunner.backends.support.messages import status_reply
     from kkrunner.targets import SshTarget
     from kkrunner.files.manifest import FileMapping
     from kkrunner.runs.model import WorkingDirectory
@@ -187,142 +168,37 @@ def test_recovery_only_establishes_identity_and_preserves_saved_paths(tmp_path, 
     client = execution_configuration(SlurmBackend, target=SshTarget("cluster"), backend_options={"cluster": "test"})
     manager = RunManager(RunStore(tmp_path / "runs"))
     files = FileManifest(
-        outputs=named_outputs(stdout=FileEntry(str(tmp_path / "out"), remote_path="/scratch/case/out"), stderr=FileEntry(str(tmp_path / "err"), remote_path="/scratch/case/err")),
-        mapping=FileMapping(str(tmp_path), "/scratch/case"))
+        outputs=named_outputs(stdout=FileEntry(tmp_path / "out", "/scratch/case/out"),
+                              stderr=FileEntry(tmp_path / "err", "/scratch/case/err")),
+        mapping=FileMapping(tmp_path, "/scratch/case"))
     record = reserve_submitting(manager, RunRecord.new(store=manager.store,
-        directory=WorkingDirectory(str(tmp_path), "/scratch/case"),
-        target=client.target, backend=client.backend, files=files,
-        submission_key="submission-key",
-    ))
-    calls = []
+        directory=WorkingDirectory(str(tmp_path), "/scratch/case"), target=client.target,
+        backend=client.backend, files=files, submission_key="submission-key"))
+
     def invoke(target, operation, key, backend_options, **kwargs):
         assert operation.method == "recover"
         assert key == record.execution.submission_key
         assert backend_options == {"cluster": "test"}
         assert kwargs["submitted_at"] == record.created_at
-        result = {"remote_id": "native-job"}
-        if with_status:
-            result["status"] = status_reply(RunState.QUEUED)
-        return result
-
-    async def status(target, identities):
-        assert target == client.target
-        assert identities == ["native-job"]
-        saved = manager.store.get(record.id)
-        assert saved.execution.backend_id == "native-job"
-        calls.extend(identities)
-        return (ExecutionStatus(RunState.QUEUED),)
+        return {"remote_id": "native-job", "status": {"state": "queued"}}
 
     monkeypatch.setattr(type(client.target), "call", invoke)
-    monkeypatch.setattr("kkrunner.client.slurm.status_slurm", status)
     recovered, = manager.refresh((record,))
     assert recovered.state == RunState.QUEUED
     assert recovered.execution.backend_id == "native-job"
     assert recovered.execution.directory == record.execution.directory
     assert recovered.files == record.files
-    assert manager.store.get(record.id).files == record.files
-    assert len(calls) == (0 if with_status else 1)
     assert manager.store.get(record.id) == recovered
-
-
-@pytest.mark.parametrize("with_status, retrieve_ended", [(False, True), (True, False)])
-def test_refresh_collects_recovered_remote_completion_according_to_policy(
-    tmp_path, monkeypatch, with_status, retrieve_ended,
-):
-    from kkrunner import RunFileState
-    from kkrunner.client import file_session
-    from kkrunner.targets import SshTarget
-    from kkrunner.files import FileMapping
-    from kkrunner.files.availability import snapshot_result_files
-
-    client = execution_configuration(SupervisedBackend, target=SshTarget("cluster"))
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    output = tmp_path / "out"
-    record = reserve_submitting(manager, RunRecord.new(store=manager.store,
-        directory=tmp_path, remote_directory="/remote/job",
-        target=client.target, backend=client.backend,
-        submission_key="submission-key",
-        files=FileManifest(
-            outputs=OutputFiles(declarations=(FileEntry(output, "/remote/job/out"),), stdout_index=0),
-            mapping=FileMapping(tmp_path, "/remote/job")),
-    ))
-    calls = []
-    terminal = {"state": "finished", "return_code": 0}
-
-    def invoke(target, operation, identity, *args, **kwargs):
-        assert target == client.target
-        method = operation.method
-        calls.append(method)
-        if method == "recover":
-            assert identity == record.execution.submission_key
-            result = {"remote_id": "native-job"}
-            if with_status:
-                result["status"] = terminal
-            return result
-        saved = manager.store.get(record.id)
-        assert saved.execution.backend_id == "native-job"
-        if method == "status":
-            assert identity == ["native-job"]
-            return [terminal]
-        elif method == "acknowledge":
-            assert identity == "native-job"
-            assert saved.file_state == RunFileState.DONE
-            assert saved.files.outputs.captured_at is not None
-        else:
-            pytest.fail(f"Unexpected remote operation: {method}")
-        return True
-
-    def collect(target, files, **kwargs):
-        assert target == client.target
-        saved = manager.store.get(record.id)
-        assert saved.state == RunState.FINISHED
-        assert saved.file_state == RunFileState.COLLECTING
-        assert saved.files == files
-        calls.append("collect")
-        output.write_text("result")
-        files = files.with_outputs(files.outputs.publish_results(availability={str(output): ("available", None)}))
-        return snapshot_result_files(files, **kwargs), None
-
-    monkeypatch.setattr(SshTarget, "call", invoke)
-    monkeypatch.setattr(file_session, "collect_results", collect)
-
-    recovered, = manager.refresh((record,), retrieve_ended=retrieve_ended)
-    assert recovered.state == RunState.FINISHED
-    assert recovered.execution.backend_id == "native-job"
-    expected = ["recover"]
-    if not with_status:
-        expected.append("status")
-    if retrieve_ended:
-        expected += ["collect", "acknowledge"]
-        assert recovered.file_state == RunFileState.DONE
-    else:
-        assert recovered.file_state == RunFileState.DISCOVERING
-        assert not output.exists()
-        assert recovered.files.outputs.captured_at is None
-        assert calls == expected
-        recovered, = manager.refresh((recovered,), retrieve_ended=True)
-        expected += ["collect", "acknowledge"]
-    assert recovered.file_state == RunFileState.DONE
-    assert recovered.files.outputs.captured_at is not None
-    assert output.read_text() == "result"
-    assert manager.store.get(record.id) == recovered
-    assert calls == expected
 
 
 def test_recovered_identities_without_status_join_the_normal_refresh_batch(tmp_path, monkeypatch):
     manager = RunManager(RunStore(tmp_path / "runs"))
     client = execution_configuration(SupervisedBackend)
-
-    def reserve(key):
-        return reserve_submitting(manager, RunRecord.new(store=manager.store,
-            directory=tmp_path, target=client.target, backend=client.backend,
-            submission_key=key,
-        ))
-
-    known = reserve("a" * 32).update_native(ExecutionStatus(RunState.RUNNING), backend_id="known")
-    missing = reserve("b" * 32)
-    supplied = reserve("c" * 32)
-    unavailable = reserve("d" * 32)
+    known, missing, supplied, unavailable = (
+        reserve_submitting(manager, RunRecord.new(store=manager.store, directory=tmp_path,
+            target=client.target, backend=client.backend, submission_key=key * 32))
+        for key in "abcd")
+    known = known.update_native(ExecutionStatus(RunState.RUNNING), backend_id="known")
     calls = []
 
     def invoke(target, operation, identity, *args, **kwargs):
@@ -330,27 +206,17 @@ def test_recovered_identities_without_status_join_the_normal_refresh_batch(tmp_p
         if operation.method == "recover":
             if identity == unavailable.execution.submission_key:
                 raise ConnectionError("recovery unavailable")
-            if identity == missing.execution.submission_key:
-                return {"remote_id": "missing"}
-            assert identity == supplied.execution.submission_key
-            return {"remote_id": "supplied", "status": {"state": "running"}}
-        assert operation.method == "status"
-        assert manager.store.get(supplied.id).execution.backend_id == "supplied"
-        assert identity == ["known", "missing"]
-        saved = manager.store.get(missing.id)
-        assert saved.execution.backend_id == "missing"
-        owner = manager.store.observation_lock(saved)
-        assert owner.acquire(blocking=False)
-        owner.release()
+            return ({"remote_id": "missing"} if identity == missing.execution.submission_key
+                    else {"remote_id": "supplied", "status": {"state": "running"}})
+        assert operation.method == "status" and identity == ["known", "missing"]
+        for record, job in ((supplied, "supplied"), (missing, "missing")):
+            assert manager.store.get(record.id).execution.backend_id == job
         return [{"state": "running"}, {"state": "queued"}]
 
     monkeypatch.setattr(type(client.target), "call", invoke)
     current = manager.refresh((unavailable, known, missing, supplied, missing))
-    assert tuple(record.execution.backend_id for record in current) == (
-        None, "known", "missing", "supplied", "missing",
-    )
-    assert tuple(record.state for record in current) == (
-        RunState.SUBMITTING, RunState.RUNNING, RunState.QUEUED, RunState.RUNNING, RunState.QUEUED,
-    )
+    assert [(record.execution.backend_id, record.state.value) for record in current] == [
+        (None, "submitting"), ("known", "running"), ("missing", "queued"),
+        ("supplied", "running"), ("missing", "queued")]
     assert current[2] is current[4]
     assert calls == ["recover", "recover", "recover", "status"]

@@ -144,7 +144,7 @@ class FileMapping:
 
 @dataclass(frozen=True)
 class OutputFiles:
-    """Typed output roles and cache membership, frozen by terminal discovery."""
+    """Disjoint output and cache names, frozen to unique members by discovery."""
 
     # Exactly one phase owns the collectable names. None means consumed;
     # an empty declaration tuple still requires a discovery checkpoint.
@@ -239,39 +239,36 @@ class OutputFiles:
         settling = pending is not None and self.declarations is not None
         diagnostics = []
 
-        def mapped(entry, role):
-            if entry.local_path is not None:
-                facts = {} if entry.kind in ("pattern", "tree") else updates.get(entry.local_path, {})
-                state, message = entry.availability_state, entry.availability_message
-                if retry_failed and state == "failed":
-                    state, message = "pending", None
-                state, message = facts.get("availability", (state, message))
-                version = entry.version
-                if role == "output" and entry.kind == "file":
-                    if "version" in facts:
-                        version = facts["version"]
-                        if version is not None:
-                            unmatched.discard(entry.local_path)
-                    elif captured_at is not None:
-                        version = None
-                if pending is not None and state == "pending":
-                    state, message = pending
-                if (state, message) != (entry.availability_state, entry.availability_message) or version is not entry.version:
-                    entry = replace(entry, availability_state=state, availability_message=message, version=version)
-            if settling and entry.kind in ("pattern", "tree"):
-                if entry.availability_state == "failed":
-                    diagnostics.append(entry)
-                return None
-            return entry
-
         def mapped_collection(entries, role):
             transformed = []
             changed = False
-            for entry in entries:
-                member = mapped(entry, role)
-                changed |= member is not entry
-                if member is not None:
-                    transformed.append(member)
+            for original in entries:
+                entry = original
+                if entry.local_path is not None:
+                    facts = {} if entry.kind in ("pattern", "tree") else updates.get(entry.local_path, {})
+                    state, message = entry.availability_state, entry.availability_message
+                    if retry_failed and state == "failed":
+                        state, message = "pending", None
+                    state, message = facts.get("availability", (state, message))
+                    version = entry.version
+                    if role == "output" and entry.kind == "file":
+                        if "version" in facts:
+                            version = facts["version"]
+                            if version is not None:
+                                unmatched.discard(entry.local_path)
+                        elif captured_at is not None:
+                            version = None
+                    if pending is not None and state == "pending":
+                        state, message = pending
+                    if (state, message) != (entry.availability_state, entry.availability_message) or version is not entry.version:
+                        entry = replace(entry, availability_state=state, availability_message=message, version=version)
+                if settling and entry.kind in ("pattern", "tree"):
+                    if entry.availability_state == "failed":
+                        diagnostics.append(entry)
+                    entry = None
+                changed |= entry is not original
+                if entry is not None:
+                    transformed.append(entry)
             return tuple(transformed) if changed else entries
 
         entries = mapped_collection(self.entries, "output")
@@ -506,6 +503,10 @@ class FileManifest:
                     raise ValueError("File collection requires concrete result members")
             elif result.members or result.captured_at is not None:
                 raise ValueError("Final capture requires materialized outputs")
+            names = [(entry.local_path if entry.local_path is not None else (None, entry.remote_path),
+                      entry.is_pattern()) for entry in chain(result.entries, result.caches)]
+            if len(names) != len(set(names)):
+                raise ValueError("Duplicate recorded result member")
             indices = tuple(index for index in (result.stdout_index, result.stderr_index)
                             if index is not None)
             if (any(type(index) is not int for index in indices)
@@ -558,11 +559,11 @@ class FileManifest:
     def versioned_entries(self, *, original_input=False):
         """Yield recorded versions in selection order, without observing files.
 
-        The last output receipt supersedes earlier receipts and original inputs.
+        Output receipts supersede original inputs.
         Original-input reads deliberately exclude all output receipts.
         """
         entries = self.input_members if original_input else chain(
-            reversed(self.outputs.entries), self.input_members,
+            self.outputs.entries, self.input_members,
         )
         return (entry for entry in entries if entry.version is not None)
 

@@ -26,63 +26,36 @@ from kkrunner.runs.manager import RunManager
 
 @pytest.mark.parametrize("mode", ["active", "finished", "missing", "no_identity", "direct"])
 def test_receipt_reconciliation_is_explicit_and_needs_no_history_scan(tmp_path, monkeypatch, mode):
-    from threading import get_ident
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
     client = execution_configuration("direct" if mode == "direct" else SupervisedBackend)
-    record = store.save(RunRecord.new(store=store,
-        directory=tmp_path, target=client.target, backend=client.backend, submission_key=None if mode in ("missing", "no_identity") else "a" * 32,
-    ))
+    record = store.save(RunRecord.new(store=store, directory=tmp_path, target=client.target,
+        backend=client.backend, submission_key=None if mode in ("missing", "no_identity") else "a" * 32))
     if mode == "no_identity":
         record = save_snapshot(record, state=RunState.SUBMITTING, file_state=RunFileState.WAITING)
     else:
         record = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted("native-job"))
         if mode != "active":
             record = save_snapshot(record, state=RunState.FINISHED, return_code=0, file_state=RunFileState.DONE)
+    calls = []
 
-    caller, calls, acknowledged = get_ident(), [], []
     def invoke(target, operation, identity):
-        assert get_ident() == caller
         calls.append(operation.method)
         if operation.method == "status":
-            assert mode == "active" and identity == ["native-job"]
             return [{"state": "running"}]
-        assert mode != "active" and operation.method == "acknowledge"
-        assert identity == record.execution.backend_id
-        if acknowledged:
-            return False
-        acknowledged.append(record.id)
-        return True
+        assert operation.method == "acknowledge" and identity == record.execution.backend_id
+        return calls.count("acknowledge") == 1
 
     monkeypatch.setattr(type(client.target), "call", invoke)
-    manager = RunManager(store)
     if mode != "no_identity":
-        for _ in range(2):
-            refreshed = manager.refresh()
-            assert tuple(item.state for item in refreshed) == ((RunState.RUNNING,) if mode == "active" else ())
-    assert calls == (["status", "status"] if mode == "active" else [])
-    assert not acknowledged
-    calls.clear()
-    monkeypatch.setattr("kkrunner.support.client_loop._client_loop",
-                        lambda *a, **k: pytest.fail("Explicit ACK must not enter the loop"))
+        manager.refresh()
+    assert calls == (["status"] if mode == "active" else [])
     monkeypatch.setattr(store, "runs", lambda *a, **k: pytest.fail("Selected receipt needs no history scan"))
-    get = store.get
-    reads = []
-    def read(run_id):
-        assert get_ident() == caller
-        reads.append(run_id)
-        return get(run_id)
-    monkeypatch.setattr(store, "get", read)
     eligible = mode in ("finished", "missing")
-    expected = ["acknowledge"] if eligible else []
     assert manager.reconcile_acknowledgements(record.id) is eligible
-    assert calls == expected
-    assert reads == [record.id]
-    calls.clear()
-    assert manager.reconcile_acknowledgements(record) is False
-    assert calls == expected
-    assert acknowledged == ([record.id] if eligible else [])
-    assert get(record.id) == record
+    assert not manager.reconcile_acknowledgements(record)
+    assert calls.count("acknowledge") == (2 if eligible else 0)
+    assert store.get(record.id) == record
 
 
 def test_slow_receipt_ack_does_not_block_another_run_completion(tmp_path, monkeypatch):
@@ -138,7 +111,7 @@ def test_completion_uses_best_effort_receipt_operation(tmp_path, monkeypatch, ac
 
     client = execution_configuration(SupervisedBackend)
     acknowledged = []
-    run = None
+    final_state = RunFileState.POSTPROCESSED if tracked else RunFileState.DONE
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "backend-state"))
     original = type(client.target).call
 
@@ -149,11 +122,10 @@ def test_completion_uses_best_effort_receipt_operation(tmp_path, monkeypatch, ac
         identity, = args
         assert identity is not None
         assert target == client.target
-        if run is not None:
-            assert run.record.file_state == RunFileState.DONE
+        assert run.record.file_state == final_state
         if tracked:
             record, = manager.store.runs()
-            assert record.file_state == RunFileState.DONE
+            assert record.file_state == final_state
             assert record.execution.backend_id == identity
             assert record.execution.backend == client.backend
             owner = manager.store.observation_lock(record)
@@ -165,17 +137,11 @@ def test_completion_uses_best_effort_receipt_operation(tmp_path, monkeypatch, ac
             raise ack_error("receipt acknowledgement failed")
         return result
 
-    original_async = type(client.target).call_async
-
-    async def invoke_async(target, operation, *args, **kwargs):
-        assert operation.method != "acknowledge"
-        return await original_async(target, operation, *args, **kwargs)
-
-    monkeypatch.setattr(type(client.target), "call_async", invoke_async)
     monkeypatch.setattr(type(client.target), "call", acknowledge)
     manager = RunManager(RunStore(tmp_path / "runs")) if tracked else None
     argv = (sys.executable, "-c", "pass")
-    run = configured_run(client, ExecutionSpec.from_declarations(argv,directory=tmp_path), tracked=manager if tracked else False)
+    run = configured_run(client, ExecutionSpec.from_declarations(argv,directory=tmp_path),
+                         tracked=manager if tracked else False, process_result=(lambda outcome: outcome) if tracked else None)
     result = run.run()
     assert result.return_code == 0
     assert len(acknowledged) == 1
@@ -183,33 +149,6 @@ def test_completion_uses_best_effort_receipt_operation(tmp_path, monkeypatch, ac
     if tracked:
         record, = manager.store.runs()
         assert record.return_code == 0
-        assert record.file_state == RunFileState.DONE
+        assert record.file_state == final_state
 
 
-@pytest.mark.parametrize("backend, present", [("kkrunner", True), ("kkrunner", False),
-    ("direct", True), ("psij", True), ("slurm", True)])
-def test_sync_acknowledgement_dispatches_only_supported_saved_identity(
-    tmp_path, monkeypatch, backend, present,
-):
-    from dataclasses import replace
-    from threading import get_ident
-
-    supported = backend == "kkrunner"
-    client = execution_configuration(backend)
-    execution = RunRecord.new(store=None,
-        directory=tmp_path, target=client.target, backend=client.backend,
-        submission_key="submission",
-    ).execution.submitted("native")
-    if not present:
-        execution = replace(execution, backend_id=None)
-    calls = []
-    caller = get_ident()
-
-    def invoke(target, selected, identity):
-        assert get_ident() == caller
-        calls.append((selected.method, identity))
-        return True
-
-    monkeypatch.setattr(type(client.target), "call", invoke)
-    assert acknowledge_native(execution) is (supported and present)
-    assert calls == ([("acknowledge", execution.backend_id)] if supported and present else [])

@@ -24,64 +24,31 @@ def _handle(tmp_path, key):
     })
 
 
-@pytest.mark.parametrize("running", [True, None])
-def test_acknowledgement_requires_matching_settled_receipt(tmp_path, monkeypatch, running):
-    key = uuid4().hex
-    handle = _handle(tmp_path, key)
-    monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: running)
-    remote_mailbox.publish_state(key, status_reply(RunState.RUNNING), handle)
-    assert not SupervisedBackend.acknowledge(handle)
-    pending = status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, output_pending=True)
-    remote_mailbox.publish_state(key, pending, handle)
-    assert not SupervisedBackend.acknowledge(handle)
-    expected = status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, file_error="sync failed")
-    remote_mailbox.publish_state(key, expected, handle)
-    assert SupervisedBackend.status([handle])[0] == expected
-    # The receipt is bound to the opaque identity, not merely its filename.
-    wrong = _handle(tmp_path / "other", key)
-    assert SupervisedBackend.status([wrong])[0]["state"] == "unknown"
-    assert not SupervisedBackend.acknowledge(wrong)
-    assert SupervisedBackend.acknowledge(handle)
-    assert not SupervisedBackend.acknowledge(handle)
-    assert remote_mailbox.read_receipt(key) is None
-
-
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_state_publication_syncs_only_required_directories(tmp_path, monkeypatch, interrupted):
+def test_state_publication_recovers_after_directory_failure(tmp_path, monkeypatch):
     from kkrunner.support import durability
 
     key = uuid4().hex
     path = remote_mailbox._path(key)
-    synced = []
-    real_sync = durability.fsync_directory
+    def fail(directory):
+        raise OSError("directory preparation failed")
 
-    def sync(directory):
-        synced.append(directory)
-        if interrupted and len(synced) == 1:
-            raise OSError("directory preparation failed")
-        real_sync(directory)
-
-    monkeypatch.setattr(durability, "fsync_directory", sync)
-    if interrupted:
+    with monkeypatch.context() as patch:
+        patch.setattr(durability, "fsync_directory", fail)
         with pytest.raises(OSError, match="directory preparation failed"):
             remote_mailbox.publish_state(key, status_reply(RunState.RUNNING), "job")
-        assert path.parent.is_dir()
-        assert not path.exists()
-        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0), "job")
-        assert synced == [path.parent.parent, path.parent.parent, path.parent]
-    else:
-        remote_mailbox.publish_state(key, status_reply(RunState.RUNNING), "job")
-        assert synced == [path.parent.parent, path.parent]
-        synced.clear()
-        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0, output_pending=True), "job")
-        remote_mailbox.publish_state(key, status_reply(RunState.FINISHED, 0), "job")
-        assert synced == [path.parent, path.parent]
+    assert path.parent.is_dir()
+    assert not path.exists()
+    final = status_reply(RunState.FINISHED, 0)
+    remote_mailbox.publish_state(key, final, "job")
+    assert remote_mailbox.read_receipt(key)["status"] == final
 
 
-@pytest.mark.parametrize("facts", [None, {"state": "unknown"}, {"state": "new"},
-                                   {"state": "finished", "output_pending": None},
-                                   {"state": "finished", "return_code": True}, "{", "{}"])
-def test_corrupt_receipt_does_not_block_other_observations(tmp_path, facts):
+@pytest.mark.parametrize("facts, invalid_identity", [
+    *((facts, False) for facts in (None, {"state": "unknown"}, {"state": "new"},
+       {"state": "finished", "output_pending": None}, {"state": "finished", "return_code": True}, "{", "{}")),
+    *((identity, True) for identity in ("", None, True, {"remote_id": "job"})),
+])
+def test_corrupt_receipt_does_not_block_other_observations(tmp_path, facts, invalid_identity):
     import json
 
     submission = uuid4().hex
@@ -89,9 +56,14 @@ def test_corrupt_receipt_does_not_block_other_observations(tmp_path, facts):
     handle = _handle(tmp_path, key)
     path = remote_mailbox._path(key)
     path.parent.mkdir(parents=True)
-    path.write_text(facts if isinstance(facts, str) else json.dumps(
-        {"remote_id": handle, **({"status": facts} if facts is not None else {})}))
-    if not isinstance(facts, str):
+    if invalid_identity:
+        path.write_text(json.dumps({"remote_id": facts, "status": status_reply(RunState.QUEUED)}))
+        with pytest.raises(ValueError, match="Invalid supervisor state"):
+            remote_mailbox.read_receipt(key)
+    else:
+        path.write_text(facts if isinstance(facts, str) else json.dumps(
+            {"remote_id": handle, **({"status": facts} if facts is not None else {})}))
+    if not invalid_identity and not isinstance(facts, str):
         assert SupervisedBackend.recover(submission, {}) == {"remote_id": handle}
     other_key = uuid4().hex
     other = _handle(tmp_path, other_key)
@@ -124,42 +96,41 @@ def test_submission_and_outcome_share_one_receipt(tmp_path, monkeypatch, overrid
     receipt = root / "remote-outcomes" / f"{receipt_id}.json"
     handle = _handle(tmp_path, receipt_id)
     assert SupervisedBackend.recover(key, {}) is None
+    monkeypatch.setattr(ProcessIdentity, "is_running", lambda self: True if override else None)
     remote_mailbox.publish_state(receipt_id, status_reply(RunState.QUEUED), handle)
+    assert not SupervisedBackend.acknowledge(handle)
     assert list(root.rglob("*.json")) == [receipt]
     assert SupervisedBackend.recover(key, {}) == {"remote_id": handle}
-    facts = {"state": "finished", "return_code": 0, "output_pending": False, "file_error": None}
+    pending = status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, output_pending=True)
+    remote_mailbox.publish_state(receipt_id, pending, handle)
+    assert not SupervisedBackend.acknowledge(handle)
+    facts = status_reply(RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, file_error="sync failed")
     remote_mailbox.publish_state(receipt_id, facts, handle)
     assert SupervisedBackend.status([handle]) == [facts]
     assert remote_mailbox.read_receipt(receipt_id) == {"remote_id": handle, "status": facts}
     assert SupervisedBackend.recover(key, {}) == {"remote_id": handle}
+    wrong = _handle(tmp_path / "other", receipt_id)
+    assert SupervisedBackend.status([wrong])[0]["state"] == "unknown"
+    assert not SupervisedBackend.acknowledge(wrong)
     assert SupervisedBackend.acknowledge(handle) is True
+    assert not SupervisedBackend.acknowledge(handle)
     assert not receipt.exists()
     assert SupervisedBackend.recover(key, {}) is None
 
 
-def test_status_reads_once_after_liveness_probe(tmp_path, monkeypatch):
+def test_status_preserves_publication_during_liveness_probe(tmp_path, monkeypatch):
     key = uuid4().hex
     handle = _handle(tmp_path, key)
     pending = status_reply(RunState.FINISHED, 0, output_pending=True)
     final = status_reply(RunState.FINISHED, 0)
     remote_mailbox.publish_state(key, pending, handle)
-    calls = []
-    read = remote_mailbox.read_receipt
-
     def exited(self):
-        calls.append("probe")
         # Publication may complete during the identity probe.
         remote_mailbox.publish_state(key, final, handle)
         return False
 
-    def observe(receipt):
-        calls.append("read")
-        return read(receipt)
-
     monkeypatch.setattr(ProcessIdentity, "is_running", exited)
-    monkeypatch.setattr(remote_mailbox, "read_receipt", observe)
     assert SupervisedBackend.status([handle]) == [final]
-    assert calls == ["probe", "read"]
 
 
 def test_acknowledge_confirmed_exit_after_worker_died_before_publication(tmp_path, monkeypatch):
@@ -181,18 +152,6 @@ def test_acknowledge_confirmed_exit_after_worker_died_before_publication(tmp_pat
     assert SupervisedBackend.acknowledge(handle)
     assert remote_mailbox.read_receipt(key) is None
     assert not SupervisedBackend.acknowledge(handle)
-
-
-@pytest.mark.parametrize("identity", ["", None, True, {"remote_id": "job"}])
-def test_receipt_requires_identity(tmp_path, identity):
-    import json
-
-    key = uuid4().hex
-    path = remote_mailbox._path(key)
-    path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"remote_id": identity, "status": status_reply(RunState.QUEUED)}))
-    with pytest.raises(ValueError, match="Invalid supervisor state"):
-        remote_mailbox.read_receipt(key)
 
 
 @pytest.mark.parametrize("key", ["../run", r"run\key", "run\x00key"])

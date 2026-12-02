@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import chain
@@ -10,7 +9,7 @@ from uuid import uuid4
 
 from kkrunner.targets import LocalTarget
 from kkrunner.execution import RunFileState
-from kkrunner.files.paths import FileReference, file_references, local_path_identities, local_references, reference_projector
+from kkrunner.files.paths import FileReference, file_references, local_path_identities, local_references, normalized_local_path, reference_projector
 from kkrunner.files.manifest import FileSyncPolicy
 from kkrunner.runs.records import RunRecord
 
@@ -33,24 +32,20 @@ class FileReservation:
 
     @classmethod
     def from_declarations(cls, files, *, local_root=None):
-        root = local_root
-        if root is not None:
-            root = os.path.abspath(os.path.expanduser(root))
-        project = reference_projector(files, remote=False, local_root=root)
+        root = None if local_root is None else normalized_local_path(local_root)
         streams = (entry for entry in (files.outputs.stdout, files.outputs.stderr) if entry is not None)
-        writable = (entry for entry in chain(files.inputs, files.outputs.entries, files.outputs.caches, files.outputs.uncollected)
-                    if entry.write)
-        return cls(local=(frozenset(map(project, files.inputs)),
-                          frozenset(map(project, chain(streams, writable)))))
+        writable = (entry for entry in files.namespace_entries() if entry.write)
+        return cls(local=(file_references(files.inputs, manifest=files, local_root=root),
+                          file_references(chain(streams, writable), manifest=files, local_root=root)))
 
     @classmethod
-    def from_record(cls, record, *, other_namespace=None):
+    def from_record(cls, record, *, other=None):
         if record.file_state.is_terminal:
             return cls(key=record.key)
         namespace = filesystem_namespace(record)
         directory = record.execution.directory
         include_target = directory.remote is not None and (
-            other_namespace is None or same_filesystem_namespace(namespace, other_namespace)
+            other is None or (any(other.target) and same_filesystem_namespace(namespace, other.namespace))
         )
         local, target = _accesses(record.files, directory, phase=record.file_state,
                                   include_target=include_target)
@@ -129,8 +124,8 @@ def same_filesystem_namespace(first, second):
     return first == second or ("unknown",) in (first, second)
 
 
-def _reservation(record, *, other_namespace=None):
-    return (FileReservation.from_record(record, other_namespace=other_namespace)
+def _reservation(record, *, other=None):
+    return (FileReservation.from_record(record, other=other)
             if isinstance(record, RunRecord) else record)
 
 
@@ -187,25 +182,16 @@ def _conflicting_accesses(first, second, namespace, prepare):
     ):
         if not paths1 or not paths2:
             continue
-        paths1, _ = prepare(paths1, namespace)
-        paths2, special = prepare(paths2, namespace)
-        # Exact names use set membership; only special references need pairwise tests.
-        for ref1 in paths1:
-            if ref1.pattern or ref1.directory:
-                candidates = paths2
-            else:
-                if ref1 in paths2:
-                    yield FileConflict(namespace, ref1.path, access1, ref1.path, access2)
-                candidates = special
+        paths1, special1 = prepare(paths1, namespace)
+        paths2, special2 = prepare(paths2, namespace)
+        # Equal references overlap; only unequal special pairs need geometric tests.
+        for ref in paths1 & paths2:
+            yield FileConflict(namespace, ref.path, access1, ref.path, access2)
+        for ref1 in paths1 if special2 else special1:
+            candidates = paths2 if ref1.pattern or ref1.directory else special2
             for ref2 in candidates:
-                if ref1.overlaps(ref2):
+                if ref1 != ref2 and ref1.overlaps(ref2):
                     yield FileConflict(namespace, ref1.path, access1, ref2.path, access2)
-
-
-def _candidate_conflicts(left, right, prepare):
-    yield from _conflicting_accesses(left.local, right.local, "local", prepare)
-    if same_filesystem_namespace(left.namespace, right.namespace):
-        yield from _conflicting_accesses(left.target, right.target, "target", prepare)
 
 
 def conflicting_runs(left, candidates, *, all_details=False):
@@ -224,10 +210,12 @@ def conflicting_runs(left, candidates, *, all_details=False):
         return refs, tuple(ref for ref in refs if ref.pattern or ref.directory)
 
     for right in candidates:
-        footprint = _reservation(right, other_namespace=left.namespace)
+        footprint = _reservation(right, other=left)
         if footprint.empty:
             continue
-        matches = _candidate_conflicts(left, footprint, prepare)
+        matches = _conflicting_accesses(left.local, footprint.local, "local", prepare)
+        if any(left.target) and any(footprint.target) and same_filesystem_namespace(left.namespace, footprint.namespace):
+            matches = chain(matches, _conflicting_accesses(left.target, footprint.target, "target", prepare))
         if all_details:
             details = tuple(sorted(set(matches), key=lambda item: (
                 item.namespace, item.first_access != "write", item.second_access != "write",

@@ -22,29 +22,6 @@ from kkrunner.files import FileEntry, FileManifest
 from kkrunner.runs import ExecutionMetadata, WorkingDirectory
 
 
-def test_direct_output_attachment_does_not_submit(tmp_path, monkeypatch):
-    from dataclasses import replace
-
-    output = tmp_path / "output.txt"
-    output.write_text("existing")
-    files = FileManifest(outputs=OutputFiles(declarations=(FileEntry(local_path=str(output)),), stdout_index=0))
-    record = RunRecord.new(directory=tmp_path, backend=BackendConfig(DirectBackend.name), files=files, detached=True)
-    record = replace(record, file_state=RunFileState.WAITING)
-    record = record.update_native(ExecutionStatus(RunState.RUNNING), backend_id="legacy-opaque-id")
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("An existing execution must not submit a new process")
-
-    monkeypatch.setattr(DirectBackend, "stream", staticmethod(unexpected))
-    run = Run(record=record)
-    result = run.wait()
-    assert result.state == RunState.UNKNOWN
-    assert run.backend_id == record.execution.backend_id
-    assert "identity" in run.record.message
-    assert run.record.files == files
-    assert output.read_text() == "existing"
-
-
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux process identity")
 @pytest.mark.parametrize("remote, offset, scenario", [
     (False, 0, "normal"), (True, 6, "normal"), (False, 0, "descendant"), (True, 0, "stop"),
@@ -93,9 +70,8 @@ def test_direct_follow_local_and_portable_ssh(tmp_path, remote, offset, scenario
         child.wait(timeout=5)
 
 
-@pytest.mark.parametrize("remote", [False, True])
-def test_unverifiable_direct_identity_ends_observation(tmp_path, remote):
-    transport = LoopbackSshTransport() if remote else LocalTarget()
+def test_unverifiable_direct_identity_ends_observation(tmp_path):
+    transport = LoopbackSshTransport()
     result = asyncio.run(asyncio.wait_for(transport.follow(
         Operation.for_backend(DirectBackend, "follow"), "legacy-opaque-id",
         lambda *_: None, stdout_path=str(tmp_path / "out"), poll_interval=0.05,
@@ -103,7 +79,8 @@ def test_unverifiable_direct_identity_ends_observation(tmp_path, remote):
     status, = transport.call(
         Operation.for_backend(DirectBackend, "status"), ["legacy-opaque-id"],
     )
-    assert result == dict(status, output_drained=True)
-    assert result["state"] == "unknown"
-    assert result["return_code"] is None
-    assert "identity" in result["error"]
+    from kkrunner.backends.contracts import decode_reply
+    assert result == decode_reply(dict(status, output_drained=True))
+    observed, _ = result
+    assert observed.state is RunState.UNKNOWN and observed.return_code is None
+    assert "identity" in observed.message

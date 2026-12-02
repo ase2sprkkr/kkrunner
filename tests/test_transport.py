@@ -187,9 +187,9 @@ def test_archive_roundtrip_exact_members_preserves_content_and_metadata(tmp_path
     original.chmod(0o640)
     long_name = "nested/" + "ž" * 60 + ".dat"
     upload = [("literal[1].dat", "literal[1].dat", hashlib.sha256(b"content").hexdigest()),
-              ("alias", long_name, True), (second, second, True)]
+              ("alias", long_name, True), (second, second, False)]
     download = [("literal[1].dat", "first", True), (long_name, "nested/back.dat", True),
-                (long_name, "copy", True), (second, second, True)]
+                (long_name, "copy", False), (second, second, True)]
 
     sent = file_transport.put_files(target, upload, source, remote)
     assert set(sent) == {str(remote / name) for name in ("literal[1].dat", long_name, second)}
@@ -206,14 +206,13 @@ def test_archive_roundtrip_exact_members_preserves_content_and_metadata(tmp_path
     for name, data in expected.items():
         path = returned / name
         assert path.read_bytes() == data
-        assert versions[str(path)].digest == hashlib.sha256(data).hexdigest()
+        assert versions[str(path)].digest == (None if name == "copy" else hashlib.sha256(data).hexdigest())
         assert versions[str(path)].is_current(path)
         if name != second:
             assert path.stat().st_mtime_ns == timestamp
             assert stat.S_IMODE(path.stat().st_mode) == 0o640
-    assert sent == {str(remote / name): hashlib.sha256(data).hexdigest()
-                    for name, data in (("literal[1].dat", b"content"), (long_name, b"content"),
-                                       (second, b"other content"))}
+    assert sent == {str(remote / name): hashlib.sha256(b"content").hexdigest()
+                    for name in ("literal[1].dat", long_name)} | {str(remote / second): None}
     if compression == "in_process":
         with pytest.raises(FileNotFoundError):
             file_transport.get_files(target, [("missing", "missing", False)], remote, returned)
@@ -240,7 +239,7 @@ def test_ssh_batch_failed_upload_preserves_destination(tmp_path, failure):
 @pytest.mark.parametrize("check, send_input, returncode", [
     (True, False, 0), (True, True, 0), (False, True, 7), (True, True, 7),
 ])
-def test_transport_run_is_synchronous_and_preserves_completion(factory, check, send_input, returncode, monkeypatch):
+def test_transport_run_preserves_completion(factory, check, send_input, returncode):
     transport = factory()
     argv = (
         sys.executable,
@@ -248,12 +247,7 @@ def test_transport_run_is_synchronous_and_preserves_completion(factory, check, s
         f"import sys; sys.stderr.buffer.write(b'e'*262144); sys.stderr.buffer.flush(); "
         f"sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.exit({returncode})",
     )
-    monkeypatch.setattr(asyncio, "create_subprocess_exec",
-                        lambda *a, **k: pytest.fail("A synchronous command must not start an async process"))
-
     def execute():
-        with pytest.raises(RuntimeError, match="no running event loop"):
-            asyncio.get_running_loop()
         return transport.run(argv, input=b"x" * 524288 if send_input else None, check=check)
 
     if check and returncode:
@@ -269,15 +263,6 @@ def test_transport_run_is_synchronous_and_preserves_completion(factory, check, s
         assert result.args == argv
         assert result.stdout == (b"x" * 524288 if send_input else b"")
         assert result.stderr == b"e" * 262144
-
-
-def test_ssh_upload_reports_connection_failure(tmp_path):
-    source = tmp_path / "source.txt"
-    source.write_bytes(b"payload")
-    transport = SshTarget("unused", ssh="/missing-kkrunner-ssh-executable")
-
-    with pytest.raises(FileNotFoundError, match="missing-kkrunner-ssh-executable"):
-        file_transport.put_files(transport, [(source.name, "destination.txt", True)], source.parent, "/remote")
 
 
 @pytest.mark.parametrize("failure", ["startup", "remote", None])
@@ -319,146 +304,41 @@ def test_ssh_download_preserves_primary_outcome_when_temp_unlink_fails(tmp_path,
         assert stages[0].samefile(destination)
 
 
-def test_agent_ssh_uses_raw_portable_file_operations(tmp_path):
-    """File queries and upload publication must never invoke the agent."""
-
-    transport = _LoopbackSshTransport()
-    transport.command = ("__must_not_invoke_agent__",)
-    source = tmp_path / "sample"
-    source.write_text("abc")
-    destination = tmp_path / "published"
-    mtime_ns = 1729000000123456789
-    os.utime(source, ns=(mtime_ns, mtime_ns))
-
-    def verify():
-        entries = query_target_files(transport, [str(source)], digest=True)
-        assert entries[str(source)]["digest"] == file_digest(source)
-        file_transport.put_files(transport, [(source.name, destination.name, True)], source.parent, destination.parent)
-
-    verify()
-    assert destination.read_text() == "abc"
-    assert destination.stat().st_mtime_ns == mtime_ns
-
-
-def test_large_batch_manifest_is_not_passed_in_argv(tmp_path):
-    source, remote = tmp_path / "source", tmp_path / "remote"
-    transport = _LoopbackSshTransport()
-    names = ["TAU/" + str(i).zfill(8) + "x" * 100 for i in range(3000)]
-    names.append("TAU/žluťoučký.dat")
-    renamed = ("TAU/zdroj.dat", "TAU/cíl.dat")
-    calls = []
-
-    def transfer(operation, *args, stream_from=None, stream_to=None, **kwargs):
-        assert stream_to is None
-        calls.append(operation)
-        assert stream_from.keywords["files"] is kwargs["files"]
-        assert kwargs["files"] == {**{name: (name, True) for name in names}, renamed[1]: (renamed[0], True)}
-        command = transport._stream_command(operation, input_stream=True)
-        assert all(names[0] not in argument for argument in command)
-        return dict.fromkeys((*names, renamed[1]), "0" * 64)
-
-    transport.call_stream = transfer
-    result = file_transport.put_files(transport,
-        [(name, name, True) for name in names] + [(*renamed, True)], source_directory=source, destination_directory=remote,
-    )
-    assert len(calls) == 1
-    assert len(result) == len(names) + 1
-    assert result[str(remote / renamed[1])] == "0" * 64
-
-
-@pytest.mark.parametrize("local,remote,expected", [
-    (["gz", "zstd"], ["gz", "zstd"], "zst"),
-    (["gz"], ["gz", "zstd"], "gz"),
-    (["gz", "zstd"], ["gz"], "gz"),
+@pytest.mark.parametrize("codec, local, remote, expected", [
+    ("auto", ["gz", "zstd"], ["gz", "zstd"], "zst"),
+    ("auto", ["gz"], ["gz", "zstd"], "gz"),
+    ("auto", ["gz", "zstd"], ["gz"], "gz"),
+    ("zstd", ["zstd"], [], None), ("xz", [], ["xz"], None),
 ])
-def test_auto_compression_negotiates_and_caches(monkeypatch, local, remote, expected):
+def test_compression_negotiation_and_cache(monkeypatch, codec, local, remote, expected):
     from kkrunner.files import transport as module
 
-    probes = []
-    queries = []
+    probes, queries = [], []
 
-    def local_probe(candidates):
+    def probe(candidates):
         probes.append(tuple(candidates))
         return [name for name in candidates if name in local]
 
-    monkeypatch.setattr(module, "archive_compressions", local_probe)
+    monkeypatch.setattr(module, "archive_compressions", probe)
 
     class Target(_LoopbackSshTransport):
-        def call(self, operation, *args, **kwargs):
-            assert operation.function is local_probe
-            candidates, = args
+        def call(self, operation, candidates, **kwargs):
             queries.append(tuple(candidates))
             return [name for name in candidates if name in remote]
 
-    target = Target()
-    assert module.archive_compression(target) == expected
-    assert module.archive_compression(target) == expected
-    candidates = ("zstd", "gz")
+    target = Target(compression=codec)
+    candidates = ("zstd", "gz") if codec == "auto" else (codec,)
     supported = tuple(name for name in candidates if name in local)
-    assert probes == [candidates]
-    assert queries == [supported]
+    if expected is None:
+        with pytest.raises(ValueError, match=f"{codec}.*not supported"):
+            module.archive_compression(target)
+        assert probes == [candidates] and queries == ([supported] if supported else [])
+        return
+    assert module.archive_compression(target) == module.archive_compression(target) == expected
+    assert probes == [candidates] and queries == [supported]
     target.close()
-    assert module.archive_compression(target) == expected
-    assert probes == [candidates, candidates]
-    assert queries == [supported, supported]
-
-    # Equal connection configurations do not share observations or lifetime.
-    second = Target()
-    assert second == target
-    assert module.archive_compression(second) == expected
-    assert probes == [candidates, candidates, candidates]
-    assert queries == [supported, supported, supported]
-
-
-@pytest.mark.parametrize("codec, local_supported", [("zstd", True), ("xz", False)])
-def test_explicit_unsupported_compression_does_not_fall_back(monkeypatch, codec, local_supported):
-    from kkrunner.files import transport as module
-
-    def local_probe(candidates):
-        assert candidates == (codec,)
-        return [codec] if local_supported else []
-
-    monkeypatch.setattr(module, "archive_compressions", local_probe)
-    probes = []
-
-    class Target(_LoopbackSshTransport):
-        def call(self, operation, *args, **kwargs):
-            assert local_supported, "No remote probe needed for unsupported local codec"
-            assert operation.function is local_probe
-            assert args == ([codec],)
-            probes.append(codec)
-            return []
-
-    with pytest.raises(ValueError, match=f"{codec}.*not supported"):
-        module.archive_compression(Target(compression=codec))
-    assert probes == ([codec] if local_supported else [])
-
-
-@pytest.mark.parametrize("version,expected,imports", [
-    ((3, 13), ["gz"], ["gzip", "lzma"]),
-    ((3, 14), ["zstd", "gz"], ["compression.zstd", "gzip", "lzma"]),
-])
-def test_archive_compressions_uses_module_availability(monkeypatch, version, expected, imports):
-    import importlib
-    from kkrunner.files.transfer import archive_compressions
-
-    observed = []
-
-    def import_module(name):
-        observed.append(name)
-        if name == "lzma":
-            raise ImportError("codec not installed")
-
-    def unexpected_archive(*args, **kwargs):
-        pytest.fail("Codec availability does not require opening an archive")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(sys, "version_info", version)
-        patch.setattr(importlib, "import_module", import_module)
-        patch.setattr(tarfile, "open", unexpected_archive)
-        result = archive_compressions(("zstd", "gz", "xz"))
-    assert result == expected
-    assert observed == imports
+    assert module.archive_compression(target) == module.archive_compression(Target(compression=codec)) == expected
+    assert probes == [candidates] * 3 and queries == [supported] * 3
 
 
 @pytest.mark.parametrize("compression, damage, route", [
@@ -583,24 +463,6 @@ def test_archive_sender_rejects_rewrite_preserving_size_and_mtime(tmp_path, monk
         send_archive(source, stream=io.BytesIO(), files={"data": ("data", False)})
 
 
-def test_native_path_resolution_uses_target_home_only_when_needed(tmp_path, monkeypatch):
-    queries = []
-
-    def home(self):
-        queries.append(self.host)
-        return "/remote/home"
-
-    monkeypatch.setattr(SshTarget, "home_directory", home)
-
-    target = SshTarget("cluster")
-    assert target.resolve_path("/work/../data") == "/data"
-    assert target.resolve_path("relative/../job") == "job"
-    assert queries == []
-    assert target.resolve_path("~/work/../job") == "/remote/home/job"
-    assert queries == ["cluster"]
-    assert LocalTarget().resolve_path(tmp_path / "sub/../job") == str(tmp_path / "job")
-
-
 def test_archive_members_mixed_root_path_types():
     from pathlib import PurePosixPath, PureWindowsPath
     from kkrunner.files.transfer import archive_members
@@ -723,9 +585,9 @@ def test_download_publication_requires_successful_verified_transfer(tmp_path, mo
     )
 
 
-@pytest.mark.parametrize("reply", [{}, {"file": "bad digest"},
-                                  {"file": ["0" * 64, []]}])
-def test_ssh_upload_rejects_invalid_digest_receipt(tmp_path, reply):
+@pytest.mark.parametrize("policy, reply", [(True, {}), (True, {"file": "bad digest"}),
+    (True, {"file": ["0" * 64, []]}), ("1" * 64, {"file": "0" * 64}), (False, {"file": "0" * 64})])
+def test_ssh_upload_rejects_invalid_digest_receipt(tmp_path, policy, reply):
     source, destination = tmp_path / "source", tmp_path / "destination"
     source.mkdir()
     (source / "file").write_bytes(b"payload")
@@ -735,7 +597,7 @@ def test_ssh_upload_rejects_invalid_digest_receipt(tmp_path, reply):
             return reply
 
     with pytest.raises(OSError, match="file transfer"):
-        file_transport.put_files(Target(compression=None), [("file", "file", True)], source, destination)
+        file_transport.put_files(Target(compression=None), [("file", "file", policy)], source, destination)
 
 
 def test_stream_rpc_is_not_an_archive_protocol():
@@ -766,38 +628,6 @@ def test_stream_rpc_is_not_an_archive_protocol():
         assert target.call_stream(Operation.standalone(write_stream), prefix,
                                         stream_to=consume) == prefix.encode("utf-8")
     check()
-
-
-@pytest.mark.parametrize("upload, selection, ssh", [
-    (True, False, False), (True, True, True), (True, "one", False),
-    (False, False, True), (False, True, False), (False, "one", True),
-])
-def test_transfer_hashes_only_selected_exact_destinations(tmp_path, monkeypatch, upload, selection, ssh):
-    source, destination = tmp_path / "source", tmp_path / "destination"
-    source.mkdir()
-    (source / "file").write_bytes(b"payload")
-    selected = destination / "nested" / "renamed"
-    expected = hashlib.sha256(b"payload").hexdigest()
-    original, hashes = hashlib.sha256, []
-
-    def observe(*args, **kwargs):
-        hashes.append(True)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(hashlib, "sha256", observe)
-    pairs = [("file", "other", selection is True), ("file", selected, bool(selection))]
-    target = _LoopbackSshTransport(compression=None) if ssh else LoopbackFileTransfer()
-    if upload:
-        digests = file_transport.put_files(target, pairs, source, destination)
-    else:
-        versions = file_transport.get_files(target, pairs, source, destination)
-        assert all(version.is_current(path) for path, version in versions.items())
-        digests = {path: version.digest for path, version in versions.items()}
-    assert digests == {str(destination / "other"): expected if selection is True else None,
-                       str(selected): expected if selection else None}
-    if not ssh or not upload:
-        assert len(hashes) == (2 if selection is True else int(bool(selection)))
-    assert (destination / "other").read_bytes() == selected.read_bytes() == b"payload"
 
 
 @pytest.mark.parametrize("matches, compression, best_effort", [

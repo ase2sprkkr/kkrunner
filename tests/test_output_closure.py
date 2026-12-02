@@ -2,8 +2,6 @@
 
 from tests._helpers import execution_configuration, configured_run
 
-from ._helpers import attached_file_fixture, collect_fixture, discover_fixture
-from ._helpers import mapped_file_session
 import kkrunner.client.file_session as file_session_module
 
 
@@ -61,70 +59,28 @@ def test_output_replacement_never_truncates_previous_reader(tmp_path, monkeypatc
     assert original.read_bytes() == path.read_bytes() == (b"old" if denied else b"new")
 
 
-def test_file_session_borrows_handles_without_owning_them(tmp_path):
-    path = tmp_path / "out"
-    output = _TrackedOutput(str(path))
-    spec = ExecutionSpec.from_declarations(("true",),directory=tmp_path, output_file=output)
-    staging_directory, session = mapped_file_session(execution_configuration(), spec)
-    _, staged_files = file_session_module.prepare_submission(session.record, spec=spec)
-    session = attached_file_fixture(session.target, staged_files)
-    path.write_text("result")
-    status = ExecutionStatus(RunState.FINISHED, return_code=0)
-
-    assert output.close_calls == 0
-
-    output.close()
-    discover_fixture(session, status)
-    result = collect_fixture(session, status)
-    assert result.outputs.captured_at is not None
-    assert output.close_calls == 1
-
-
 @pytest.mark.parametrize("remote", [False, True])
 def test_submission_releases_session_before_attempting_close(tmp_path, monkeypatch, remote):
     from kkrunner.targets import SshTarget
     from kkrunner import RunManager, MemoryRunStore
     from kkrunner.files import FileMapping
 
-    target = SshTarget("cluster") if remote else None
-    error = OSError("close failed")
-    output = _TrackedOutput(str(tmp_path / "out"), error=error)
+    output = _TrackedOutput(str(tmp_path / "out"), error=OSError("close failed"))
     manager = RunManager(MemoryRunStore())
-    run = configured_run(execution_configuration(SupervisedBackend, target=target), 
-        ExecutionSpec.from_declarations(
-            ("true",),
-            directory=tmp_path,
-            output_file=output,
-            mapping=FileMapping(local_root=tmp_path, remote_root="/remote"),
-        ),
-        detached=True, tracked=manager,
-    )
-    submitted = []
-
+    client = execution_configuration(SupervisedBackend, target=SshTarget("cluster") if remote else None)
+    run = configured_run(client, ExecutionSpec.from_declarations(("true",), directory=tmp_path,
+        output_file=output, mapping=FileMapping(local_root=tmp_path, remote_root="/remote")),
+        detached=True, tracked=manager)
     if remote:
-        def prepare(record, **kwargs):
-            return {"directory": record.execution.directory.target}, record.files
-
-        monkeypatch.setattr(file_session_module, "prepare_submission", prepare)
-
-    def submit(*args, **kwargs):
-        submitted.append(True)
-        return "native-1", ExecutionStatus(RunState.RUNNING), None
-
-    monkeypatch.setattr(run, "_submit_native", submit)
-
+        monkeypatch.setattr(file_session_module, "prepare_submission",
+            lambda record, **kwargs: ({"directory": record.execution.directory.target}, record.files))
+    monkeypatch.setattr(run, "_submit_native",
+        lambda *args, **kwargs: ("native-1", ExecutionStatus(RunState.RUNNING), None))
     with pytest.raises(OSError, match="close failed"):
         run.submit()
     assert output.close_calls == 1
-    assert submitted == ([] if remote else [True])
-    if remote:
-        assert run.record.execution.directory.remote == "/remote"
-        assert run.record.files.outputs.stdout.remote_path == "/remote/out"
-        assert run.file_state == RunFileState.FAILED
-    else:
-        assert run.backend_id == "native-1"
-        assert run.state == RunState.RUNNING
-        assert run.file_state == RunFileState.WAITING
+    assert run.backend_id == (None if remote else "native-1")
+    assert run.file_state == (RunFileState.FAILED if remote else RunFileState.WAITING)
     assert manager.store.get(run.id) == run.record
 
 

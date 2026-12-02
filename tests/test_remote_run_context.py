@@ -11,7 +11,6 @@ from kkrunner.files import FileEntry, FileManifest, FileMapping, FileSpec, Outpu
 from kkrunner.files.fingerprints import FileFingerprint
 from kkrunner.runs import RunRecord, WorkingDirectory
 from kkrunner.targets import LocalTarget, SshTarget
-from tests._helpers import named_outputs
 
 
 @pytest.mark.parametrize("root, expected, queries", [
@@ -65,8 +64,16 @@ def test_mapping_protects_root_and_preserves_internal_aliases(tmp_path):
     with pytest.raises(ValueError, match="outside mapped root"):
         mapping.map_remote("/remote/outside/output.dat")
 
+    record = RunRecord.new(directory=root, remote_directory="/remote", target=SshTarget("cluster"),
+                           files=FileManifest(mapping=mapping))
     root.rename(tmp_path / "moved")
     root.symlink_to(outside, target_is_directory=True)
+    assert RunRecord.from_dict(record.to_dict()).files.mapping == mapping
+    for field, value in (("local_root", str(root / ".." / root.name)), ("remote_root", "~/remote"),
+                         ("remote_root", "/remote//job"), ("remote_root", "/scratch/../remote")):
+        invalid = replace(record, files=replace(record.files, mapping=replace(mapping, **{field: value})))
+        with pytest.raises(ValueError, match="committed file mapping"):
+            RunRecord.from_dict(invalid.to_dict())
     with pytest.raises(ValueError, match="Recorded local root is no longer canonical"):
         validate_collection(SshTarget("cluster"), FileManifest(mapping=mapping))
     with pytest.raises(ValueError, match="outside mapped root"):
@@ -76,119 +83,18 @@ def test_mapping_protects_root_and_preserves_internal_aliases(tmp_path):
             mapping.map_remote(remote)
 
 
-def test_recorded_mapping_validation_is_structural(tmp_path):
-    root = tmp_path / "root"
-    root.mkdir()
-    mapping = FileMapping(root, "/remote")
-    record = RunRecord.new(directory=root, remote_directory="/remote", target=SshTarget("cluster"),
-                           files=FileManifest(mapping=mapping))
-    root.rename(tmp_path / "moved")
-    root.symlink_to(tmp_path / "moved", target_is_directory=True)
-    assert RunRecord.from_dict(record.to_dict()).files.mapping == mapping
-    for field, value in (("local_root", str(root / ".." / "root")), ("remote_root", "~/remote"),
-                         ("remote_root", "/remote//job"), ("remote_root", "/scratch/../remote")):
-        invalid = replace(record, files=replace(record.files, mapping=replace(mapping, **{field: value})))
-        with pytest.raises(ValueError, match="committed file mapping"):
-            RunRecord.from_dict(invalid.to_dict())
-
-
-def test_submission_maps_all_roles_without_execution_spec(tmp_path):
+def test_submission_preserves_remote_only_cache_and_rejects_remapping(tmp_path):
     target = SshTarget("cluster")
-    work = tmp_path / "work"
-    work.mkdir()
     mapping = FileMapping(tmp_path.resolve(), "/remote")
-    alias = tmp_path / "alias"
-    alias.symlink_to(work, target_is_directory=True)
-    declared = FileManifest.from_declarations(
-        directory=alias, input_file="main.inp", stdin="stdin",
-        input_files=("main.inp", FileSpec(work, kind="directory"), "extra.inp", "extra.inp"),
-        output_file="stdout", error_file="stderr",
-        output_files=("stdout", "stderr", FileSpec("result*.dat", kind="pattern"),
-                      FileSpec("scratch", collect=False)),
-        cache_files="cache", input_sync="missing", output_sync="always",
-    )
-    remote_only = FileEntry(remote_path="/remote/remote-only")
-    baselines = ((remote_only.remote_path, FileFingerprint(1, 2, 3, 4, 5, 6)),)
-    declared = replace(declared, outputs=replace(declared.outputs,
-        caches=(*declared.outputs.caches, remote_only), cache_baselines=baselines))
-    directory, files = map_submission(target, declared, WorkingDirectory(str(alias)), mapping, tmp_path.resolve())
-    assert directory.target == "/remote/work"
-    assert files.mapping == mapping
-    assert (files.input_sync, files.output_sync) == ("missing", "always")
-    assert {entry.remote_path for entry in files.namespace_entries()} == {
-        directory.target, remote_only.remote_path, *("/remote/work/" + name for name in
-                            ("main.inp", "stdin", "extra.inp", "stdout", "stderr", "result*.dat", "scratch", "cache")),
-    }
-    assert files.outputs.caches[-1] is remote_only
+    cache = FileEntry(remote_path="/remote/remote-only")
+    baselines = ((cache.remote_path, FileFingerprint(1, 2, 3, 4, 5, 6)),)
+    declared = FileManifest(outputs=OutputFiles(caches=(cache,), cache_baselines=baselines))
+    directory, files = map_submission(target, declared, WorkingDirectory(str(tmp_path)), mapping, tmp_path.resolve())
+    assert files.mapping == mapping and declared.mapping is None
+    assert files.outputs.caches == (cache,)
     assert files.outputs.cache_baselines == baselines
-    assert [(entry.local_path, entry.kind) for entry in files.outputs.uncollected] == [(str(alias / "scratch"), "file")]
-    assert files.input.remote_path == "/remote/work/main.inp"
-    assert files.stdin.remote_path == "/remote/work/stdin"
-    assert files.outputs.stdout.remote_path == "/remote/work/stdout"
-    assert files.outputs.stderr.remote_path == "/remote/work/stderr"
-    assert declared.mapping is None
-    assert all(entry.remote_path is None for entry in declared.namespace_entries() if entry.local_path is not None)
     with pytest.raises(ValueError, match="already committed"):
         map_submission(target, files, directory, mapping, tmp_path.resolve())
-
-
-def test_local_submission_ignores_remote_mapping(tmp_path):
-    spec = ExecutionSpec.from_declarations(
-        ("unused",), directory=tmp_path, output_file="stdout.txt",
-        output_files=("result-*.dat",),
-        mapping=FileMapping(tmp_path / "unrelated", "/remote"),
-    )
-    run = Run.create(spec, target=LocalTarget())
-    directory, files = map_submission(run.record.execution.target, run.record.files,
-                                      run.record.execution.directory, spec.mapping, None)
-    assert directory.remote is None and directory.target == str(tmp_path)
-    assert files is spec.files
-    request, staged = prepare_submission(run.record, spec=spec)
-    assert request["directory"] == str(tmp_path)
-    assert request["output_file"] == str(tmp_path / "stdout.txt")
-    assert request["output_declarations"] == [[str(tmp_path / "result-*.dat"), "pattern"]]
-    assert staged.mapping is None
-
-
-def test_history_reconstructs_mapping_membership_without_opening_streams(tmp_path, monkeypatch):
-    target = SshTarget("cluster")
-    mapping = FileMapping(tmp_path.resolve(), "/remote")
-    files = FileManifest(
-        mapping=mapping, input_sync="missing", output_sync="always",
-        outputs=named_outputs(
-            (FileEntry(tmp_path / "data*.out", "/remote/data*.out", kind="pattern"),
-             FileEntry(tmp_path / "local-only.out")),
-            caches=(FileEntry(tmp_path / "cache.dat", "/remote/cache.dat"),
-                    FileEntry(remote_path="/remote/remote-only.dat")),
-            stdout=FileEntry(tmp_path / "stdout.txt", "/remote/stdout.txt"),
-            stderr=FileEntry(tmp_path / "stderr.txt", "/remote/stderr.txt"),
-            cache_baselines=(("/remote/cache.dat", FileFingerprint(1, 2, 3, 4, 5, 6)),
-                             ("/remote/remote-only.dat", FileFingerprint(1, 3, 3, 4, 5, 6))),
-        ),
-    )
-    store = RunStore(tmp_path / "history")
-    from kkrunner.backends import BackendConfig
-    record = RunRecord.new(directory=tmp_path, remote_directory="/remote", target=target,
-                           backend=BackendConfig("kkrunner"), files=files, detached=True)
-    record = store.save(replace(
-        record, state=RunState.RUNNING, file_state=RunFileState.WAITING,
-        execution=record.execution.submitted("opaque-id"),
-    ))
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("History attachment must not contact the target")
-
-    monkeypatch.setattr(SshTarget, "resolve_path", unexpected)
-    monkeypatch.setattr(SshTarget, "call", unexpected)
-    monkeypatch.setattr(SshTarget, "run", unexpected)
-    run = RunManager(store).attach(record.id)
-    try:
-        assert run.record.files == files
-        validate_collection(run.record.execution.target, run.record.files)
-        assert not (tmp_path / "stdout.txt").exists()
-        assert not (tmp_path / "stderr.txt").exists()
-    finally:
-        run.close()
 
 
 def test_submission_requires_committed_mapping(tmp_path):

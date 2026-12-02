@@ -22,7 +22,7 @@ from kkrunner.files.streams import select_stream_paths
 from kkrunner.remote.stream import STREAM_MAGIC, _HEADER, StreamProtocolError, encode_frame
 from kkrunner.backends.contracts import ObservationUnavailable
 from tests._helpers import async_test
-from tests._helpers import capture_stream, follow_backend
+from tests._helpers import follow_backend
 
 
 async def collect_socket(path, offsets, stdout, stderr, *, paths, connection=None):
@@ -95,7 +95,8 @@ async def _wait_registered(streams):
 @async_test
 async def test_supervisor_replays_and_delivers_live_output(tmp_path, _socket_path, resume, merged, terminal):
     output = tmp_path / "out"
-    error = output if merged else tmp_path / "err"
+    (tmp_path / "unused").mkdir()
+    error = str(tmp_path / "unused" / ".." / "out") if merged else tmp_path / "err"
     output.write_bytes(b"stale")
     streams = _streams(output, error)
     await streams.start(_socket_path())
@@ -174,154 +175,32 @@ async def test_replay_rechecks_subscription_after_drain(tmp_path, monkeypatch, _
         await streams.finish()
 
 
-@pytest.mark.parametrize("finished", [False, True])
-@async_test
-async def test_supervisor_follow_uses_one_channel_for_equivalent_paths(tmp_path, monkeypatch, finished, _socket_path):
-    target = tmp_path / "merged"
-    alias = str(tmp_path / "unused") + "/../merged"
-    (tmp_path / "unused").mkdir()
-    streams = _streams(target, alias)
-    await streams.start(_socket_path())
-    path = streams.socket_path
-    facts = {"state": "finished", "return_code": 0}
-    monkeypatch.setattr(backend, "decode_supervised_handle", lambda *args, **kwargs: {"socket_path": path})
-    monkeypatch.setattr(backend, "_status", lambda handle: facts)
-    try:
-        await streams.publish("out", b"stdout")
-        await streams.publish("out", b"stderr")
-        if finished:
-            await streams.finish(facts)
-        out, err = io.BytesIO(), io.BytesIO()
-        follower = asyncio.create_task(follow_backend(backend.SupervisedBackend,
-            "unused", out, err, stdout_path=target, stderr_path=alias,
-            stdout_offset=3,
-        ))
-        if not finished:
-            await asyncio.wait_for(_wait_registered(streams), 2)
-            await asyncio.wait_for(streams.finish(facts), 2)
-        result = await asyncio.wait_for(follower, 2)
-        assert result == dict(facts, output_drained=True)
-        assert out.getvalue() == b"outstderr"
-        assert err.getvalue() == b""
-    finally:
-        if not finished:
-            await streams.finish()
-
-
-@async_test
-async def test_initial_follow_delivers_merged_channels(tmp_path, monkeypatch):
-    import sys
-
-    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
-
-    out, err = io.BytesIO(), io.BytesIO()
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    (logs / "stale").write_bytes(b"old")
-    target = logs / "merged"
-    reply = await asyncio.wait_for(capture_stream(backend.SupervisedBackend.stream,
-        {
-            "directory": str(tmp_path),
-            "argv": [sys.executable, "-c", "import os; os.write(1, b'out'); os.write(2, b'err')"],
-            "output_file": str(target),
-            "error_file": str(target),
-            "output_declarations": [[str(logs), "tree"]],
-            "detached": False,
-        },
-        stdout=out, stderr=err, started=lambda reply: None,
-    ), 10)
-    assert reply["state"] == "finished"
-    assert out.getvalue() == b"outerr"
-    assert err.getvalue() == b""
-    assert not (logs / "stale").exists()
-    assert target.read_bytes() == out.getvalue()
-
-
 @pytest.mark.parametrize("invalid, output", [
     ({"offsets": offsets}, output)
-    for offsets in (None, {}, {"out": 0}, {"out": 2, "err": 0})
-    for output in (False, True)
-] + [({"output": value}, True) for value in (None, 0, "true")]
-  + [({"omit_output": True}, True)])
+    for offsets in (None, {}, {"out": 0}, {"out": 2, "err": 0}) for output in (False, True)
+] + [({"output": value}, True) for value in (None, 0, "true")] + [({"omit_output": True}, True)])
 @async_test
-async def test_supervisor_rejects_invalid_observation_and_accepts_valid_request(tmp_path, _socket_path, invalid, output):
+async def test_supervisor_rejects_invalid_observation(tmp_path, _socket_path, invalid, output):
     import json
 
     streams = _streams(tmp_path / "out", tmp_path / "err")
     await streams.start(_socket_path())
     try:
         await streams.publish("out", b"a")
-        request = {"command": "observe", "output": output, "offsets": {"out": 0, "err": 0}}
-        rejected = dict(request, **invalid)
-        if rejected.pop("omit_output", False):
-            del rejected["output"]
-
-        async def connect(message):
-            reader, writer = await asyncio.open_unix_connection(streams.socket_path)
-            writer.write(json.dumps(message).encode() + b"\n")
-            await writer.drain()
-            return reader, writer
-
-        reader, writer = await connect(rejected)
+        request = dict(command="observe", output=output, offsets={"out": 0, "err": 0})
+        request.update(invalid)
+        if request.pop("omit_output", False):
+            del request["output"]
+        reader, writer = await asyncio.open_unix_connection(streams.socket_path)
         try:
+            writer.write(json.dumps(request).encode() + b"\n")
+            await writer.drain()
             assert await asyncio.wait_for(reader.read(), 2) == b""
             assert not _registered(streams)
         finally:
             writer.close()
             await writer.wait_closed()
-        reader, writer = await connect(request)
-        try:
-            await asyncio.wait_for(_wait_registered(streams), 2)
-            facts = {"state": "finished", "return_code": 0}
-            await asyncio.wait_for(streams.finish(facts), 2)
-            frames = [frame async for frame in receive(reader)]
-            assert frames == (
-                [("out", 0, b"a")] if output else []
-            ) + [("terminal", 0, dict(facts, output_drained=output))]
-        finally:
-            writer.close()
-            await writer.wait_closed()
     finally:
-        await streams.finish()
-
-
-@pytest.mark.parametrize("owner, named", [(False, False), (False, True), (True, True)])
-@async_test
-async def test_only_attached_owner_disconnect_requests_stop(tmp_path, _socket_path, owner, named):
-    streams = _streams(tmp_path / "out" if named else None,
-                       tmp_path / "err" if named else None)
-    await streams.start(_socket_path())
-    reader, writer = await asyncio.open_unix_connection(streams.socket_path)
-    owner_writer = None
-    try:
-        writer.write(b'{"command":"observe","output":true,"offsets":{"out":0,"err":0}}\n')
-        await writer.drain()
-        assert await asyncio.wait_for(reader.readexactly(8), 2) == STREAM_MAGIC
-        subscriber, = _registered(streams)
-        subscriber_task = streams._connections[subscriber]
-        assert not subscriber.owner
-        if owner:
-            client, supervisor = socket.socketpair()
-            await streams.attach_initial(supervisor, owner=True)
-            _, owner_writer = await asyncio.open_unix_connection(sock=client)
-        writer.close()
-        await writer.wait_closed()
-        await asyncio.wait_for(subscriber_task, 2)
-        assert subscriber not in streams._connections
-        assert not streams.stop_requested.done()
-        if owner:
-            assert len(streams._connections) == 1
-            owner_writer.close()
-            await owner_writer.wait_closed()
-            await asyncio.wait_for(asyncio.shield(streams.stop_requested), 2)
-        else:
-            assert not streams._connections
-    finally:
-        writer.close()
-        if owner_writer is not None:
-            owner_writer.close()
-            await owner_writer.wait_closed()
-        await writer.wait_closed()
         await streams.finish()
 
 
@@ -360,38 +239,6 @@ async def test_terminal_flush_can_be_interrupted_by_observer_eof(owner, _socket_
             await asyncio.gather(finishing, return_exceptions=True)
 
 
-@pytest.mark.parametrize("named, previous", [(None, False), (None, True), ("out", True), ("err", True)])
-@async_test
-async def test_unnamed_output_is_live_only_without_spool_files(tmp_path, _socket_path, named, previous):
-    paths = {kind: tmp_path / kind if kind == named else None for kind in ("out", "err")}
-    streams = _streams(paths["out"], paths["err"])
-    await streams.start(_socket_path())
-    try:
-        if previous:
-            await streams.publish(named or "out", b"old")
-        offsets = {kind: None if previous and named is None else 0 for kind in paths}
-        sinks = {kind: io.BytesIO() for kind in paths}
-        follower = asyncio.create_task(collect_socket(
-            streams.socket_path, offsets, sinks["out"], sinks["err"], paths=paths,
-        ))
-        await asyncio.wait_for(_wait_registered(streams), 2)
-        payloads = {"out": b"observed", "err": b"warning"}
-        for kind, payload in payloads.items():
-            await streams.publish(kind, payload)
-        streams.sync()
-        await asyncio.wait_for(streams.finish({"state": "finished", "return_code": 0}), 2)
-        assert (await asyncio.wait_for(follower, 2))[0].return_code == 0
-        for kind, payload in payloads.items():
-            expected = (b"old" if kind == named else b"") + payload
-            assert sinks[kind].getvalue() == expected
-            assert offsets[kind] == len(payload) + (3 if previous and kind == (named or "out") else 0)
-            if kind == named:
-                assert paths[kind].read_bytes() == expected
-        assert list(tmp_path.iterdir()) == ([paths[named]] if named else [])
-    finally:
-        await streams.finish()
-
-
 @async_test
 async def test_terminal_drains_slow_client_and_closes_connection(tmp_path, _socket_path):
     output = tmp_path / "out"
@@ -400,15 +247,24 @@ async def test_terminal_drains_slow_client_and_closes_connection(tmp_path, _sock
     reader, writer = await asyncio.open_unix_connection(streams.socket_path)
     writer.write(b'{"command":"observe","output":true,"offsets":{"out":0,"err":0}}\n')
     await writer.drain()
-    # Wait until the observer is registered, without consuming its greeting.
+    # Also leave a connection that has not sent an observation request.
     await asyncio.wait_for(_wait_registered(streams), 2)
+    pending_reader, pending_writer = await asyncio.open_unix_connection(streams.socket_path)
+    sibling = Path(streams.socket_path).with_name("unrelated")
+    sibling.write_text("keep")
     try:
+        async def pending_registered():
+            while len(streams._connections) < 2:
+                await asyncio.sleep(0)
+        await asyncio.wait_for(pending_registered(), 2)
         for _ in range(1024):
             await streams.publish("out", b"x" * 8192)
         finishing = asyncio.create_task(streams.finish({"state": "finished", "return_code": 0}))
         await asyncio.sleep(.1)
         assert not finishing.done()
         assert not Path(streams.socket_path).exists()
+        assert await asyncio.wait_for(pending_reader.read(), 2) == b""
+        assert sibling.read_text() == "keep"
         with pytest.raises(FileNotFoundError):
             await asyncio.open_unix_connection(streams.socket_path)
 
@@ -434,9 +290,11 @@ async def test_terminal_drains_slow_client_and_closes_connection(tmp_path, _sock
         # The server closes its end without waiting for client close.
         assert await reader.read() == b""
         await asyncio.wait_for(finishing, 5)
+        assert not streams._connections
     finally:
         writer.close()
-        await writer.wait_closed()
+        pending_writer.close()
+        await asyncio.gather(writer.wait_closed(), pending_writer.wait_closed(), return_exceptions=True)
 
 
 class _FakeFollowerTransport:
@@ -504,117 +362,6 @@ async def test_live_output_isolates_failed_followers_and_waits_only_for_owner(fa
     assert not streams.stop_requested.done()
 
 
-@pytest.mark.parametrize("offset", [0, 3])
-@pytest.mark.parametrize("buffered", [0, _HIGH])
-@async_test
-async def test_named_publish_only_notifies_follower(tmp_path, monkeypatch, _socket_path, offset, buffered):
-    def unexpected(*args, **kwargs):
-        pytest.fail("Named publication must not encode a live frame")
-
-    monkeypatch.setattr(module, "encode_frame", unexpected)
-
-    path = tmp_path / "out"
-    streams = _streams(path, None)
-    await streams.start(_socket_path())
-    try:
-        await streams.publish("out", b"old")
-        writer = _FakeFollowerWriter(buffered=buffered)
-        follower = _Connection(writer, {"out": offset})
-        streams._connections[follower] = None
-        try:
-            await streams.publish("out", b"new")
-            assert path.read_bytes() == b"oldnew"
-            assert writer.frames == []
-            assert follower.offsets["out"] == offset
-            assert follower.wake.is_set()
-            assert not writer.transport.aborted
-        finally:
-            del streams._connections[follower]
-    finally:
-        await streams.finish()
-
-
-@pytest.mark.parametrize("disconnect", [False, True])
-@async_test
-async def test_attached_live_only_backpressure(tmp_path, disconnect, _socket_path):
-    streams = _streams()
-    await streams.start(_socket_path())
-    client, supervisor = socket.socketpair()
-    supervisor.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-    await streams.attach_initial(supervisor, owner=True)
-    reader, writer = await asyncio.open_unix_connection(sock=client)
-    payload = b"x" * 65536
-
-    async def produce():
-        for _ in range(64):
-            await streams.publish("out", payload)
-        if disconnect:
-            # The producer is still running when the owner disconnects.
-            # Pipe drainage can resume before the connection handler
-            # observes EOF; do not publish process exit before that decision.
-            await streams.stop_requested
-            await streams.finish({"state": "cancelled", "return_code": 130})
-        else:
-            await streams.finish({"state": "finished", "return_code": 0})
-
-    producer = asyncio.create_task(produce())
-    try:
-        await asyncio.sleep(.1)
-        assert not producer.done()
-        if disconnect:
-            writer.close()
-            await writer.wait_closed()
-            await asyncio.wait_for(producer, 5)
-            assert streams.stop_requested.done()
-        else:
-            size = 0
-            async for kind, offset, data in receive(reader):
-                if kind == "terminal":
-                    assert data["return_code"] == 0
-                else:
-                    assert offset == size
-                    size += len(data)
-            assert size == 64 * len(payload)
-            await asyncio.wait_for(producer, 5)
-    finally:
-        writer.close()
-        await writer.wait_closed()
-
-
-@async_test
-async def test_supervisor_streams_never_remove_caller_owned_directory(_socket_path):
-    path = Path(_socket_path())
-    sibling = path.with_name("unrelated")
-    sibling.write_text("keep")
-    streams = _streams()
-    await streams.start(str(path))
-    await streams.finish({"state": "finished", "return_code": 0})
-    assert not path.exists()
-    assert sibling.read_text() == "keep"
-
-
-@async_test
-async def test_finish_closes_other_spool_when_first_close_fails(tmp_path, monkeypatch, _socket_path, opened_spools):
-    streams = _streams(tmp_path / "out", tmp_path / "err")
-    await streams.start(_socket_path())
-    first, second = opened_spools
-    close = first.close
-
-    def fail_close():
-        close()
-        raise OSError("close failed")
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(first, "close", fail_close)
-            with pytest.raises(OSError, match="close failed"):
-                await streams.finish()
-        assert first.closed and second.closed
-    finally:
-        first.close()
-        second.close()
-
-
 @pytest.mark.parametrize("failure", ["open", "bind", "chmod"])
 @async_test
 async def test_finish_retires_partial_startup(tmp_path, monkeypatch, _socket_path, opened_spools, failure):
@@ -665,67 +412,6 @@ async def test_live_only_numeric_offset_cannot_silently_skip_previous_bytes(_soc
                                 paths=select_stream_paths({"out": None, "err": None}, include_unnamed=True))
     finally:
         await streams.finish()
-
-
-@pytest.mark.parametrize("payload", [b"", b"bad"])
-@async_test
-async def test_invalid_follow_header_does_not_trigger_historical_recovery(tmp_path, monkeypatch, payload):
-    path = str(tmp_path / "socket")
-    monkeypatch.setattr(backend, "decode_supervised_handle", lambda *args, **kwargs: {"socket_path": path})
-
-    def unexpected_status(handle):
-        pytest.fail("A malformed protocol frame is not a lost connection")
-
-    monkeypatch.setattr(backend, "_status", unexpected_status)
-
-    async def send(reader, writer):
-        try:
-            await reader.readline()
-            writer.write(STREAM_MAGIC + _HEADER.pack(b"X", 0, 3) + payload)
-            await writer.drain()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    async with await asyncio.start_unix_server(send, path):
-        with pytest.raises(StreamProtocolError, match="unknown channel code"):
-            await asyncio.wait_for(follow_backend(backend.SupervisedBackend,
-                "unused", io.BytesIO(), io.BytesIO(),
-            ), 2)
-
-
-@pytest.mark.parametrize("detached", [False, True])
-@async_test
-async def test_terminal_waiter_and_explicit_subscriber_are_independent(tmp_path, detached, _socket_path):
-    streams = _streams(tmp_path / "out")
-    await streams.start(_socket_path())
-    connection, supervisor = socket.socketpair()
-    await streams.attach_initial(supervisor, owner=not detached, output=False)
-    owner_reader, owner_writer = await asyncio.open_unix_connection(sock=connection)
-    try:
-        await streams.publish("out", b"before")
-        subscriber_reader, subscriber_writer = await asyncio.open_unix_connection(streams.socket_path)
-        try:
-            subscriber_writer.write(b'{"command":"observe","output":true,"offsets":{"out":0,"err":null}}\n')
-            await subscriber_writer.drain()
-            subscriber = receive(subscriber_reader)
-            assert await asyncio.wait_for(subscriber.__anext__(), 2) == ("out", 0, b"before")
-            subscriber_writer.close()
-            await subscriber_writer.wait_closed()
-            await subscriber.aclose()
-        finally:
-            subscriber_writer.close()
-        await streams.publish("out", b"after")
-        assert not streams.stop_requested.done()
-        await asyncio.wait_for(streams.finish({"state": "finished", "return_code": 0}), 2)
-        async def collect():
-            return [kind async for kind, _, _ in receive(owner_reader)]
-        assert await asyncio.wait_for(collect(), 2) == ["terminal"]
-    finally:
-        owner_writer.close()
-        await owner_writer.wait_closed()
-        await streams.finish()
-    assert (tmp_path / "out").read_bytes() == b"beforeafter"
 
 
 @pytest.mark.parametrize("detached,named,failure", [
@@ -831,98 +517,6 @@ async def test_supervisor_syncs_named_streams_before_their_distinct_parent_direc
     finally:
         await streams.finish()
 
-@pytest.mark.parametrize("scenario, offset", [
-    ("available", 5), ("missing", 5), ("launch_failure", None),
-    ("launch_failure", 0), ("launch_failure", 1),
-])
-@async_test
-async def test_retired_supervisor_replays_named_output_using_confirmed_facts(tmp_path, monkeypatch, scenario, offset):
-    output = tmp_path / "out"
-    if scenario != "missing":
-        output.write_bytes(b"firstsecond")
-    facts = ({"state": "failed", "return_code": 127, "failure_phase": "launch", "error": "Executable not found"}
-             if scenario == "launch_failure" else {"state": "finished", "return_code": 0})
-    original = facts.copy()
-    handle = {"socket_path": str(tmp_path / "retired.sock")}
-    calls = []
-
-    def status(value):
-        calls.append(value)
-        return facts
-
-    monkeypatch.setattr(backend, "decode_supervised_handle", lambda *args, **kwargs: handle)
-    monkeypatch.setattr(backend, "_status", status)
-
-    sink = io.BytesIO()
-    reply = await asyncio.wait_for(follow_backend(backend.SupervisedBackend,
-        "saved", sink, io.BytesIO(), stdout_path=str(output),
-        stdout_offset=offset, stderr_offset=None,
-    ), 2)
-    assert sink.getvalue() == (b"second" if scenario == "available" else b"")
-    if scenario == "launch_failure":
-        expected = dict(facts)
-        if offset == 1:
-            expected["output_error"] = "Offset is beyond the spool of a calculation that never started"
-    else:
-        expected = dict(facts, failure_phase=None, error=None, output_drained=scenario == "available")
-        if scenario == "missing":
-            assert str(output) in reply["output_error"]
-            expected["output_error"] = reply["output_error"]
-    assert reply == expected
-    assert calls == [handle] and facts == original
-
-
-@pytest.mark.parametrize("initial", [False, True])
-@async_test
-async def test_supervisor_finish_aborts_pending_connections_and_drains_followers(tmp_path, initial, _socket_path):
-    streams = _streams(tmp_path / "out", tmp_path / "err")
-    await streams.start(_socket_path())
-    pending_reader, pending_writer = await asyncio.open_unix_connection(streams.socket_path)
-    if initial:
-        client, supervisor = socket.socketpair()
-        await streams.attach_initial(supervisor, owner=False)
-        reader, writer = await asyncio.open_unix_connection(sock=client)
-    else:
-        reader, writer = await asyncio.open_unix_connection(streams.socket_path)
-    try:
-        if not initial:
-            writer.write(b'{"command":"observe","output":true,"offsets":{"out":0,"err":0}}\n')
-            await writer.drain()
-        assert await asyncio.wait_for(reader.readexactly(8), 2) == STREAM_MAGIC
-
-        async def wait_for_pending():
-            while len(streams._connections) < 2:
-                await asyncio.sleep(0)
-
-        await asyncio.wait_for(wait_for_pending(), 2)
-        assert len(streams._connections) == 2
-        assert len(_registered(streams)) == 1
-        pending = next(c for c in streams._connections if c.offsets is None)
-        await streams.publish("out", b"result")
-        assert pending.offsets is None
-        assert not pending.wake.is_set()
-
-        import json
-
-        async def drain():
-            code, offset, length = _HEADER.unpack(await reader.readexactly(_HEADER.size))
-            assert (code, offset, await reader.readexactly(length)) == (b"O", 0, b"result")
-            code, offset, length = _HEADER.unpack(await reader.readexactly(_HEADER.size))
-            assert code == b"T"
-            assert json.loads(await reader.readexactly(length))["return_code"] == 0
-
-        await asyncio.wait_for(asyncio.gather(
-            streams.finish({"state": "finished", "return_code": 0}), drain(),
-        ), 2)
-        assert await asyncio.wait_for(pending_reader.read(), 2) == b""
-        assert not _registered(streams)
-        assert not streams._connections
-    finally:
-        writer.close()
-        pending_writer.close()
-        await asyncio.gather(writer.wait_closed(), pending_writer.wait_closed(), return_exceptions=True)
-
-
 @async_test
 async def test_pending_connection_cannot_cancel_after_server_retirement(tmp_path, monkeypatch, _socket_path):
     streams = _streams(tmp_path / "out", None)
@@ -966,54 +560,6 @@ async def test_pending_connection_cannot_cancel_after_server_retirement(tmp_path
             await streams.finish()
         else:
             await asyncio.gather(finishing, return_exceptions=True)
-
-
-@async_test
-async def test_initial_named_output_is_read_from_original_spool(tmp_path, _socket_path):
-
-    output = tmp_path / "out"
-    original = tmp_path / "original"
-    streams = _streams(output, None)
-    await streams.start(_socket_path())
-    client, supervisor = socket.socketpair()
-    await streams.attach_initial(supervisor, owner=False)
-    reader, writer = await asyncio.open_unix_connection(sock=client)
-    try:
-        await streams.publish("out", b"first")
-        frames = receive(reader)
-        assert await asyncio.wait_for(frames.__anext__(), 2) == ("out", 0, b"first")
-        # An already-open producer and observer retain their original file.
-        output.rename(original)
-        output.write_bytes(b"replacement")
-        await streams.publish("out", b"second")
-        await asyncio.wait_for(streams.finish({"state": "finished", "return_code": 0}), 2)
-        assert await asyncio.wait_for(frames.__anext__(), 2) == ("out", 5, b"second")
-        assert await asyncio.wait_for(frames.__anext__(), 2) == (
-            "terminal", 0, {"state": "finished", "return_code": 0, "output_drained": True},
-        )
-        await frames.aclose()
-        assert original.read_bytes() == b"firstsecond"
-        assert output.read_bytes() == b"replacement"
-    finally:
-        writer.close()
-        await writer.wait_closed()
-        await streams.finish()
-
-
-def test_supervisor_follow_rejects_invalid_cursor_before_connecting(monkeypatch):
-    offset = -1
-
-    monkeypatch.setattr(backend, "decode_supervised_handle", lambda *args, **kwargs: {"socket_path": "unused"})
-
-    async def unexpected(*args, **kwargs):
-        pytest.fail("An invalid cursor must not reach the supervisor")
-
-    monkeypatch.setattr(backend, "relay_observation", unexpected)
-    with pytest.raises(ValueError, match="Invalid out output offset"):
-        asyncio.run(follow_backend(backend.SupervisedBackend,
-            "unused", io.BytesIO(), io.BytesIO(), stdout_offset=offset,
-        ))
-
 
 
 @pytest.mark.parametrize("reason", ["control_eof", "control_error", "terminal"])

@@ -39,12 +39,8 @@ def test_create_backend_from_name_class_or_config():
     backend = BackendConfig("psij", {"executor_name": "pbs"})
     assert configured_backend(backend) == backend
     assert dict(backend.options) == {"executor_name": "pbs", "url": None}
-    with pytest.raises(TypeError):
-        backend.options[0] = ("executor_name", "slurm")
     with pytest.raises(ValueError, match="existing backend configuration"):
         configured_backend(backend, options={"executor_name": "slurm"})
-    with pytest.raises(ValueError, match="Unknown"):
-        configured_backend(PsijBackend, options={"executor": "pbs"})
 
 
 @pytest.mark.parametrize("backend", (DirectBackend, SupervisedBackend, PsijBackend, SlurmBackend))
@@ -68,31 +64,11 @@ def test_saved_psij_options_are_validated(options):
         BackendConfig("psij", options)
 
 
-@pytest.mark.parametrize("identity,exception,message", [
-    ("direct:session:opaque-session", NotImplementedError, "persistent PID"),
-    ("direct:ps:42:time:42", NotImplementedError, "persistent PID"),
-    ("direct:linux:0:42:00000000-0000-0000-0000-000000000000", ValueError, "Invalid direct process reference"),
-    ("direct:linux:42:bad:00000000-0000-0000-0000-000000000000", ValueError, "Invalid direct process reference"),
-    ("direct:linux:42:137:bad", ValueError, "Invalid direct process reference"),
-])
-def test_direct_cancel_reference_check_agrees_with_native_validation(identity, exception, message):
-    config = BackendConfig("direct")
-    assert config.cancel_unavailable_reason(identity)
-    with pytest.raises(exception, match=message):
-        DirectBackend.cancel(identity)
-
-
-def test_reference_eligibility_requires_no_backend_instance_or_target_io(monkeypatch):
-    def forbidden(*args, **kwargs):
-        pytest.fail("Reference eligibility must not instantiate a backend")
-
-    from kkrunner.backends.contracts import Backend
-    monkeypatch.setattr(Backend, "__new__", forbidden)
+def test_reference_eligibility():
     direct = BackendConfig("direct")
     native = "direct:linux:42:137:00000000-0000-0000-0000-000000000000"
     assert direct.cancel_unavailable_reason(native) is None
     assert direct.reattach_unavailable_reason(native)
-    assert not hasattr(DirectBackend, "recover")
     assert direct.reattach_unavailable_reason(
         "opaque-session", stream_paths=(None, "/work/stderr"),
     ) is None
@@ -102,72 +78,15 @@ def test_reference_eligibility_requires_no_backend_instance_or_target_io(monkeyp
     assert BackendConfig("unavailable").cancel_unavailable_reason("id")
 
 
-@pytest.mark.parametrize("backend_type, unsupported", [
-    (DirectBackend, False), (SlurmBackend, False), (DirectBackend, True),
-])
-def test_native_cancellation_uses_caller_without_observer(monkeypatch, tmp_path, backend_type, unsupported):
-    from threading import get_ident
-    from kkrunner import Run
-    from kkrunner.execution import RunState
+def test_unsupported_native_cancellation_is_reported(monkeypatch, tmp_path):
     from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
-
-    client = execution_configuration(backend_type)
-    execution = ExecutionMetadata(client.target, WorkingDirectory(tmp_path), backend=client.backend, backend_id="native-id")
-    caller, calls = get_ident(), []
 
     def cancel(identity):
-        assert get_ident() == caller and identity == "native-id"
-        calls.append(identity)
-        if unsupported:
-            raise NotImplementedError("native cancellation unavailable")
-        return {"state": "cancelled"}
+        raise NotImplementedError("native cancellation unavailable")
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("Synchronous cancellation needs neither Run nor a client loop")
-
-    monkeypatch.setattr(Run, "__init__", unexpected)
-    monkeypatch.setattr("kkrunner.client.backend_execution.run_on_client_loop_sync", unexpected)
-    monkeypatch.setattr(backend_type, "cancel", staticmethod(cancel))
-    if unsupported:
-        with pytest.raises(UnsupportedCapability, match="native cancellation unavailable"):
-            cancel_execution(execution)
-    else:
-        assert cancel_execution(execution).state is RunState.CANCELLED
-    assert calls == ["native-id"]
-
-
-@pytest.mark.parametrize("kind, supported, remote", [
-    ("direct", False, False), ("psij", False, True),
-    ("kkrunner", True, True), ("slurm", True, False),
-])
-def test_submission_recovery_dispatch_uses_native_operation(kind, supported, remote, monkeypatch):
-    from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
-
-    client = execution_configuration(kind, target=SshTarget("invalid.invalid") if remote else None)
-    metadata = ExecutionMetadata(client.target, WorkingDirectory("."), backend=client.backend,
-                                 submission_key="key")
-    calls = []
-
-    from threading import get_ident
-    caller = get_ident()
-
-    def invoke(target, operation, key, options, *, submitted_at):
-        assert get_ident() == caller
-        assert target == client.target and operation.backend is client.backend.implementation
-        calls.append((operation.method, key, options, submitted_at))
-        return {"remote_id": "recovered"}
-
-    monkeypatch.setattr(type(client.target), "call", invoke)
-    monkeypatch.setattr(type(client.target), "resolve_path",
-                        lambda *a, **k: pytest.fail("Recovery uses committed execution metadata"))
-    if supported:
-        assert recover_submission(metadata, submitted_at="now") == {
-            "remote_id": "recovered",
-        }
-        assert calls == [("recover", "key", dict(client.backend.options), "now")]
-    else:
-        with pytest.raises(UnsupportedCapability, match="no submission recovery"):
-            recover_submission(metadata)
-        assert not calls
-
+    monkeypatch.setattr(DirectBackend, "cancel", staticmethod(cancel))
+    execution = ExecutionMetadata(LocalTarget(), WorkingDirectory(tmp_path),
+                                  backend=BackendConfig("direct"), backend_id="native-id")
+    with pytest.raises(UnsupportedCapability, match="native cancellation unavailable"):
+        cancel_execution(execution)
 

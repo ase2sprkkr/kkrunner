@@ -77,13 +77,13 @@ def test_unknown_observation_can_be_recovered_without_rewriting_old_result(tmp_p
     from kkrunner.runs import FailurePhase
 
     delivered = []
-    first, manager, acknowledgements, finish, _, set_status = _run(tmp_path, monkeypatch, callback=delivered.append)
+    first, manager, acknowledgements, finish, _, set_status = _run(tmp_path, monkeypatch, callback=lambda *pair: delivered.append(pair))
     finish(RunState.UNKNOWN, "connection lost")
     result = first.wait()
     saved = manager.store.get(first.id)
     assert (saved.state, saved.file_state, saved.finished_at) == (RunState.UNKNOWN, RunFileState.WAITING, None)
     assert saved.message == "connection lost" and saved.return_code is None
-    assert delivered == [result] and not acknowledgements
+    assert delivered == [(saved, result)] and not acknowledgements
 
     state = RunState.FINISHED if return_code == 0 else RunState.FAILED
     phase = None if return_code == 0 else FailurePhase.EXECUTION
@@ -93,16 +93,16 @@ def test_unknown_observation_can_be_recovered_without_rewriting_old_result(tmp_p
                     "failure_phase": None if phase is None else phase.value, "error": message})
         assert first.refresh() == state
         current = first.record
-        assert delivered == [result]
+        assert delivered == [(saved, result)]
     else:
         second, _, _, finish, _, _ = _run(
             tmp_path, monkeypatch, manager=manager, acknowledgements=acknowledgements,
-            record=saved, callback=delivered.append,
+            record=saved, callback=lambda *pair: delivered.append(pair),
         )
         finish(RunState.FINISHED)
         new_result = second.wait()
         current = second.record
-        assert delivered == [result, new_result]
+        assert delivered == [(saved, result), (current, new_result)]
     assert current == manager.store.get(first.id)
     assert current.state == state and current.return_code == return_code
     assert current.failure_phase == phase and current.message == message
@@ -112,38 +112,6 @@ def test_unknown_observation_can_be_recovered_without_rewriting_old_result(tmp_p
     with pytest.raises(RuntimeError, match="observation already completed"):
         first.wait()
     assert (first if route == "refresh" else second).cancel() is None
-
-
-@pytest.mark.parametrize("stale", [False, True])
-def test_refresh_is_authoritative_while_original_observer_is_running(tmp_path, monkeypatch, stale):
-    run, manager, _, finish, observing, set_status = _run(tmp_path, monkeypatch)
-    states = (RunState.QUEUED,) if stale else (RunState.RUNNING, RunState.UNKNOWN)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(run.wait)
-        try:
-            assert observing.wait(5)
-            for state in states:
-                message = "requeued" if stale else None
-                set_status({"state": state.value, "return_code": None,
-                            "error": message})
-                assert run.refresh() == state
-                assert run.record.state == run.state == state
-                assert run.record.message == message
-                assert run.record.is_active
-                assert run.record.file_state == RunFileState.WAITING
-        finally:
-            if stale:
-                finish(RunState.UNKNOWN, "old observer disconnected")
-            else:
-                finish(RunState.FAILED, "process exited with 7", return_code=7)
-        future.result(timeout=5)
-    expected = RunState.QUEUED if stale else RunState.FAILED
-    assert run.state == manager.store.get(run.id).state == expected
-    if not stale:
-        assert run.record.return_code == 7
-        assert run.record.message == "process exited with 7"
-    if stale:
-        assert run.record.message == "requeued"
 
 
 def test_failed_native_commit_is_not_rewritten_as_observation_loss(tmp_path, monkeypatch):

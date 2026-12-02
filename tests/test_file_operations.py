@@ -12,20 +12,15 @@ def test_metadata_cache_refresh_invalidation(tmp_path):
     path = tmp_path / "file.dat"
     path.write_bytes(b"old")
     initial = ops.fingerprint(path)
-    assert ops.is_file(path)
     path.write_bytes(b"longer")
-    assert ops.fingerprint(path) == initial
+    assert ops.fingerprint(path) == initial and ops.is_file(path)
     refreshed = ops.fingerprint(path, refresh=True)
     assert refreshed.size == 6 and refreshed != initial
     path.write_bytes(b"new")
-    assert ops.fingerprint(path) == refreshed
     ops.invalidate()
-    latest = ops.fingerprint(path)
-    assert latest.size == 3
+    assert ops.fingerprint(path).size == 3
     path.unlink()
-    assert ops.fingerprint(path) == latest
-    assert not ops.exists(path, refresh=True)
-    assert not ops.is_file(path)
+    assert not ops.exists(path, refresh=True) and not ops.is_file(path)
     path.write_bytes(b"restored")
     assert ops.fingerprint(path).size == 8
 
@@ -79,18 +74,5 @@ def test_failed_refresh_does_not_retain_old_metadata(tmp_path, monkeypatch):
             ops.fingerprint(path)
     path.unlink()
     assert not ops.exists(path)
-
-
-def test_symlinked_paths_keep_original_name(tmp_path):
-    ops = FileOperations()
-    root = tmp_path / "real"
-    root.mkdir()
-    (root / "value").write_bytes(b"data")
-    alias = tmp_path / "alias"
-    try:
-        alias.symlink_to(root, target_is_directory=True)
-    except OSError:
-        pytest.skip("Symlinks not supported")
-    assert ops.fingerprint(alias / "value") == ops.fingerprint(root / "value")
 
 

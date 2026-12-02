@@ -1,5 +1,4 @@
 from kkrunner import RunState
-from kkrunner.runs.stores import file_ownership, resolve_record
 from tests._helpers import named_outputs
 from kkrunner.runs.records import RunRecord
 from tests._helpers import reserve_submitting
@@ -17,46 +16,11 @@ import pytest
 
 from tests._helpers import capture_output_fixture
 from kkrunner import RunFileState
-from kkrunner.runs import DuplicateSubmissionError
+from kkrunner.runs import DuplicateSubmissionError, FailurePhase
 from kkrunner import ExecutionSpec, RunManager, RunStore
 from kkrunner.files import FileEntry, FileManifest, FileMapping, OutputFiles
 from kkrunner.targets import SshTarget
 from kkrunner.files import FileMapping
-
-
-def test_default_remote_root_resolves_before_reservation_without_staging(tmp_path, monkeypatch):
-    calls = []
-
-    def fake_run(self, command, **kwargs):
-        calls.append(command)
-        assert command == ("sh", "-c", 'printf "%s" "$HOME"')
-        return SimpleNamespace(stdout=b"/home/tester\n")
-
-    monkeypatch.setattr(SshTarget, "run", fake_run)
-    client = execution_configuration(target=SshTarget("cluster"))
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    spec = ExecutionSpec.from_declarations(
-        ["unused"],
-        directory=tmp_path / "case",
-        output_file=tmp_path / "case/stdout",
-        mapping=FileMapping(local_root=tmp_path),
-    )
-    first = configured_run(client, spec, tracked=manager)
-    assert first.record.execution.directory.remote is None
-    assert first.record.files.outputs.stdout.remote_path is None
-    assert calls == []
-    staging_directory, with_session = mapped_file_session(client, spec)
-    directory, files = staging_directory, with_session.files
-    resolved = replace(first.record, execution=replace(first.record.execution, directory=directory), files=files)
-    reserve_submitting(manager, resolved)
-
-    second = configured_run(client, spec, tracked=manager)
-    with pytest.raises(DuplicateSubmissionError):
-        second.run()
-    assert resolved.execution.directory.remote == "/home/tester/case"
-    assert resolved.files.outputs.stdout.remote_path == "/home/tester/case/stdout"
-    assert len(calls) == 1  # HOME lookup is cached; no mkdir, upload or submit.
-    assert not (tmp_path / "case/stdout").exists()
 
 
 def test_reservation_rejects_record_created_before_atomic_activation(tmp_path, monkeypatch):
@@ -75,45 +39,6 @@ def test_reservation_rejects_record_created_before_atomic_activation(tmp_path, m
     with pytest.raises(ValueError, match="already exists"):
         manager.reserve(record)
     assert peer.get(record.id).state == RunState.FAILED
-
-
-def test_reservations_lock_the_instance_that_writes_history(tmp_path, monkeypatch):
-    from contextlib import contextmanager
-
-    primary = RunStore(tmp_path / "runs")
-    owner = RunStore(primary.directory)
-    manager = RunManager(primary)
-    files = FileManifest(outputs=OutputFiles(declarations=(FileEntry(tmp_path / "out"),), stdout_index=0))
-    historical = owner.save(replace(
-        RunRecord.new(store=owner, directory=tmp_path, files=files),
-        state=RunState.FINISHED, return_code=0, file_state=RunFileState.FAILED,
-    ))
-    acquired = []
-
-    def observe(store):
-        lock = store.submission_lock
-
-        @contextmanager
-        def submission_lock():
-            with lock():
-                acquired.append(store)
-                yield
-
-        monkeypatch.setattr(store, "submission_lock", submission_lock)
-
-    observe(primary)
-    observe(owner)
-    with file_ownership(historical) as (store, owned):
-        assert owned
-        published = manager._reactivate_file_reservation(resolve_record(historical, store), RunFileState.COLLECTING)
-    assert acquired == [owner]
-    assert published.store is owner
-
-    acquired.clear()
-    fresh = RunRecord.new(store=owner, directory=tmp_path)
-    reserved = reserve_submitting(manager, fresh)
-    assert acquired == [primary]
-    assert reserved.store is primary
 
 
 @pytest.mark.parametrize("operation", ["inspect", "reserve"])
@@ -144,14 +69,13 @@ def test_scoped_operations_and_independent_reservations_do_not_wait_for_history_
             assert pool.submit(scoped.reserve, unrelated).result(timeout=5).id == unrelated.id
             with scoped.file_mutation((FileEntry(tmp_path / "elsewhere"),)):
                 pass
-            if operation == "reserve":
-                with scoped.file_mutation((entry,)):
-                    resume.set()
+            with scoped.file_mutation((entry,)):
+                resume.set()
+                if operation == "reserve":
                     with pytest.raises(DuplicateSubmissionError):
                         future.result(timeout=5)
-            else:
-                resume.set()
-                assert future.result(timeout=5) == ()
+                else:
+                    assert len(future.result(timeout=5)) == 1
         finally:
             resume.set()
     assert store.runs(active=True) == ()

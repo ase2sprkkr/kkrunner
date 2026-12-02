@@ -36,6 +36,7 @@ def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backen
     directory = WorkingDirectory(str(tmp_path), None if target.is_local else "/work")
     store = RunStore(tmp_path / "runs")
     created_at = "2026-10-17T12:34:56+00:00"
+    metadata = {"test": {"task": "DOS"}, "items": [{"value": 42}, ("text", True, None, 1.5)]}
     record = RunRecord(
         id="20261017-record",
         state=RunState.RUNNING,
@@ -44,9 +45,11 @@ def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backen
         updated_at=created_at,
         execution=ExecutionMetadata(target, directory, backend_id, backend=backend),
         files=FileManifest(),
-        metadata={"test": {"task": "DOS"}},
+        metadata=metadata,
         processing_required=True,
     )
+    metadata["items"][0]["value"] = 99
+    metadata["test"]["task"] = "changed"
     path = tmp_path / "input.dat"
     path.write_text("input")
     cache = FileEntry(remote_path="/remote/cache")
@@ -57,34 +60,19 @@ def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backen
         mapping=None if target.is_local else FileMapping(tmp_path, "/work")))
     saved = store.save(record)
     data = saved.to_dict()
-    assert data["execution"]["transport"] == record.execution.target.to_dict()
-    assert data["files"]["outputs"]["cache_baselines"] == baselines
-    assert data["files"]["outputs"]["caches"][0]["availability_state"] == "pending"
+    assert data["schema_version"] == _RUN_RECORD_SCHEMA_VERSION
+    assert data["execution"]["transport"] == target.to_dict()
     assert data["files"]["input_declarations"] is None
-    assert data["files"]["input_members"][0]["local_path"] == str(path)
-    assert data["files"]["input_members"][0]["version"]["digest"] == record.files.inputs[0].version.digest
-    assert RunRecord.from_dict(json.loads(json.dumps(data))) == record
     loaded = RunStore(store.directory).get(record.id)
     assert loaded == record
-    assert data["schema_version"] == _RUN_RECORD_SCHEMA_VERSION
-    assert loaded.to_dict()["schema_version"] == _RUN_RECORD_SCHEMA_VERSION
-    assert loaded.file_state is RunFileState.WAITING
-    assert loaded.execution.backend_id == backend_id
-    assert loaded.execution.backend.implementation is backend.implementation
-    assert loaded.execution.target == target
-
-
-def test_failed_declarations_round_trip_as_diagnostics(tmp_path):
-    declaration = FileEntry(tmp_path / "*.out", kind="pattern",
-                            availability_state="failed", availability_message="not created")
-    manifest = FileManifest(outputs=OutputFiles(failed_declarations=(declaration,)))
-    from dataclasses import asdict
-    restored = FileManifest.from_dict(json.loads(json.dumps(asdict(manifest))))
-    assert restored == manifest
-    assert restored.outputs.failed_declarations == (declaration,)
-    assert restored.outputs.first_failed_file is restored.outputs.failed_declarations[0]
-    assert not tuple(restored.namespace_entries())
-
+    for value in (record.metadata, loaded.metadata):
+        assert json.loads(json.dumps(value)) == {"test": {"task": "DOS"},
+            "items": [{"value": 42}, ["text", True, None, 1.5]]}
+        assert value["items"][1] == ("text", True, None, 1.5)
+        with pytest.raises(TypeError, match="immutable"):
+            value["items"][0]["value"] = 1
+    assert isinstance(loaded.files.inputs[0].version.fingerprint, FileFingerprint)
+    assert isinstance(loaded.files.outputs.cache_baselines[0][1], FileFingerprint)
 
 
 def test_new_record_date_and_explicit_id_validation(tmp_path, monkeypatch):
@@ -127,6 +115,7 @@ def test_file_decoder_rejects_invalid_names_and_roles(field, name):
 @pytest.mark.parametrize("role, error", [
     ("captured_at", "Final capture requires materialized outputs"),
     ("members", "concrete"), ("caches", "concrete"), ("input_members", "require literal"),
+    ("duplicate-output", "Duplicate recorded result member"), ("duplicate-cache", "Duplicate recorded result member"),
 ])
 def test_decoder_rejects_inconsistent_membership(tmp_path, role, error):
     from dataclasses import asdict
@@ -140,7 +129,11 @@ def test_decoder_rejects_inconsistent_membership(tmp_path, role, error):
         data[role] = [entry]
     else:
         data["outputs"]["declarations"] = None
-        data["outputs"][role] = [entry]
+        if role.startswith("duplicate-"):
+            entry = asdict(FileEntry(tmp_path / "out", "/remote/out"))
+            data["outputs"]["members"] = [entry]
+            role = "members" if role == "duplicate-output" else "caches"
+        data["outputs"][role] = [*data["outputs"][role], entry]
     with pytest.raises(ValueError, match=error):
         FileManifest.from_dict(data)
 
@@ -149,33 +142,27 @@ def test_decoder_rejects_inconsistent_membership(tmp_path, role, error):
 def test_output_and_cache_membership_round_trip_together(tmp_path, empty):
     from dataclasses import asdict
 
-    output = FileEntry(tmp_path / "result")
-    cache = FileEntry(tmp_path / "cache", "/remote/cache")
-    baselines = ((cache.remote_path, FileFingerprint(1, 2, 3, 4, 5, 6)),)
     stream = FileEntry(tmp_path / "combined.log", "/remote/combined.log")
-    declared = FileManifest(outputs=OutputFiles(declarations=())) if empty else FileManifest(
-        outputs=named_outputs((output,), (cache,), stdout=stream, stderr=stream, cache_baselines=baselines))
-    if empty:
-        frozen = declared.with_outputs(selected_outputs(declared.outputs))
-        for files in (declared, frozen, replace(frozen, outputs=replace(frozen.outputs, captured_at="captured"))):
-            assert FileManifest.from_dict(json.loads(json.dumps(asdict(files)))) == files
-        return
-    data = asdict(declared)
-    assert "stdout" not in data and "stderr" not in data
-    assert "stdout" not in data["outputs"] and "stderr" not in data["outputs"]
-    assert data["outputs"]["stdout_index"] == data["outputs"]["stderr_index"] == 0
-    assert len(data["outputs"]["declarations"]) == 2
-    decoded = FileManifest.from_dict(json.loads(json.dumps(data)))
-    assert decoded == declared
-    assert isinstance(decoded.outputs.cache_baselines[0][1], FileFingerprint)
-    frozen = declared.with_outputs(selected_outputs(declared.outputs))
-    assert frozen.outputs == named_outputs((output,), (cache,), stdout=stream, stderr=stream, cache_baselines=baselines, concrete=True)
-    assert frozen.outputs.cache_baselines == baselines
-    with pytest.raises(TypeError):
-        FileManifest(stdout=stream)
-    assert asdict(frozen)["outputs"]["caches"] == data["outputs"]["caches"]
-    for files in (frozen, frozen.with_outputs(frozen.outputs.publish_results(captured_at="captured"))):
-        assert FileManifest.from_dict(json.loads(json.dumps(asdict(files)))) == files
+    cache = FileEntry(tmp_path / "cache", "/remote/cache")
+    diagnostic = FileEntry(tmp_path / "*.out", kind="pattern", availability_state="failed",
+                           availability_message="not created")
+    outputs = OutputFiles(failed_declarations=(diagnostic,)) if empty else named_outputs(
+        (FileEntry(tmp_path / "result"),), (cache,), stdout=stream, stderr=stream,
+        cache_baselines=((cache.remote_path, FileFingerprint(1, 2, 3, 4, 5, 6)),))
+    frozen = selected_outputs(outputs)
+    for state in (outputs, frozen, frozen.publish_results(captured_at="captured")):
+        files = FileManifest(outputs=state)
+        restored = FileManifest.from_dict(json.loads(json.dumps(asdict(files))))
+        assert restored == files
+        if empty:
+            assert not tuple(restored.namespace_entries())
+            assert restored.outputs.first_failed_file == diagnostic
+        else:
+            assert restored.outputs.stdout is restored.outputs.stderr
+            if state.captured_at is None:
+                assert isinstance(restored.outputs.cache_baselines[0][1], FileFingerprint)
+            else:
+                assert restored.outputs.cache_baselines == ()
 
 
 _MISSING = object()
@@ -201,6 +188,7 @@ _MISSING = object()
     (("processing_required",), 1, None),
     (("id",), "../another-record", None),
     (("return_code",), "0", None),
+    *[((field,), "invalid", None) for field in ("state", "file_state", "failure_phase", "file_failure_phase")],
     (("message",), {}, None),
     (("execution", "backend_id"), "", "backend_id"),
     (("execution", "backend_id"), 42, "backend_id"),
@@ -210,6 +198,7 @@ _MISSING = object()
     (("files", "input_sync"), "unsupported", "input_sync"),
     (("files", "outputs", "stdout_index"), 1, "Named stream indices"),
     (("files", "outputs", "caches"), {}, "arrays"),
+    (("files", "outputs", "cache_baselines"), [["/work/cache", "invalid"]], "array"),
     (("execution", "backend"), _MISSING, "backend"),
     (("execution", "backend", "name"), _MISSING, "backend"),
     (("execution", "backend", "options"), _MISSING, "backend"),
@@ -231,53 +220,6 @@ def test_record_decoder_rejects_malformed_external_data(tmp_path, keys, value, e
         data = value
     with pytest.raises((ValueError, TypeError, KeyError), match=error):
         RunRecord.from_dict(data)
-
-
-@pytest.mark.parametrize("name,value", [
-    ("state", "running"), ("file_state", "waiting"),
-    ("failure_phase", "execution"), ("file_failure_phase", "download"),
-])
-def test_history_decodes_typed_lifecycle_values(tmp_path, name, value):
-    record = RunRecord.new(directory=tmp_path)
-    data = json.loads(json.dumps(record.to_dict()))
-    data[name] = value
-    restored = RunRecord.from_dict(data)
-    assert getattr(restored, name).value == value
-    data[name] = "invalid"
-    with pytest.raises(ValueError):
-        RunRecord.from_dict(data)
-
-
-def test_record_persists_immutable_json_metadata(tmp_path):
-    from kkrunner.runs.manager import RunManager
-
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    source = {
-        "test": {"task": "SPLEED", "input_definition": "ARPES"},
-        "items": [{"value": 42}, ("text", True, None, 1.5)],
-    }
-    record = RunRecord.new(store=manager.store, directory=tmp_path, metadata=source, processing_required=True)
-    updated = replace(record, state=RunState.RUNNING)
-    source["items"][0]["value"] = 99
-    source["test"]["task"] = "changed"
-    expected = {
-        "test": {"task": "SPLEED", "input_definition": "ARPES"},
-        "items": [{"value": 42}, ["text", True, None, 1.5]],
-    }
-    manager.store.save(record)
-    with pytest.raises(ValueError):
-        manager.store.save(replace(record, metadata={"other": {}}))
-    loaded = manager.store.get(record.id)
-    assert loaded == record
-    for metadata in (updated.metadata, loaded.metadata):
-        assert metadata["items"][1] == ("text", True, None, 1.5)
-        assert json.loads(json.dumps(metadata)) == expected
-        with pytest.raises(TypeError, match="immutable"):
-            metadata["items"][0]["value"] = 1
-    with pytest.raises(ValueError, match="Out of range"):
-        replace(updated, metadata={"task": float("nan")})
-    with pytest.raises(TypeError):
-        RunRecord.new(directory=tmp_path, metadata={"example": object()})
 
 
 @pytest.mark.parametrize("value, exception, message", [

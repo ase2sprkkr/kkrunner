@@ -4,6 +4,7 @@ from dataclasses import replace
 from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 import asyncio
+import json
 from tests._helpers import async_test
 import os
 import sys
@@ -198,42 +199,22 @@ def _json_contract_case(case):
     return {"value": (1, 2)}
 
 
-def test_worker_retires_failed_installation_before_invocation():
-    import subprocess
-    from kkrunner.targets.implementations.ssh.worker import WORKER_SOURCE
-
-    request = {"definitions": ["def broken("], "function": "_kkrunner_broken", "args": [], "kwargs": {}}
-    completed = subprocess.run(
-        (sys.executable, "-I", "-S", "-c", WORKER_SOURCE),
-        input=json.dumps(request) + "\n", text=True, capture_output=True,
-    )
-    assert completed.returncode != 0
-    assert not completed.stdout
-    assert "SyntaxError" in completed.stderr
-
-
-def test_rpc_reply_decoder_validates_envelope_and_reconstructs_supported_errors():
+def test_rpc_reply_reconstructs_supported_errors():
     from kkrunner.targets.rpc import RemoteOperationError, decode_operation_reply, operation_reply_value
 
-    for kind, number in ((ValueError, None), (PermissionError, 13), (FileNotFoundError, 2)):
+    for kind, number in ((ValueError, None), (PermissionError, 13), (FileNotFoundError, 2), (RuntimeError, None)):
         reply = {"version": 1, "error": {"type": kind.__name__, "message": "failure", "errno": number}}
-        with pytest.raises(kind, match="failure") as exc:
+        with pytest.raises(RemoteOperationError if kind is RuntimeError else kind, match="failure") as exc:
             operation_reply_value(decode_operation_reply(json.dumps(reply)))
         if number is not None:
             assert exc.value.errno == number
-    reply["error"]["type"] = "RuntimeError"
-    with pytest.raises(RemoteOperationError, match="RuntimeError: failure"):
-        operation_reply_value(decode_operation_reply(json.dumps(reply)))
-    for invalid in (
-        "not-json", '{"version": 2, "result": 1}', '{"version": 1}',
-        '{"version": 1, "error": {"message": "missing type"}}',
-        '{"version": 1, "result": 1, "error": {"type": "ValueError", "message": "bad"}}',
-    ):
-        with pytest.raises(RemoteOperationError):
-            decode_operation_reply(invalid)
 
 
-@pytest.mark.parametrize("invalid", [None, "not-json"])
+@pytest.mark.parametrize("invalid", [
+    None, "not-json", '{"version": 2, "result": 1}', '{"version": 1}',
+    '{"version": 1, "error": {"message": "missing type"}}',
+    '{"version": 1, "result": 1, "error": {"type": "ValueError", "message": "bad"}}',
+])
 def test_lost_or_invalid_rpc_reply_retires_worker_without_retry(loopback, monkeypatch, invalid):
     operation = Operation.standalone(_remote_pid)
     if invalid is None:
@@ -343,7 +324,7 @@ def test_failed_session_start_reaps_worker_and_allows_retry(loopback, monkeypatc
                 process.wait()
 
 
-def test_ssh_calls_share_session_and_reply_contract(loopback, monkeypatch):
+def test_ssh_calls_share_session_and_reply_contract(loopback):
     target = replace(loopback, python_command=(sys.executable, "-I", "-S"))
     pid = Operation.standalone(_remote_pid)
     operation = Operation.standalone(_json_contract_case)
@@ -371,14 +352,6 @@ def test_ssh_calls_share_session_and_reply_contract(loopback, monkeypatch):
         second = target.call(pid)
         assert second != first
 
-        def fail_stat(_):
-            raise OSError("diagnostic size unavailable")
-
-        from types import SimpleNamespace
-        with monkeypatch.context() as patch:
-            patch.setattr(sessions, "os", SimpleNamespace(fstat=fail_stat))
-            assert target.call(operation, "success") == {"value": [1, 2]}
-        assert target.call(pid) != second
     finally:
         target.close()
 

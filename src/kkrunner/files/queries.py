@@ -21,8 +21,8 @@ def _sources(sources):
 
 @portable
 @depends_on(open_regular_file, stat_identity)
-def observe_file_contents(path, before=None):
-    """Return the final path fingerprint and a digest only for stable contents."""
+def observe_file_contents(path, before=None, *, digest=True, sync=False):
+    """Read and optionally synchronize one stable opened file."""
     import errno
     import hashlib
     import os
@@ -36,13 +36,21 @@ def observe_file_contents(path, before=None):
         opened = stat_identity(info)
         before = opened if before is None else before
         content_digest = None
-        if opened == before:
-            digest = hashlib.sha256()
+        stable = opened == before
+        if stable and digest:
+            hasher = hashlib.sha256()
             while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-            if stat_identity(os.fstat(stream.fileno())) == before:
-                content_digest = digest.hexdigest()
-    after = stat_identity(os.stat(path))
+                hasher.update(chunk)
+            stable = stat_identity(os.fstat(stream.fileno())) == before
+            if stable:
+                content_digest = hasher.hexdigest()
+        if sync and stable:
+            os.fsync(stream.fileno())
+        elif sync and not digest:
+            raise OSError(errno.EAGAIN, "File changed before synchronization", path)
+        after = stat_identity(os.stat(path))
+        if sync and stable and after != before:
+            raise OSError(errno.EAGAIN, "File changed during synchronization", path)
     return after, content_digest if after == before else None
 
 
@@ -148,28 +156,32 @@ def query_files(sources, *, digest=False):
 
 @portable
 @depends_on(_file_kind)
-def directory_entries(root):
-    """Walk a complete tree in stable order without following symlinks.
-
-    A read failure is not an empty directory. Discovery and cleanup must
-    reject incomplete traversal.
-    """
+def directory_entries(root, *, metadata=True):
+    """Walk in stable order, observing full metadata only when requested."""
     import os
 
-    def read_error(error):
-        raise error
-
-    for current, dirs, files in os.walk(root, followlinks=False, onerror=read_error):
-        dirs.sort()
-        for name in sorted((*dirs, *files)):
-            path = os.path.join(current, name)
-            info = os.lstat(path)
-            yield os.path.relpath(path, root), _file_kind(info.st_mode), info
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        if current != root and os.path.islink(current):
+            continue
+        dirs = []
+        with os.scandir(current) as scan:
+            for entry in sorted(scan, key=lambda entry: entry.name):
+                info = os.lstat(entry.path) if metadata else None
+                kind = (_file_kind(info.st_mode) if metadata else
+                        "directory" if entry.is_dir(follow_symlinks=False) else
+                        "file" if entry.is_file(follow_symlinks=False) else
+                        "symlink" if entry.is_symlink() else "other")
+                yield entry.path, kind, info
+                if kind == "directory":
+                    dirs.append(entry.path)
+        pending.extend(reversed(dirs))
 
 
 @portable
 @depends_on(directory_entries)
-def _directory_members(paths, *, boundary, real_root, observe):
+def _directory_members(paths, *, boundary, real_root, observed, metadata):
     """Discover prepared trees once, preserving requested membership."""
     import errno
     import os
@@ -207,13 +219,12 @@ def _directory_members(paths, *, boundary, real_root, observe):
             if not stat.S_ISDIR(info.st_mode):
                 raise ValueError(f"Declared directory is not a directory: {path}")
             members = [(path, "directory")]
-            observe(os.fspath(path), "directory", info)
-            for relative, kind, info in directory_entries(path):
-                member = path / relative
+            observed[os.fspath(path), False] = "directory", info
+            for name, kind, info in directory_entries(path, metadata=metadata):
                 if kind not in ("file", "directory"):
-                    raise ValueError(f"Invalid directory member: {member}")
-                members.append((member, kind))
-                observe(os.fspath(member), kind, info)
+                    raise ValueError(f"Invalid directory member: {name}")
+                members.append((Path(name), kind))
+                observed[name, False] = kind, info
         trees[path] = members
 
     return {value: [(os.fspath(member), kind) for member, kind in trees[path]]
@@ -255,35 +266,27 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False, dige
 
     observed = {}
 
-    def remember(path, kind, info):
-        observed[path] = kind if digest is None else info
-
     trees = _directory_members(
         (literal(path) for path, kind in declarations if kind == "tree"),
-        boundary=boundary, real_root=real_root, observe=remember,
+        boundary=boundary, real_root=real_root, observed=observed, metadata=digest is not None,
     )
-    observed.update((path, None) for path, members in trees.items() if not members)
+    observed.update(((path, False), (None, None)) for path, members in trees.items() if not members)
     expanded = expand_file_patterns(
         (path for path, kind in declarations if kind == "pattern"), boundary=boundary,
     )
-    followed = {}
-
-    def kind_of(info):
-        return _file_kind(info.st_mode) if digest is not None and info is not None else info
-
     def observe(path, *, follow=False):
         if follow:
-            info = observe(path)
-            if kind_of(info) != "symlink":
-                return info
-        observations = followed if follow else observed
-        if path not in observations:
+            item = observe(path)
+            if item[0] != "symlink":
+                return item
+        key = path, follow
+        if key not in observed:
             try:
                 info = (os.stat if follow else os.lstat)(path)
-                observations[path] = info if digest is not None else _file_kind(info.st_mode)
+                observed[key] = _file_kind(info.st_mode), info
             except (FileNotFoundError, NotADirectoryError):
-                observations[path] = None
-        return observations[path]
+                observed[key] = None, None
+        return observed[key]
 
     @cache
     def resolve(path):
@@ -295,7 +298,7 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False, dige
         return actual
 
     def regular(path, *, pattern):
-        kind = kind_of(observe(path, follow=True))
+        kind, _ = observe(path, follow=True)
         if real_root is not None and kind is not None:
             actual = resolve(path)
             if pattern and reject_file_aliases and kind == "file" and os.fspath(actual) != path:
@@ -315,7 +318,7 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False, dige
                 if ".." in relative.parts:
                     raise ValueError(f"File outside source root: {member}")
             if kind == "directory":
-                actual = kind_of(observe(member))
+                actual, _ = observe(member)
                 if actual == "directory" and real_root is not None:
                     resolve(member)
                 members = [(member, "directory")] if actual == "directory" else []
@@ -325,7 +328,7 @@ def discover_members(declarations, *, root=None, reject_file_aliases=False, dige
     members = [groups[key] for key in declarations]
     if digest is None:
         return members
-    return members, {path: file_observation(path, observe(path, follow=kind == "file"),
+    return members, {path: file_observation(path, observe(path, follow=kind == "file")[1],
                                             digest=digest)
                      for path, kind in dict.fromkeys(member for group in members for member in group)}
 
@@ -436,7 +439,7 @@ def remote_file_cleanup(kinds, *, expected=None, require_all=False):
                 if active is None:
                     try:
                         members = {path: entry, **{
-                            path / name: snapshot(path / name, member_kind, info)
+                            PurePath(name): snapshot(name, member_kind, info)
                             for name, member_kind, info in directory_entries(str(path))}}
                     except FileNotFoundError as exc:
                         raise ValueError("Incomplete directory observation") from exc

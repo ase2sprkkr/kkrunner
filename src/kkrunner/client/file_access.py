@@ -2,12 +2,12 @@
 
 import os
 import posixpath
-import stat
 from pathlib import Path
 from subprocess import SubprocessError
 
 from kkrunner.files.paths import directory_entry_path, relative_local_path
 from kkrunner.targets.contracts import Operation
+from kkrunner.files.fingerprints import FileFingerprint
 from kkrunner.files.versions import FileVersion, FileVersionCaptureError
 from kkrunner.files.queries import remote_file_cleanup
 from kkrunner.files.snapshots import snapshot_request
@@ -15,12 +15,13 @@ from kkrunner.files import transport
 
 
 def plan_result_downloads(mapping, requests, version_at=None, *, overwrite=False):
-    """Group (path, recorded source, verify locally) requests by destination."""
+    """Group (FileEntry, verify locally) requests by destination."""
     if mapping is None:
         raise ValueError("Remote file access requires a committed file mapping")
     local_root, remote_root = Path(mapping.local_root), mapping.remote_root
     transfers, errors = {}, {}
-    for path, recorded, verify in requests:
+    for member, verify in requests:
+        path = member.local_path
         try:
             destination = directory_entry_path(os.path.abspath(path))
             entry = Path(destination)
@@ -28,7 +29,7 @@ def plan_result_downloads(mapping, requests, version_at=None, *, overwrite=False
                 raise ValueError(f"Local path {destination} is outside mapped root {local_root}")
             remote = None
             if not verify:
-                remote = recorded
+                remote = member.remote_path
                 if remote is None or not overwrite:
                     entry = local_root / relative_local_path(entry, local_root) if entry.is_symlink() else entry
                     if remote is None:
@@ -41,14 +42,14 @@ def plan_result_downloads(mapping, requests, version_at=None, *, overwrite=False
         previous, digest, aliases = transfers.get(destination, (remote, None, []))
         if previous != remote:
             raise ValueError(f"Different result sources map to {destination}")
-        for key in (path,) if path == destination else (path, destination):
+        for key in (path,) if aliases or path == destination else (path, destination):
             version = version_at(key) if version_at is not None else None
             if version is None or version.digest is None:
                 continue
             if digest is not None and digest != version.digest:
                 raise ValueError(f"Conflicting result versions map to {destination}")
             digest = version.digest
-        aliases.append(path)
+        aliases.append(member)
         transfers[destination] = remote, digest, aliases
     return transfers, errors
 
@@ -56,25 +57,23 @@ def plan_result_downloads(mapping, requests, version_at=None, *, overwrite=False
 def download_result_files(target, transfers, *, source_directory, destination_directory,
                           overwrite, mark, digest=True, best_effort=False):
     """Execute a canonical retrieval plan and publish results to its aliases."""
-    if not transfers:
-        return
-    received, members = {}, []
+    received = {}
     error = batch_error = None
     try:
         for path, (remote, expected, _) in transfers.items():
             if remote is not None:
-                members.append((remote, path, expected if expected is not None else digest))
                 continue
             try:
-                if (directory_entry_path(path) != path or expected is None
-                        or not stat.S_ISREG(os.lstat(path).st_mode)):
+                if directory_entry_path(path) != path or expected is None:
                     raise FileVersionCaptureError(f"Cannot verify historical file: {path}")
-                received[path] = FileVersion.capture(path, expected=FileVersion(None, expected))
+                received[path] = FileVersion.capture(path, expected=FileVersion(None, expected),
+                                                     fingerprint=FileFingerprint.from_stat(os.lstat(path)))
             except (OSError, ValueError) as exc:
                 received[path] = str(exc)
-        if members:
+        if len(received) < len(transfers):
             transport.get_files(
-                target, members,
+                target, ((remote, path, expected if expected is not None else digest)
+                         for path, (remote, expected, _) in transfers.items() if remote is not None),
                 source_directory=source_directory, destination_directory=destination_directory,
                 results=received, overwrite=overwrite, best_effort=best_effort,
             )
@@ -83,14 +82,11 @@ def download_result_files(target, transfers, *, source_directory, destination_di
             raise
         batch_error = str(exc)
     finally:
-        if batch_error is not None:
-            for destination in transfers:
-                received.setdefault(destination, batch_error)
-        for destination, result in received.items():
+        for destination in received if batch_error is None else transfers:
+            result = received.get(destination, batch_error)
             version = result if isinstance(result, FileVersion) else None
             state, message = ("available", None) if version is not None else ("failed", result)
-            for path in transfers[destination][2]:
-                mark(path, state, message, version=version)
+            mark(transfers[destination][2], state, message, version=version)
             if version is None and not best_effort and error is None:
                 error = OSError(result)
     if error is not None:

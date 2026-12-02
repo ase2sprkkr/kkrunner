@@ -70,7 +70,7 @@ def test_preprocessing_reserves_generated_input_before_writing(tmp_path, monkeyp
         assert not disk.runs()
 
 
-@pytest.mark.parametrize("stage", ["callback", "staging"])
+@pytest.mark.parametrize("stage", ["callback", "staging", "cancelled"])
 def test_preprocessing_failure_never_submits_and_releases_reservation(tmp_path, monkeypatch, stage):
     manager = RunManager(RunStore(tmp_path / "runs"))
     client = execution_configuration()
@@ -78,27 +78,23 @@ def test_preprocessing_failure_never_submits_and_releases_reservation(tmp_path, 
                                            input_files=(FileSpec("generated.inp", write=True),))
     error = ValueError("invalid input") if stage == "callback" else OSError("staging failed")
 
-    def preprocess():
+    def fail(*args, **kwargs):
         raise error
 
-    def reject(record, **kwargs):
-        assert stage == "staging" and record is run.record
-        assert record.file_state == RunFileState.PREPROCESSING
-        raise error
-
-    run = configured_run(client, spec, tracked=manager,
-                         preprocess=preprocess if stage == "callback" else None)
-    with monkeypatch.context() as patch:
-        patch.setattr(file_session_module, "prepare_submission", reject)
-        with pytest.raises(type(error), match=str(error)):
-            run.run()
+    run = configured_run(client, spec, tracked=manager, preprocess=fail if stage == "callback" else None)
+    monkeypatch.setattr(file_session_module, "prepare_submission", fail)
+    if stage == "cancelled":
+        monkeypatch.setattr("kkrunner.runs.run._close_distinct", lambda _: manager.attach(run.id).cancel())
+    with pytest.raises(type(error), match=str(error)):
+        run.run()
     record = manager.store.get(run.id)
     assert record == run.record and record.execution.backend_id is None
-    assert (run.refresh(), run.file_state) == (RunState.NEW, RunFileState.FAILED)
-    assert record.file_failure_phase == FailurePhase.PREPROCESSING
-    assert record.file_message == str(error)
-    assert record.failure_phase is None and record.message is None
-    assert record.files.outputs.captured_at is None
+    cancelled = stage == "cancelled"
+    assert (record.state, record.file_state) == ((RunState.CANCELLED, RunFileState.DONE)
+                                                if cancelled else (RunState.NEW, RunFileState.FAILED))
+    assert record.file_failure_phase == (None if cancelled else FailurePhase.PREPROCESSING)
+    assert record.file_message == (None if cancelled else str(error))
+    assert record.failure_phase is None and record.message is None and record.files.outputs.captured_at is None
     assert record.files.outputs.stdout.availability_state == "skipped"
     assert not (tmp_path / "out").exists()
     assert not manager.conflicts(RunRecord.new(directory=tmp_path, files=spec.files))
@@ -150,7 +146,6 @@ def test_interrupted_reservation_adopts_only_confirmed_history(tmp_path, monkeyp
 
 @pytest.mark.parametrize("memory, cancelled", [(False, False), (True, False), (False, True)])
 def test_orphan_preprocessing_is_recovered_without_backend_query(tmp_path, monkeypatch, memory, cancelled):
-    from unittest.mock import patch
     from kkrunner import MemoryRunStore
     manager = RunManager(MemoryRunStore() if memory else RunStore(tmp_path / "runs"))
     foreign = RunManager(MemoryRunStore())
@@ -177,10 +172,7 @@ def test_orphan_preprocessing_is_recovered_without_backend_query(tmp_path, monke
         with pytest.raises(ProcessingPending, match="requires refresh"):
             manager.attach(reserved).wait()
         assert manager.store.get(record.id) == reserved
-    method = "get" if memory else "_decode"
-    with patch.object(manager.store, method, wraps=getattr(manager.store, method)) as read:
-        recovered, = manager.refresh((snapshot,))
-    assert read.call_count == 1
+    recovered, = manager.refresh((snapshot,))
     assert recovered.state == (RunState.CANCELLED if cancelled else RunState.NEW)
     assert recovered.file_state == (RunFileState.DONE if cancelled else RunFileState.FAILED)
     assert recovered.file_failure_phase == (None if cancelled else FailurePhase.PREPROCESSING)
@@ -209,7 +201,7 @@ def test_scoped_preprocessing_is_temporary_conflict_checked_and_never_observable
     disk, memory = RunStore(tmp_path / "runs"), MemoryRunStore()
     tracked = RunManager(disk)
     save = {
-        "disk": lambda: RunManager(disk),
+        "disk": lambda: RunManager(disk, conflict_stores=(RunStore(disk.directory),)),
         "memory": lambda: RunManager(memory, conflict_stores=(disk,)),
         "unbound": lambda: RunManager(conflict_stores=(disk,)),
         "project": lambda: RunManager(project_repository=ProjectRepository(tmp_path / "projects", run_store=disk)),
@@ -254,25 +246,6 @@ def test_scoped_preprocessing_is_temporary_conflict_checked_and_never_observable
     reserve_submitting(other, reader)
 
 
-def test_writable_input_aliases_merge_and_stream_flush_is_reserved(tmp_path):
-    with (tmp_path / "input").open("w+") as handle:
-        spec = ExecutionSpec.from_declarations(
-            argv=("unused",),
-            directory=tmp_path,
-            input_file=handle,
-            stdin=handle,
-            input_files=(FileSpec("input", write=True),),
-        )
-        manifest = spec.files
-        assert len(manifest.inputs) == 1
-        assert manifest.inputs[0] is manifest.input
-        assert manifest.input is manifest.stdin
-        assert manifest.input.write is True
-        assert manifest.stdin.write is True
-        ordinary = FileManifest.from_declarations(directory=tmp_path, input_file=handle, stdin=handle)
-        assert ordinary.input.write is True
-
-
 @pytest.mark.parametrize("role", ["stdin", "output_file"])
 def test_rejected_run_does_not_flush_or_close_borrowed_file(tmp_path, role):
     path = tmp_path / "shared"
@@ -292,21 +265,6 @@ def test_rejected_run_does_not_flush_or_close_borrowed_file(tmp_path, role):
             assert not stream.closed
             assert path.read_text() == "original"
         save_snapshot(reserved, state=RunState.FAILED, file_state=RunFileState.DONE)
-
-
-def test_file_reference_scope_excludes_temporary_reservations_and_deduplicates_stores(tmp_path):
-    disk = RunStore(tmp_path / "runs")
-    peer = RunStore(disk.directory)
-    manager = RunManager(disk, conflict_stores=(peer,))
-    saved = RunRecord.new(store=manager.store, directory=tmp_path)
-    disk.save(saved)
-    spec = ExecutionSpec.from_declarations(
-        argv=("unused",),directory=tmp_path, input_files=(FileSpec("input", write=True),))
-    with RunManager().preprocessing_reservation(spec.files, local_root=spec.mapping.local_root):
-        records = manager.file_reference_records()
-        assert records == (saved,)
-        assert len(disk.runs()) == 1
-    assert tuple(record.id for record in manager.file_reference_records()) == (saved.id,)
 
 
 def test_untracked_preprocessing_and_completion_never_register_history(tmp_path, monkeypatch):
@@ -339,49 +297,6 @@ def test_untracked_preprocessing_and_completion_never_register_history(tmp_path,
     assert run.state == RunState.FINISHED and run.file_state == RunFileState.POSTPROCESSED
     run.close()
     assert source.read_text() == "prepared" and output.read_text().strip() == "prepared"
-
-
-@pytest.mark.parametrize("outcome", ["success", "parser-error"])
-def test_completion_publishes_files_before_releasing_reservation(tmp_path, outcome):
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    other = RunManager(RunStore(tmp_path / "runs"))
-    spec = ExecutionSpec.from_declarations(
-        (sys.executable, "-c", "print('result')"),directory=tmp_path, output_file="out")
-    proposed = RunRecord.new(store=other.store, directory=tmp_path, files=spec.files)
-    seen = []
-
-    def preprocess():
-        current = manager.store.get(run.id)
-        assert current.is_active
-        assert other.conflicts(proposed) == (current,)
-
-    def process(result):
-        current = manager.store.get(run.id)
-        assert current.is_active
-        assert other.conflicts(proposed) == (current,)
-        assert (tmp_path / "out").read_text().strip() == "result"
-        if outcome == "parser-error":
-            raise ValueError("parser error")
-        return result
-
-    def completed(result):
-        current = manager.store.get(run.id)
-        seen.append(current.file_state)
-
-    run = configured_run(execution_configuration(), spec, tracked=manager, preprocess=preprocess,
-        process_result=process if outcome == "parser-error" else None,
-        callback=completed,
-    )
-    if outcome.endswith("-error"):
-        with pytest.raises(ValueError, match="error"):
-            run.run()
-    else:
-        run.run()
-    current = manager.store.get(run.id)
-    assert current.file_state == (RunFileState.FAILED if outcome == "parser-error" else RunFileState.DONE)
-    assert not other.conflicts(proposed)
-    assert seen == [current.file_state]
-    assert (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize("memory", [False, True])

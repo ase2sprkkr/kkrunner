@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from platformdirs import user_state_dir
 
+from kkrunner.files.paths import normalized_local_path
 from kkrunner.support.durability import durable_unlink, durable_write_json
 from kkrunner.support.file_locks import FileLock
 
@@ -117,37 +118,43 @@ def _project_name(value: str) -> str:
 
 
 def _project_directory(value: str | Path | None) -> str | None:
-    """Normalize optional project-local work directory, without creating it."""
-    if value is None:
-        return None
-    if not isinstance(value, (str, Path)):
+    """Normalize a user-selected work directory lexically, without filesystem I/O."""
+    if value is not None and not isinstance(value, (str, Path)):
         raise TypeError("Project directory must be a path or None")
-    value = str(value).strip()
-    return str(Path(value).expanduser().resolve()) if value else None
+    value = "" if value is None else str(value).strip()
+    return normalized_local_path(value) if value else None
+
+
+def _validate_parent_chain(project_id, parent_id, parent_of):
+    seen = {project_id}
+    while parent_id is not None:
+        if parent_id in seen:
+            raise ProjectRepositoryError("Project hierarchy contains a cycle")
+        seen.add(parent_id)
+        try:
+            project_id, parent_id = parent_id, parent_of(parent_id)
+        except KeyError as exc:
+            raise ProjectRepositoryError(
+                f"Project {project_id!r} references missing parent {parent_id!r}"
+            ) from exc
 
 
 def validate_hierarchy(projects: tuple[Project, ...]) -> None:
-    """Validate parent references and reject hierarchy cycles."""
+    """Validate parent references and reject hierarchy cycles in linear time."""
     parents: dict[str, str | None] = {}
     for project in projects:
         if project.id in parents:
             raise ProjectRepositoryError(f"Duplicate project id {project.id!r}")
         parents[project.id] = project.parent_id
 
-    for project_id, parent_id in parents.items():
-        if parent_id is not None and parent_id not in parents:
-            raise ProjectRepositoryError(f"Project {project_id!r} references missing parent {parent_id!r}")
+    def take_parent(project_id):
+        parent_id = parents[project_id]
+        parents[project_id] = None  # Completed chains need not be walked again.
+        return parent_id
 
-    # Each project has at most one parent. Remove links as they are visited;
-    # reaching a removed link is safe unless it belongs to this same chain.
-    for project in projects:
-        current = project.id
-        chain = set()
-        while current in parents:
-            chain.add(current)
-            current = parents.pop(current)
-        if current in chain:
-            raise ProjectRepositoryError("Project hierarchy contains a cycle")
+    for project_id, parent_id in parents.items():
+        if parent_id is not None:
+            _validate_parent_chain(project_id, take_parent(project_id), take_parent)
 
 
 class ProjectRepository:
@@ -209,14 +216,8 @@ class ProjectRepository:
             self._write(project)
         return project
 
-    def save(
-        self,
-        project: Project,
-        *,
-        expected_generation: int,
-        overwrite: bool = False,
-    ) -> Project:
-        """Persist an edited project snapshot using optimistic concurrency.
+    def save(self, project: Project, *, overwrite: bool = False) -> Project:
+        """Persist an edited snapshot using its own generation for optimistic concurrency.
 
         ``overwrite`` means exactly that: the supplied snapshot replaces newer
         persisted values after validating it against the current project forest.
@@ -229,24 +230,14 @@ class ProjectRepository:
             current = self._read_path(self._json_path(project.id))
             self._check_generation(
                 current,
-                expected_generation=expected_generation,
+                expected_generation=project.generation,
                 overwrite=overwrite,
             )
             if project.parent_id != current.parent_id:
-                # A move can only introduce a cycle through the new parent chain.
-                seen = {project.id}
-                child = project
-                while child.parent_id is not None:
-                    parent_id = child.parent_id
-                    if parent_id in seen:
-                        raise ProjectRepositoryError("Project hierarchy contains a cycle")
-                    seen.add(parent_id)
-                    try:
-                        child = self._read_path(self._json_path(parent_id))
-                    except KeyError as exc:
-                        raise ProjectRepositoryError(
-                            f"Project {child.id!r} references missing parent {parent_id!r}"
-                        ) from exc
+                _validate_parent_chain(
+                    project.id, project.parent_id,
+                    lambda parent_id: self._read_path(self._json_path(parent_id)).parent_id,
+                )
             if all(getattr(project, item.name) == getattr(current, item.name)
                    for item in fields(Project) if item.name != "generation"):
                 return current
@@ -321,7 +312,7 @@ class ProjectRepository:
                         record, busy_error=ProjectDeleteError("Cannot delete a project while a client owns its runs")))
                 try:
                     for record in histories:
-                        run_store.forget_under_submission_lock(record)
+                        run_store.forget(record, _submission_locked=True)
                     durable_unlink(self._json_path(canonical))
                 except ActiveRunDeletionError as exc:
                     raise ProjectDeleteError("Cannot delete a project with active runs") from exc

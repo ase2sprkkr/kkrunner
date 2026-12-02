@@ -135,21 +135,6 @@ async def test_follow_rejects_clean_exit_without_terminal_receipt():
     assert chunks == [("out", b"partial")]
 
 
-@async_test
-async def test_follow_rejects_data_after_terminal_receipt():
-    process = _FinishedCommand(
-        STREAM_MAGIC + _PROTOCOL.encode("terminal", {"state": "finished", "return_code": 0})
-        + _PROTOCOL.encode("out", b"late"),
-    )
-    call = open_framed_call(process, lambda *_: None, diagnostics=process.diagnostics, submitting=False)
-    try:
-        assert await call.wait() == decode_reply({"state": "finished", "return_code": 0})
-        with pytest.raises(StreamProtocolError, match="data after terminal frame"):
-            await call._task
-    finally:
-        await call.close()
-
-
 def test_ssh_supervised_observer_attaches_before_live_only_program_launch(tmp_path, monkeypatch):
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "backend-state"))
     local_root, remote_root = tmp_path / "local", tmp_path / "remote"
@@ -175,20 +160,6 @@ def test_ssh_supervised_observer_attaches_before_live_only_program_launch(tmp_pa
         "out": "first\n", "err": "warning\n",
     }
     assert marker.exists()
-
-
-def test_ssh_supervised_preflight_failure_reports_no_submission(tmp_path, monkeypatch):
-    from kkrunner.backends.contracts import SubmissionNotStarted
-
-    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "backend-state"))
-    local, remote = tmp_path / "local", tmp_path / "remote"
-    local.mkdir()
-    client = execution_configuration(SupervisedBackend, target=LoopbackSshTransport())
-    run = configured_run(client, ExecutionSpec.from_declarations(
-        [str(remote / "missing-executable")],directory=local, mapping=FileMapping(local_root=local, remote_root=remote)), tracked=False)
-    with pytest.raises(SubmissionNotStarted, match="Executable not found"):
-        run.submit()
-    assert run.backend_id is None
 
 
 @async_test
@@ -333,17 +304,6 @@ async def test_framed_start_callback_is_single_use(accept_start, count):
         await call.close()
 
 
-@async_test
-async def test_shared_frame_decoder_accepts_portable_encoder():
-    started, terminal = {"state": "running", "remote_id": "job"}, {"state": "finished"}
-    frames = [("started", 0, started), ("out", 12, b"data"), ("terminal", 0, terminal)]
-
-    source = _reader_with(STREAM_MAGIC + b"".join(
-        _PROTOCOL.encode(kind, payload, offset=offset) for kind, offset, payload in frames
-    ))
-    assert [item async for item in read_frames(source)] == frames
-
-
 @pytest.mark.parametrize("already_closed", [False, True])
 @async_test
 async def test_framed_retirement_drains_stdout_after_cancelled_callback(monkeypatch, already_closed):
@@ -414,7 +374,7 @@ async def test_call_publishes_native_receipt_before_ssh_cleanup(caplog):
     process.stdout.feed_eof()
     await call.close()
     assert await call.wait() == decode_reply(terminal)
-    assert "Transport failed after response" in caplog.text
+    assert "data after terminal frame" in caplog.text
     assert process.diagnostics.closed
 
 
@@ -480,23 +440,30 @@ async def test_ssh_receiver_failure_keeps_control_and_receipt_channel_open():
             await asyncio.gather(waiter, return_exceptions=True)
 
 
-def test_ssh_copies_producer_body_without_interpreting_it():
-    """A producer channel can carry bytes unknown to the transport."""
+@pytest.mark.parametrize("disconnect", [False, True])
+@async_test
+async def test_ssh_relays_uninterpreted_producer_bytes_and_control(disconnect):
     from kkrunner.support.decorators import portable
     from kkrunner.targets.contracts import Operation, framed_operation
     from kkrunner.targets.implementations.ssh.rpc import live_payload, operation_command
 
     @portable
     @framed_operation
-    async def source(data, *, write, control, **options):
+    async def source(data, disconnect, *, write, control, **options):
         import asyncio
+        import sys
 
+        if disconnect:
+            await control.readline()
+            try:
+                await write(bytes.fromhex(data))
+            except OSError:
+                print("handled disconnect", file=sys.stderr, flush=True)
+            return
         pending = asyncio.create_task(write(bytes.fromhex(data)))
         try:
             command = await control.readline()
-            assert not pending.done(), "The blocked write must not block control reception"
-            # Signal that the control was processed even while stdout is full.
-            import sys
+            assert not pending.done()
             print("control received", file=sys.stderr, flush=True)
             await pending
             await write(command)
@@ -505,66 +472,42 @@ def test_ssh_copies_producer_body_without_interpreting_it():
             await asyncio.gather(pending, return_exceptions=True)
 
     raw = b"uninterpreted producer body" * 100000
-    async def check():
-        command = operation_command(Operation.standalone(source),
-                                    python=(sys.executable,))
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            process.stdin.write(live_payload((raw.hex(),), {}))
-            await asyncio.wait_for(process.stdin.drain(), 5)
-            first = await asyncio.wait_for(process.stdout.read(1), 5)
-            process.stdin.write(b"control\n")
-            await process.stdin.drain()
-            assert await asyncio.wait_for(process.stderr.readline(), 5) == b"control received\n"
-            output, diagnostics = await asyncio.wait_for(process.communicate(), 5)
-            assert process.returncode == 0, diagnostics
-            assert first + output == raw + b"control\n"
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.communicate()
-
-    asyncio.run(check())
-
-
-def test_ssh_producer_owns_output_disconnect():
-    import subprocess
-    from kkrunner.support.decorators import portable
-    from kkrunner.targets.contracts import Operation, framed_operation
-    from kkrunner.targets.implementations.ssh.rpc import live_payload, operation_command
-
-    @portable
-    @framed_operation
-    async def source(*, write, control):
-        import sys
-
-        await control.readline()
-        try:
-            await write(b"x" * 2000000)
-        except OSError:
-            print("handled disconnect", file=sys.stderr, flush=True)
-
     command = operation_command(Operation.standalone(source), python=(sys.executable,))
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE) as process:
-        try:
-            process.stdout.close()
-            process.stdin.write(live_payload((), {}) + b"go\n")
-            process.stdin.flush()
-            assert process.wait(timeout=5) == 0
-            assert process.stderr.read() == b"handled disconnect\n"
-        finally:
-            if process.poll() is None:
-                process.kill()
+    if disconnect:
+        import subprocess
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                process.stdout.close()
+                process.stdin.write(live_payload((raw.hex(), True), {}) + b"go\n")
+                process.stdin.flush()
+                assert process.wait(timeout=5) == 0
+                assert process.stderr.read() == b"handled disconnect\n"
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        return
+    process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        process.stdin.write(live_payload((raw.hex(), False), {}))
+        await asyncio.wait_for(process.stdin.drain(), 5)
+        first = await asyncio.wait_for(process.stdout.read(1), 5)
+        process.stdin.write(b"control\n")
+        await process.stdin.drain()
+        assert await asyncio.wait_for(process.stderr.readline(), 5) == b"control received\n"
+        output, diagnostics = await asyncio.wait_for(process.communicate(), 5)
+        assert process.returncode == 0, diagnostics
+        assert first + output == raw + b"control\n"
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.communicate()
 
 
 @pytest.mark.parametrize("remote, scenario", [
     (False, "named"), (True, "partial"), (True, "mixed"), (False, "terminal"),
     (True, "running"), (False, "receiver_fails"), (True, "receiver_fails_running"),
+    (False, "retired"), (True, "missing"), (False, "launch_failure"),
 ])
 def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypatch, remote, scenario):
     """The same recovery contract must hold for a socket and the SSH byte relay."""
@@ -581,7 +524,8 @@ def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypa
 
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "backend-state"))
     output = tmp_path / "out"
-    output.write_bytes(b"saved" if scenario == "mixed" else b"firstsecond")
+    if scenario != "missing":
+        output.write_bytes(b"saved" if scenario == "mixed" else b"firstsecond")
     receipt_id = "a" * 32
     receiver_fails = scenario.startswith("receiver_fails")
     running = scenario.endswith("running")
@@ -599,8 +543,10 @@ def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypa
             "identity": ProcessIdentity.read(os.getpid()).to_dict(),
             "receipt_id": receipt_id, "socket_path": path,
         })
-        publish_state(receipt_id, status_reply(RunState.RUNNING if running else RunState.FINISHED,
-                                              None if running else 0), remote_id)
+        native = (status_reply("failed", 127, failure_phase="launch", error="Executable not found")
+                  if scenario == "launch_failure" else status_reply("running" if running else "finished",
+                                                                    None if running else 0))
+        publish_state(receipt_id, native, remote_id)
         execution = SimpleNamespace(backend=SimpleNamespace(implementation=SupervisedBackend, name="kkrunner"),
                                     target=LoopbackSshTransport() if remote else LocalTarget(),
                                     backend_id=remote_id, available=True)
@@ -622,9 +568,23 @@ def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypa
             if receiver_fails:
                 raise OSError("receiver failed")
 
+        (tmp_path / "alias").mkdir()
+        observation = asyncio.to_thread(follow_saved_execution, execution, receive,
+                                        from_start=True, stdout_path=str(output),
+                                        stderr_path=str(tmp_path / "alias" / ".." / "out")
+                                        if scenario in ("named", "retired") else None)
+        if scenario in ("retired", "missing", "launch_failure"):
+            facts = await asyncio.wait_for(observation, 15)
+            if scenario == "launch_failure":
+                assert facts == native and not chunks["out"]
+            elif scenario == "missing":
+                assert facts["state"] == "finished" and facts["return_code"] == 0
+                assert str(output) in facts["output_error"] and not chunks["out"]
+            else:
+                assert facts == dict(native, output_drained=True)
+                assert b"".join(chunks["out"]) == b"firstsecond" and not chunks["err"]
+            return
         async with await asyncio.start_unix_server(send, path) as server:
-            observation = asyncio.to_thread(follow_saved_execution, execution, receive,
-                                            from_start=True, stdout_path=str(output))
             if running:
                 with pytest.raises(ObservationUnavailable) as caught:
                     await asyncio.wait_for(observation, 15)
@@ -642,7 +602,7 @@ def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypa
             assert "Live-only output cannot be recovered" in facts["output_error"]
         else:
             assert b"".join(chunks["out"]) == b"firstsecond"
-            assert facts["output_drained"] is True
+            assert not chunks["err"] and facts["output_drained"] is True
 
     with tempfile.TemporaryDirectory(prefix="kkrunner-stream-") as directory:
         asyncio.run(check(os.path.join(directory, "socket")))

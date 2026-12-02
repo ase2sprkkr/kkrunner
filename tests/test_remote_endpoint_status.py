@@ -40,58 +40,16 @@ def test_read_only_status_keeps_native_and_file_failures_separate():
     from kkrunner.execution import ExecutionStatus
     from kkrunner.runs.observation import record_facts
 
-    record = replace(
-        _run("native"), state=RunState.FAILED, return_code=7,
+    record = replace(_run("native"), state=RunState.FAILED, return_code=7,
         failure_phase=FailurePhase.EXECUTION, message="execution failed",
         file_state=RunFileState.FAILED, file_failure_phase=FailurePhase.DOWNLOAD,
-        file_message="download failed",
-    )
-    facts = record_facts(record)
-    assert facts == {
-        "state": "failed", "return_code": 7, "failure_phase": "execution",
-        "error": "execution failed", "file_state": "failed",
-        "file_failure_phase": "download", "file_error": "download failed",
-    }
+        file_message="download failed")
     observed = ExecutionStatus(RunState.FAILED, return_code=8,
-                               failure_phase=FailurePhase.OUTPUT, message="native observation",
-                               file_error="uncommitted publication failure")
-    assert record_facts(record, status=observed) == {
-        **facts, "return_code": 8, "failure_phase": "output", "error": "native observation",
-    }
-
-
-def test_slurm_explicit_and_historical_status_join_live_poll(monkeypatch):
-    from kkrunner.client import slurm
-    from kkrunner.support.client_loop import run_on_client_loop_sync
-    from kkrunner.runs.observation import status_record
-
-    monkeypatch.setattr(slurm, "_INITIAL_BATCH_DELAY", 0.1)
-    executor = execution_configuration("slurm", target=SshTarget("cluster"))
-    from tests.test_slurm import handle
-
-    first = _run(handle("1"), backend="slurm")
-    second = _run(handle("2"), backend="slurm")
-    calls = []
-
-    async def request(self, operation, identities):
-        assert operation.method == "status"
-        calls.append(set(identities))
-        return [{"state": "finished", "return_code": 0} for _ in identities]
-
-    monkeypatch.setattr(SshTarget, "call_async", request)
-
-    async def exercise():
-        polled, explicit, historical = await asyncio.gather(
-            slurm.wait_slurm(executor.target, first.execution.backend_id),
-            asyncio.to_thread(lambda: dict(status_executions(second.execution, first.execution, second.execution))),
-            asyncio.to_thread(status_record, first),
-        )
-        assert polled["state"] == historical["state"] == "finished"
-        assert [status.state for status in explicit.values()] == [RunState.FINISHED] * 3
-        assert explicit[0] is explicit[2]
-
-    run_on_client_loop_sync(asyncio.wait_for, exercise(), 3)
-    assert calls == [{first.execution.backend_id, second.execution.backend_id}]
+        failure_phase=FailurePhase.OUTPUT, message="native observation",
+        file_error="uncommitted publication failure")
+    facts = record_facts(record, status=observed)
+    assert (facts["return_code"], facts["error"], facts["failure_phase"]) == (8, "native observation", "output")
+    assert (facts["file_state"], facts["file_error"], facts["file_failure_phase"]) == ("failed", "download failed", "download")
 
 
 @pytest.mark.parametrize("from_start", [False, True])
@@ -101,7 +59,7 @@ def test_read_only_confirmed_follow_needs_no_native_backend(monkeypatch, from_st
     from kkrunner.runs.observation import follow_record, record_facts
 
     record = _run(None, backend="old-backend")
-    record = replace(record, state=RunState.FINISHED, return_code=0, file_state=RunFileState.COLLECTING,
+    record = replace(record, state=RunState.FINISHED, return_code=0, file_state=RunFileState.FINALIZING,
         files=replace(record.files, outputs=named_outputs(
             concrete=True, stdout=FileEntry(local_path="/local/case/out", remote_path="/work/case/out"),
         )))

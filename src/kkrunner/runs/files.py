@@ -18,7 +18,6 @@ from kkrunner.files.queries import ensure_directories
 from kkrunner.files.versions import FileState, directory_state
 from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunFileState
 from kkrunner.runs.conflicts import FileReference, FileReservation, filesystem_namespace
-from kkrunner.runs.records import _changed_record
 
 
 def acknowledge_receipt(record):
@@ -40,15 +39,14 @@ def _historical_files(files, *, include_outputs=True):
     """Select literal restoration requests and their recorded content evidence."""
     captured = files.outputs.captured_at is not None
     restore_captured = captured and include_outputs
-    paths, versions = {}, files.outputs.versions_by_path()
-    result_paths, directories = {}, {}
+    paths, versions, result_paths, directories = {}, {}, {}, {}
 
     for entry in files.input_members:
         if entry.version is not None:
             versions.setdefault(entry.local_path, entry.version)
-            paths.setdefault(entry.local_path, (entry.remote_path, False))
+            paths.setdefault(entry.local_path, (entry, False))
     if not captured and not paths:
-        paths.update((entry.local_path, (entry.remote_path, True))
+        paths.update((entry.local_path, (entry, True))
                      for entry in files.inputs if entry.kind == "file" and entry.local_path is not None)
 
     outputs = (entry for entry in files.outputs.entries if entry.local_path is not None)
@@ -59,42 +57,29 @@ def _historical_files(files, *, include_outputs=True):
         path = entry.local_path
         unconfirmed = entry.availability_state in ("pending", "failed")
         if entry.kind == "file":
-            result_paths[path] = result_paths.get(path, False) or (
-                restore_captured and unconfirmed
-                and (version := versions.get(path)) is not None and version.digest is not None)
+            result_paths[path] = result_paths.get(path, False) or (restore_captured and unconfirmed)
+            if entry.version is not None:
+                versions[path] = entry.version
             if include_outputs and (not captured or entry.version is not None):
-                paths[path] = entry.remote_path, not captured
+                paths[path] = entry, not captured
         elif entry.kind == "directory" and restore_captured and (
                 unconfirmed or entry.availability_state == "available"
                 and directory_state(path) is FileState.MISSING):
-            directories[path] = None
+            directories[path] = entry
 
     requests = []
-    for path, (remote, declared) in paths.items():
+    for path, (entry, declared) in paths.items():
         try:
             info = os.stat(path)
         except OSError as exc:
             missing = declared or isinstance(exc, FileNotFoundError)
         else:
             missing = declared and not stat.S_ISREG(info.st_mode)
-        if missing or result_paths.get(path):
-            requests.append((path, remote, not missing))
+        if missing or (result_paths.get(path) and (version := versions.get(path)) is not None and version.digest is not None):
+            requests.append((entry, not missing))
     result_paths.update((entry.local_path, False) for entry in files.outputs.caches if entry.kind == "file")
     result_paths.update(directories)
     return requests, versions, result_paths, directories
-
-
-def _update_file_availabilities(record, updates):
-    if not updates:
-        return record
-
-    def update(latest):
-        if latest.is_active and latest.files.outputs.captured_at is None:
-            raise RuntimeError("Uncaptured file progress belongs to the collection owner")
-        files = latest.files.with_outputs(latest.files.outputs.publish_results(updates))
-        return _changed_record(latest, files=files)
-
-    return record._update(update)
 
 
 def retrieve_result_files(record, *, reserve):
@@ -128,15 +113,15 @@ def retrieve_result_files(record, *, reserve):
     except (OSError, SubprocessError) as exc:
         if directories:
             raise
-        transfers, errors = {}, dict.fromkeys((path for path, _, _ in requests), exc)
+        transfers, errors = {}, dict.fromkeys((entry.local_path for entry, _ in requests), exc)
     for path in directories:
         Path(path).relative_to(mapping.local_root)
     updates = {path: {"availability": ("failed", str(error))}
                for path, error in errors.items() if path in result_paths}
 
-    def mark(path, state, message=None, *, version=None):
-        if path in result_paths:
-            updates[path] = {"availability": (state, message)}
+    def mark(members, state, message=None, *, version=None):
+        facts = {"availability": (state, message)}
+        updates.update((member.local_path, facts) for member in members if member.local_path in result_paths)
 
     reservation = FileReservation(
         local=(frozenset(FileReference(path) for path, (remote, _, _) in transfers.items() if remote is None),
@@ -148,13 +133,13 @@ def retrieve_result_files(record, *, reserve):
     with reserve(reservation, owner=record.store):
         try:
             # Restore only recorded literal directories; never walk the target.
-            for path in directories:
+            for path, entry in directories.items():
                 try:
                     ensure_directories((path,), root=mapping.local_root)
                 except (OSError, ValueError) as exc:
-                    mark(path, "failed", str(exc))
+                    mark((entry,), "failed", str(exc))
                 else:
-                    mark(path, "available")
+                    mark((entry,), "available")
             download_result_files(
                 record.execution.target, transfers,
                 source_directory=mapping.remote_root,
@@ -164,5 +149,5 @@ def retrieve_result_files(record, *, reserve):
         finally:
             # Commit confirmed publications before releasing file ownership,
             # even if a later member interrupted the transfer.
-            record = _update_file_availabilities(record, updates)
+            record = record.publish_restored_files(updates)
         return record

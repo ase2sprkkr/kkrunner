@@ -26,7 +26,7 @@ from kkrunner.support.durability import (
 )
 from kkrunner.support.file_locks import FileLock
 
-_RUN_RECORD_SCHEMA_VERSION = 26
+_RUN_RECORD_SCHEMA_VERSION = 27
 
 
 class ActiveRunDeletionError(RuntimeError):
@@ -216,14 +216,14 @@ class RunRecord:
                     and latest.execution.backend_id is None and backend_id is None):
                 # No producer or staging owner exists. Settle unused declarations
                 # directly rather than pretending output has been published.
-                changes.update(latest.collection_fields(skip=True))
+                changes.update(latest._collection_fields(skip=True))
             elif latest.file_state in (RunFileState.NEW, RunFileState.WAITING):
                 # The producer supplied its final decision, not a file plan.
                 # Discovery and collection retain the same file reservation.
                 if native.is_terminal:
                     if status.publication_observed or (recover_unobserved and status.output_pending is None):
                         changes.update(
-                            file_state=RunFileState.DISCOVERING,
+                            file_state=RunFileState.FINALIZING,
                             file_failure_phase=FailurePhase.OUTPUT if status.file_error is not None else None,
                             file_message=status.file_error,
                         )
@@ -245,15 +245,12 @@ class RunRecord:
         if self.state.is_terminal:
             return self if status is None else self.update_native(status, before=before)
         return self.update_native(ExecutionStatus(
-            RunState.SUBMITTING if self.submission_recovery_pending and backend_id is None else RunState.UNKNOWN,
+            RunState.SUBMITTING if (self.state == RunState.SUBMITTING
+                                    and self.execution.backend_id is None and backend_id is None) else RunState.UNKNOWN,
             return_code=None if status is None else status.return_code,
-            message=message if status is None else status.message or "Observation ended without terminal backend status",
+            message=message if status is None else status.message or message or "Observation ended without terminal backend status",
             file_error=None if status is None else status.file_error,
         ), before=before, backend_id=backend_id)
-
-    @property
-    def submission_recovery_pending(self):
-        return self.state == RunState.SUBMITTING and self.execution.backend_id is None
 
     @property
     def native_observation_pending(self):
@@ -261,46 +258,48 @@ class RunRecord:
         return not self.state.is_terminal or self.file_state in (RunFileState.NEW, RunFileState.WAITING)
 
     @property
-    def native_status_queryable(self):
-        return (self.native_observation_pending and self.execution.available
-                and self.execution.backend_id is not None
-                and self.file_state not in (RunFileState.PREPROCESSING, RunFileState.READY, RunFileState.POSTPROCESSING))
+    def native_query(self):
+        """Select an independent backend operation, if needed and available."""
+        if (not self.native_observation_pending or self.file_state in
+                (RunFileState.PREPROCESSING, RunFileState.READY, RunFileState.POSTPROCESSING)
+                or not self.execution.available):
+            return None
+        if self.execution.backend_id is not None:
+            return "status"
+        return "recover" if self.is_active and self.state == RunState.SUBMITTING else None
 
-    @property
-    def file_completion_pending(self):
-        return self.state.is_terminal and (
+    def collection_phase(self, *, explicit=False):
+        """Return the pending phase, a phase to reopen on explicit retry, or None."""
+        if self.state.is_terminal and (
             self.file_state.is_finalizing or (
                 self.state == RunState.CANCELLED
                 and self.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
             )
-        )
-
-    def collection_retry_required(self):
-        """For an explicit request without pending completion, decide whether to reopen files."""
-        if self.file_state == RunFileState.DONE or self.files.outputs.captured_at is not None:
-            return False
+        ):
+            return self.file_state
+        if not explicit or self.file_state == RunFileState.DONE or self.files.outputs.captured_at is not None:
+            return None
         if self.file_state == RunFileState.FAILED:
-            return True
+            return RunFileState.FINALIZING
         if not self.state.is_terminal:
             raise ValueError("File collection requires a confirmed exit")
         raise ValueError("Backend output has not been confirmed ready for collection")
 
-    def collection_fields(self, *, files=None, collection_error=None, skip=False, preprocessing_error=None):
-        """Classify collection evidence or settle outputs without a producer."""
+    def _collection_fields(self, *, files=None, collection_error=None, skip=False):
+        """Classify collection evidence; skip confirms that no producer was started."""
         producer_error = self.file_message if not skip and self.file_failure_phase == FailurePhase.OUTPUT else None
-        settle_failed = files is None or collection_error is None or producer_error is not None
         files = self.files if files is None else files
         skip = skip or (producer_error is None and collection_error is None and self.failure_phase in NO_EXECUTION_FAILURES)
         if skip:
             files = files.with_outputs(files.outputs.publish_results(pending=("skipped", None)))
-        if preprocessing_error is not None:
-            phase, message = FailurePhase.PREPROCESSING, preprocessing_error
-        elif producer_error is not None:
+            collection_error = collection_error if self.state == RunState.NEW else None
+        if producer_error is not None:
             phase, message = FailurePhase.OUTPUT, producer_error
         elif collection_error is not None or (failed := files.outputs.first_failed_file):
             from kkrunner.files.transport import requires_file_transfer
 
-            phase = (FailurePhase.DISCOVERY if not skip and self.file_state == RunFileState.DISCOVERING
+            phase = (FailurePhase.PREPROCESSING if skip and collection_error is not None
+                     else FailurePhase.DISCOVERY if not skip and self.files.outputs.declarations is not None
                      else FailurePhase.DOWNLOAD if requires_file_transfer(self.execution.target, shared_filesystem=files.shared_filesystem)
                      else FailurePhase.FILES)
             message = str(collection_error) if collection_error is not None else (failed.availability_message or "File collection failed")
@@ -308,30 +307,41 @@ class RunRecord:
             return dict(files=files, file_state=RunFileState.DONE if skip else RunFileState.READY,
                         file_failure_phase=None, file_message=None)
         else:
-            return None
-        if not skip and settle_failed:
+            raise RuntimeError("Successful file collection did not capture its files")
+        if not skip:
             files = files.with_outputs(files.outputs.publish_results(pending=("failed", message)))
         return dict(files=files, file_state=RunFileState.FAILED, file_failure_phase=phase, file_message=message)
 
+    def settle_collection(self, **evidence):
+        return self._update(lambda latest: latest._with_files(**latest._collection_fields(
+            **evidence)) if latest.is_active else latest)
+
     def update_files(self, *, files=None, file_state=None, file_failure_phase=None,
-                     file_message=None):
+                     file_message=None, check=None):
         """Publish the complete file snapshot produced under exclusive file ownership.
 
         The caller derives it from the current owned manifest (or prepares
         the initial submission). Native observations may update independently.
         Once captured, file evidence is immutable; historical restoration
-        updates availability separately under its own ownership.
+        updates availability separately under its own ownership. If supplied,
+        check admits the computed active candidate before it is committed.
         """
-        return self._update(lambda latest: latest._with_files(
-            files=None if files is self.files else files, file_state=file_state,
-            file_failure_phase=file_failure_phase, file_message=file_message,
-        ))
+        def update(latest):
+            candidate = latest._with_files(
+                files=None if files is self.files else files, file_state=file_state,
+                file_failure_phase=file_failure_phase, file_message=file_message,
+            )
+            if check is not None and candidate.is_active:
+                check(candidate)
+            return candidate
+
+        return self._update(update)
 
     def _with_files(self, *, files=None, file_state=None, file_failure_phase=None,
                     file_message=None):
         """Compute the file transition without publishing it."""
         changes = {}
-        if file_state == RunFileState.COLLECTING and self.file_state == RunFileState.FAILED:
+        if file_state == RunFileState.FINALIZING and self.file_state == RunFileState.FAILED:
             if not self.state.is_terminal or not self.execution.target.available:
                 raise ValueError("File collection requires a confirmed exit and an available target")
             if self.file_failure_phase == FailurePhase.DISCOVERY:
@@ -362,6 +372,20 @@ class RunRecord:
             changes.update(file_state=file_state, file_failure_phase=file_failure_phase,
                            file_message=file_message)
         return _changed_record(self, **changes)
+
+    def recover_preprocessing(self):
+        """Settle an abandoned preprocessing reservation under file ownership."""
+        return self._update(lambda latest: latest._with_files(**latest._collection_fields(
+            skip=True, collection_error="Client preprocessing was interrupted before submission",
+        )) if latest.file_state == RunFileState.PREPROCESSING else latest)
+
+    def publish_restored_files(self, updates):
+        """Publish restored availability without replacing captured identities."""
+        if not updates:
+            return self
+        return self._update(lambda latest: _changed_record(
+            latest, files=latest.files.with_outputs(latest.files.outputs.publish_results(updates)),
+        ))
 
     def begin_submission(self):
         """Publish the irreversible submission boundary, locally or in history."""
@@ -395,19 +419,10 @@ class RunRecord:
 
     def to_dict(self):
         """Serialize the record without its runtime store reference."""
-        from kkrunner.targets import target_to_dict
         data = {item.name: getattr(self, item.name) for item in fields(self)
-                if item.name != "store"}
-        data["schema_version"] = _RUN_RECORD_SCHEMA_VERSION
-        execution = self.execution
-        data["execution"] = {
-            "transport": target_to_dict(execution.target),
-            "directory": asdict(execution.directory),
-            "backend": asdict(execution.backend),
-            "backend_id": execution.backend_id,
-            "submission_key": execution.submission_key,
-        }
-        data["files"] = asdict(self.files)
+                if item.name not in ("store", "execution", "files")}
+        data.update(schema_version=_RUN_RECORD_SCHEMA_VERSION,
+                    execution=self.execution.to_dict(), files=asdict(self.files))
         return data
 
 
@@ -542,10 +557,16 @@ class RunStore:
     def _layout_marker(self):
         return self.directory / ".dated-id-layout"
 
-    def _ensure_layout(self):
-        if not self._layout_marker.is_file():
-            with self.submission_lock():
-                pass
+    def _check_layout(self):
+        # A concurrent initializer publishes the marker before any record.
+        if (not self._layout_marker.is_file()
+                and ((self.directory / ".active-layout").exists()
+                     or any(self._active_directory.glob("*.json")) or any(self._day_directories()))
+                and not self._layout_marker.is_file()):
+            raise CorruptRunRecord(
+                self.directory, "Unsupported unmarked run store; finish or recover existing "
+                "runs with their original KKRunner version and archive the old store", store=self,
+            )
 
     def _path(self, record):
         directory = (self.directory / _run_day(record.id)
@@ -597,9 +618,7 @@ class RunStore:
             if record.is_active and shard != "active":
                 raise ValueError("Active run in dated history; finish or recover it using its original KKRunner version")
             return record
-        except CorruptRunRecord:
-            raise
-        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError, KeyError) as exc:
+        except (UnicodeDecodeError, TypeError, ValueError, KeyError) as exc:
             raise CorruptRunRecord(path, str(exc), store=self) from exc
 
     def _write_unlocked(self, record, *, data, previous_path=None):
@@ -617,17 +636,12 @@ class RunStore:
 
     @contextmanager
     def submission_lock(self):
-        durable_mkdir(self.directory)
+        # The marker follows durable creation of the store root.
+        if not self._layout_marker.is_file():
+            durable_mkdir(self.directory)
         with FileLock(self.directory / ".submit.lock"):
             if not self._layout_marker.is_file():
-                if ((self.directory / ".active-layout").exists()
-                        or any(self._active_directory.glob("*.json"))
-                        or any(self._day_directories())):
-                    raise CorruptRunRecord(
-                        self.directory, "Unsupported unmarked run store; finish or recover existing "
-                        "runs with their original KKRunner version and archive the old store",
-                        store=self,
-                    )
+                self._check_layout()
                 durable_write_text(self._layout_marker, "1\n")
             yield
 
@@ -637,8 +651,8 @@ class RunStore:
         data = record.to_dict()
         if check is not None:
             check()
-        self._ensure_layout()
-        with FileLock(self._run_lock_path(record.id)):
+        lock = FileLock(self._run_lock_path(record.id))
+        with (nullcontext() if self._layout_marker.is_file() else self.submission_lock()), lock:
             try:
                 self._path_for_id(record.id)
             except FileNotFoundError:
@@ -647,8 +661,8 @@ class RunStore:
 
     def _update(self, record: RunRecord, updater):
         """Apply an internal transition to an existing record under its lock."""
-        self._ensure_layout()
         with self._locked_record(record.id) as (previous_path, latest):
+            self._check_layout()
             latest = resolve_reference(latest, record)
             updated = updater(latest)
             if updated is latest:
@@ -657,23 +671,15 @@ class RunStore:
                 return latest
             return self._write_unlocked(updated, data=updated.to_dict(), previous_path=previous_path)
 
-    def forget(self, run, *, force=False):
-        """Forget persisted metadata, never the running process or result files.
+    def forget(self, run, *, force=False, _submission_locked=False):
+        """Forget history, never the running process or result files.
 
-        Force permits removal of active history, including an explicitly
-        selected unreadable active file. Updates never recreate missing records.
-        """
-        with self.submission_lock():
-            return self.forget_under_submission_lock(run, force=force)
-
-    def forget_under_submission_lock(self, run, *, force=False):
-        """Forget a run while the caller holds this store's submission lock.
-
-        Project deletion already holds the lock for the entire project/history
-        operation. Reuse normal record deletion without reacquiring that lock.
+        Project deletion already holds the submission lock for the batch.
+        Other callers acquire it before the per-record lock.
         """
         if type(force) is not bool:
             raise TypeError("force must be a bool")
+        submission = nullcontext() if _submission_locked else self.submission_lock()
         if isinstance(run, CorruptRunRecord):
             if not force:
                 raise ValueError("Discarding corrupt history requires force=True")
@@ -685,11 +691,11 @@ class RunStore:
                 lock = FileLock(self._run_lock_path(path.stem))
             except ValueError:
                 lock = nullcontext()  # No run can own an invalid ID.
-            with lock:
+            with submission, lock:
                 durable_unlink(path)
             return path
         run_id = run if isinstance(run, str) else run.id
-        with self._locked_record(run_id) as (path, record):
+        with self._locked_record(run_id, submission=submission) as (path, record):
             validate_forget(record, run, force=force)
             durable_unlink(path)
             return record
@@ -699,12 +705,12 @@ class RunStore:
             return record
 
     @contextmanager
-    def _locked_record(self, run_id):
-        """Keep lookup, decoding and the caller's operation under one per-ID lock."""
+    def _locked_record(self, run_id, *, submission=None):
+        """Validate identity before acquiring locks, then keep the record transaction under its lock."""
         lock_path = self._run_lock_path(run_id)
         if not self.directory.is_dir():
             raise FileNotFoundError(run_id)
-        with FileLock(lock_path):
+        with (nullcontext() if submission is None else submission), FileLock(lock_path):
             path = self._path_for_id(run_id)
             yield path, self._decode(path)
 
@@ -731,8 +737,7 @@ class RunStore:
 
     def active_records(self, *, on_error=None):
         """Enumerate active reservations without ordering or retaining history."""
-        if self.directory.is_dir():
-            self._ensure_layout()
+        self._check_layout()
         return (record for record in self._records_in_directory(self._active_directory, on_error=on_error)
                 if record.is_active)
 
