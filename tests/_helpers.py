@@ -1,6 +1,15 @@
 """Client setup shared by integration tests."""
 
 import asyncio
+from functools import wraps
+
+
+def async_test(test):
+    """Run an asynchronous scenario in its own event loop, with normal pytest fixtures."""
+    @wraps(test)
+    def run(*args, **kwargs):
+        return asyncio.run(test(*args, **kwargs))
+    return run
 
 
 def execution_configuration(backend=None, *, target=None, backend_options=None):
@@ -135,8 +144,7 @@ def native_run(operations=None, files=None, *, client=None, record=None, initial
 
 def inject_native_operations(run, operations):
     """Replace only the native I/O operations provided by a test double."""
-    for name, method in (("submit", "_submit_native"),
-                         ("cancel", "_cancel_native"), ("close", "_close_call")):
+    for name, method in (("submit", "_submit_native"), ("cancel", "_cancel_native"), ("close", "_close_call")):
         if hasattr(operations, name):
             def invoke(*args, _name=name, **kwargs):
                 return getattr(operations, _name)(*args, **kwargs)
@@ -353,3 +361,11 @@ async def read_frames(source):
         for kind, offset, data in decoder.feed(chunk):
             yield kind, offset, data
     decoder.finish()
+
+
+def paired_directories(tmp_path, names=("local", "remote")):
+    """Create the two independent filesystem roots used by transfer scenarios."""
+    first, second = (tmp_path / name for name in names)
+    first.mkdir()
+    second.mkdir()
+    return first, second

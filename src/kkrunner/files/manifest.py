@@ -122,9 +122,10 @@ class FileMapping:
         if self.local_root is None or str(Path(self.local_root).resolve()) != self.local_root:
             raise ValueError(f"Recorded local root is no longer canonical: {self.local_root}")
 
-    def map_local(self, path):
-        """Map a newly selected local name using its resolved local location."""
-        return posixpath.join(self.remote_root, *relative_local_path(path, self.local_root).parts)
+    def map_local(self, path, *, resolve=True):
+        """Map a local name; prepared members retain their lexical location."""
+        relative = relative_local_path(path, self.local_root) if resolve else Path(path).relative_to(self.local_root)
+        return posixpath.join(self.remote_root, *relative.parts)
 
     def map_remote(self, path):
         """Map an absolute target name back, preserving its local spelling."""
@@ -341,7 +342,9 @@ class FileManifest:
         from kkrunner.files.paths import file_path, has_file_magic
         from kkrunner.files.file_spec import FileSpec, sequence
 
-        directory = normalized_local_path(directory)
+        directory = os.fsdecode(directory)
+        if not os.path.isabs(directory):
+            directory = normalized_local_path(directory)
         input_files, output_files, cache_files = map(sequence, (input_files, output_files, cache_files))
 
         def declared_entry(value, *, required=False, stream=False, literal=False):

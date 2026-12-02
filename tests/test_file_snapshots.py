@@ -1,5 +1,6 @@
 """Live snapshots do not disturb run files or historical state."""
 
+import sys
 from kkrunner.runs.records import RunRecord
 from tests._helpers import named_outputs, ordinary_outputs
 from tests._helpers import execution_configuration, configured_run
@@ -128,7 +129,6 @@ def test_transport_snapshot_replaces_destination_without_stable_transfer_checks(
 
 
 def test_snapshot_live_record_without_history_dependency(tmp_path):
-    import sys
     from kkrunner import ExecutionSpec
 
     manager = RunManager(RunStore(tmp_path / "history"))
@@ -145,6 +145,11 @@ def test_snapshot_live_record_without_history_dependency(tmp_path):
     run.run()
     assert snapshot_file(run.record, "stdout.txt") == b"done\n"
     assert manager.store.runs() == ()
+    historical = replace(run.record, execution=replace(
+        run.record.execution, backend=BackendConfig("removed-backend"), backend_id=None))
+    historical = manager.store.save(historical)
+    assert not historical.execution.available
+    assert snapshot_file(historical, "stdout.txt") == b"done\n"
 
 
 @pytest.mark.parametrize("shared", [False, True])
@@ -168,6 +173,20 @@ def test_snapshot_respects_mapped_root(tmp_path, shared, explicit_remote):
     if not shared:
         Path(run.execution.directory.remote, "result.dat").write_bytes(b"remote result")
     assert snapshot_file(run, "result.dat") == (b"shared result" if shared else b"remote result")
+    if not shared:
+        destination = tmp_path / "snapshot"
+        destination.write_bytes(b"previous")
+        remote = Path(run.execution.directory.remote) / "result.dat"
+        remote.unlink()
+        remote.symlink_to(outside)
+        with pytest.raises(OSError, match="outside mapped root"):
+            snapshot_file(run, "result.dat", destination=destination)
+        entry = replace(entry, remote_path=str(outside))
+        run = manager.store._update(run, lambda latest: replace(
+            latest, files=replace(latest.files, outputs=OutputFiles(declarations=(entry,)))))
+        with pytest.raises(OSError, match="outside mapped root"):
+            snapshot_file(run, "result.dat", destination=destination)
+        assert destination.read_bytes() == b"previous"
 
 
 def test_shared_snapshot_accepts_local_alias_into_recorded_root(tmp_path):
@@ -195,22 +214,6 @@ def test_shared_snapshot_accepts_local_alias_into_recorded_root(tmp_path):
     root.symlink_to(moved, target_is_directory=True)
     with pytest.raises(ValueError, match="Recorded local root is no longer canonical"):
         snapshot_file(run, alias_source)
-
-
-def test_snapshot_does_not_require_captured_native_identity(tmp_path):
-    from tests._helpers import capture_output_fixture
-
-    _, run, _, source_root = running_run(tmp_path, remote=False)
-    (source_root / "result.dat").write_bytes(b"result")
-    execution = replace(run.execution, backend=BackendConfig("removed-backend"))
-    historical = replace(
-        run, state=RunState.FINISHED, file_state=RunFileState.DONE,
-        execution=replace(execution, backend_id=None), files=capture_output_fixture(run.files),
-    )
-    assert not historical.execution.available
-    reader = RunManager(RunStore(tmp_path / "imported"))
-    historical = reader.store.save(historical)
-    assert snapshot_file(historical, "result.dat") == b"result"
 
 
 def test_snapshot_literal_names_patterns_and_roles(tmp_path):
@@ -306,7 +309,6 @@ def test_snapshot_lookup_prefers_exact_then_eligible_patterns(tmp_path):
 
 def test_remote_snapshot_propagates_source_io_error(tmp_path, monkeypatch):
     import subprocess
-    import sys
 
     _, run, _, source_root = running_run(tmp_path, remote=True)
     source = source_root / "result.dat"
@@ -326,27 +328,6 @@ def test_remote_snapshot_propagates_source_io_error(tmp_path, monkeypatch):
         snapshot_file(run, "result.dat", destination=destination)
     assert isinstance(error.value.__cause__, subprocess.CalledProcessError)
     assert len(commands) == 1
-    assert destination.read_bytes() == b"previous"
-
-
-@pytest.mark.parametrize("alias", [False, True])
-def test_remote_snapshot_rejects_source_outside_target_root(tmp_path, alias):
-    manager, run, _, remote = running_run(tmp_path, remote=True)
-    outside = tmp_path / "outside.dat"
-    outside.write_bytes(b"outside")
-    source = remote / "result.dat"
-    if alias:
-        source.symlink_to(outside)
-    else:
-        source = outside
-    entry = replace(ordinary_outputs(run.files.outputs)[0], remote_path=str(source))
-    run = manager.store._update(run, lambda latest: replace(
-        latest, files=replace(latest.files, outputs=OutputFiles(declarations=(entry,))),
-    ))
-    destination = tmp_path / "snapshot"
-    destination.write_bytes(b"previous")
-    with pytest.raises(OSError, match="outside mapped root"):
-        snapshot_file(run, "result.dat", destination=destination)
     assert destination.read_bytes() == b"previous"
 
 

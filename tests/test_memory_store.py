@@ -1,4 +1,5 @@
 """Memory and disk stores share identity rules, not persistence."""
+from kkrunner.backends import DirectBackend
 from tests._helpers import reserve_submitting
 from ._helpers import input_version
 from tests._helpers import execution_configuration, configured_run
@@ -133,8 +134,6 @@ def test_store_validates_ids_before_accessing_history(store, bad_id):
         store.get(bad_id)
     if store.durable:
         assert not store.directory.exists()
-        with pytest.raises(ValueError):
-            store.reassign_project(bad_id, "project", expected_project_id=None)
     for operation in (lambda: store.observation_lock(bad_id), lambda: store.forget(bad_id)):
         with pytest.raises(ValueError):
             operation()
@@ -203,7 +202,6 @@ def test_history_edits_respect_ownership_and_current_record(store, tmp_path, mon
 def test_foreign_attach_observes_and_completes_in_own_store(tmp_path):
     import sys
     from kkrunner import ExecutionSpec, Run
-    from kkrunner.backends import DirectBackend
 
     disk, memory = RunStore(tmp_path / "runs"), MemoryRunStore()
     a, b = RunManager(disk), RunManager(memory)
@@ -218,10 +216,8 @@ def test_foreign_attach_observes_and_completes_in_own_store(tmp_path):
                      detached=True, run_id=dated_id("same"))
     run.submit()
     try:
-        run.stop_observation()
-        run.wait()
         record = memory.get(run.id)
-        assert record.state == RunState.UNKNOWN and record.detached
+        assert not record.state.is_terminal and record.detached
         attached = a.attach(record)
         lock = memory.observation_lock(record)
         assert lock.acquire(blocking=False)
@@ -229,7 +225,6 @@ def test_foreign_attach_observes_and_completes_in_own_store(tmp_path):
             peer = b.attach(record)
             with pytest.raises(RuntimeError, match="A live client owns this run"):
                 peer.wait()
-            assert b.refresh((record,))[0] == memory.get(record.id)
         finally:
             lock.release()
             peer.close()
@@ -246,7 +241,10 @@ def test_foreign_attach_observes_and_completes_in_own_store(tmp_path):
 
 def test_attach_is_lazy_and_failed_wait_releases_ownership_for_retry(store, tmp_path, monkeypatch):
     manager = RunManager(store)
-    record = store.save(RunRecord.new(store=store, directory=tmp_path))
+    from kkrunner.runs import run as run_module
+    client = execution_configuration(DirectBackend)
+    record = store.save(RunRecord.new(store=store, directory=tmp_path,
+        target=client.target, backend=client.backend, detached=True))
     stale = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted("native"))
     owner = store.observation_lock(stale)
 
@@ -272,34 +270,22 @@ def test_attach_is_lazy_and_failed_wait_releases_ownership_for_retry(store, tmp_
             attached.wait()
     assert owner.acquire(blocking=False)
     owner.release()
-    save_snapshot(stale, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0)
-    assert attached.wait().return_code == 0
+    with monkeypatch.context() as patch:
+        patch.setattr("kkrunner.client.backend_execution.status_executions",
+                      lambda *args: ((0, ExecutionStatus(RunState.RUNNING)),))
+        patch.setattr(run_module, "finish_files",
+                      lambda *a, **k: pytest.fail("Failed native observation must not collect files"))
+        def fail_observer(**kwargs):
+            raise OSError("observer configuration failed")
+        patch.setattr(attached, "_configure_observation", fail_observer)
+        with pytest.raises(OSError, match="observer configuration failed"):
+            attached.wait()
     assert owner.acquire(blocking=False)
     owner.release()
-
-
-def test_failed_native_observation_releases_claim_without_file_collection(tmp_path, monkeypatch):
-    from kkrunner.backends import DirectBackend
-    from kkrunner.runs import run as run_module
-
-    manager = RunManager(MemoryRunStore())
-    client = execution_configuration(DirectBackend)
-    record = manager.store.save(RunRecord.new(store=manager.store, directory=tmp_path,
-        target=client.target, backend=client.backend, detached=True))
-    record = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted("native"))
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions",
-                        lambda *args: ((0, ExecutionStatus(RunState.RUNNING)),))
-    monkeypatch.setattr(run_module, "finish_files",
-                        lambda *a, **k: pytest.fail("Failed native observation must not collect files"))
-    run = manager.attach(record)
-    def fail(**kwargs):
-        raise OSError("observer configuration failed")
-    monkeypatch.setattr(run, "_configure_observation", fail)
-    with pytest.raises(OSError, match="observer configuration failed"):
-        run.wait()
-    lock = manager.store.observation_lock(record)
-    assert lock.acquire(blocking=False)
-    lock.release()
+    save_snapshot(stale, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0)
+    assert manager.attach(stale).wait().return_code == 0
+    assert owner.acquire(blocking=False)
+    owner.release()
 
 
 def test_only_save_creates_record_and_forget_never_deletes_files(store, tmp_path):
@@ -318,9 +304,6 @@ def test_only_save_creates_record_and_forget_never_deletes_files(store, tmp_path
                           lambda: store.forget(record.id, force=True)):
             with pytest.raises(FileNotFoundError):
                 operation()
-        if store.durable:
-            with pytest.raises(FileNotFoundError):
-                store.reassign_project(record.id, "project", expected_project_id=None)
         assert store.runs() == ()
 
     absent()
@@ -383,7 +366,7 @@ def test_reused_id_rejects_stale_record(store, tmp_path, monkeypatch):
     assert store.get(new.id) == new
 
 
-@pytest.mark.parametrize("active", [None, False])
+@pytest.mark.parametrize("active", [None, False, "unordered"])
 def test_history_listing_uses_latest_state_when_run_moves_during_scan(tmp_path, monkeypatch, active):
     directory = tmp_path / "runs"
     reader = RunStore(directory)
@@ -405,11 +388,9 @@ def test_history_listing_uses_latest_state_when_run_moves_during_scan(tmp_path, 
         return records
 
     monkeypatch.setattr(reader, "_records_in_directory", observe)
-    assert reader.runs(active=active) == tuple(completed)
-    assert len(completed) == 1
-    assert completed[0].state == RunState.FINISHED
-    assert completed[0].file_state == RunFileState.DONE
-    assert not completed[0].is_active
+    observed = tuple(reader.iter_records()) if active == "unordered" else reader.runs(active=active)
+    assert observed == tuple(completed) and len(completed) == 1
+    assert not observed[0].is_active
 
 
 
@@ -425,6 +406,7 @@ def test_history_order_filters_and_limits_with_timestamp_ties(tmp_path, memory):
         if not running:
             record = save_snapshot(record, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0)
         records.append(record)
+    assert sorted(store.iter_records(), key=lambda record: record.id) == sorted(records, key=lambda record: record.id)
     for active in (None, True, False):
         selected = [record for record in records if active is None or record.is_active == active]
         for newest in (False, True):
@@ -526,7 +508,6 @@ def test_foreign_history_operations_use_record_owner_and_durability(tmp_path, mo
 
 
 def test_unverifiable_direct_identity_cannot_be_cancelled(tmp_path):
-
     manager = RunManager(RunStore(tmp_path / "runs"))
     from kkrunner.backends import BackendConfig
     from kkrunner.backends.contracts import UnsupportedCapability

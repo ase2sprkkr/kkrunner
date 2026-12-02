@@ -16,13 +16,13 @@ from functools import cache, partial
 
 from kkrunner.files.versions import FileVersion, FileVersionCaptureError
 from kkrunner.support.durability import sync_directories, sync_file_data
-from kkrunner.files.paths import discovered_paths, local_path_identities, mapped_member_path
+from kkrunner.files.paths import discovered_paths, local_path_identities
 from kkrunner.files.queries import checked_files, discover_members, expand_file_patterns
 from kkrunner.support.decorators import depends_on, portable
 
 
 def output_exclusion(files, *, remote=False):
-    """Resolve protected names once for output discovery or snapshot selection."""
+    """Resolve protected names once for matching prepared discovery candidates."""
     from kkrunner.files.paths import file_references, local_references
 
     protected = file_references(chain(files.inputs, files.outputs.caches, files.outputs.uncollected),
@@ -35,7 +35,7 @@ def output_exclusion(files, *, remote=False):
     def excluded(path):
         if not protected:
             return False
-        candidates = (os.path.normpath(path),) if remote else local_path_identities(path)
+        candidates = (path,) if remote else local_path_identities(path)
         return not exact.isdisjoint(candidates) or any(
             ref.matches(candidate) for ref in other for candidate in candidates
         )
@@ -191,8 +191,7 @@ def materialize_results(files, observations, *, remote_to_local=None, require_ou
     remote = remote_to_local is not None
     map_other = remote_to_local
     if not remote and files.shared_filesystem:
-        map_other = partial(mapped_member_path, local_root=files.mapping.local_root,
-                            remote_root=files.mapping.remote_root)
+        map_other = partial(files.mapping.map_local, resolve=False)
     if map_other is not None:
         map_other = cache(map_other)
 
@@ -293,8 +292,7 @@ def observe_members(requests, *, target=None, root=None, reject_file_aliases=Fal
         reply = target.call(Operation.standalone(discover_members), list(requests), root=root, **options)
     observations, evidence = (reply, None) if digest is None else reply
     if target is not None:
-        from kkrunner.files.paths import FileReference
-        from posixpath import isabs, normpath
+        from kkrunner.files.paths import FileReference, is_canonical_path
 
         # A reply cannot acquire access outside the declarations that were
         # reserved. Check the existing lexical reference semantics, not the
@@ -302,7 +300,7 @@ def observe_members(requests, *, target=None, root=None, reject_file_aliases=Fal
         for (path, syntax), members in zip(requests, observations, strict=True):
             reference = FileReference(path, syntax == "pattern", syntax == "tree",
                                       root if syntax == "pattern" else None)
-            if any(not isabs(name) or normpath(name) != name or not reference.matches(name)
+            if any(not is_canonical_path(name, remote=True) or not reference.matches(name)
                    or kind not in (("file", "directory") if syntax == "tree" else
                                    ("file",) if syntax == "pattern" else (syntax,))
                    for name, kind in members):
@@ -355,9 +353,7 @@ def materialize_inputs(manifest, *, remote_target=None, separate=False, observat
                                or manifest.output_sync == FileSyncPolicy.NEVER))
     observe_members(remote, target=remote_target, root=remote_root)
 
-    map_other = None if is_local else cache(partial(
-        mapped_member_path, local_root=local_root, remote_root=remote_root,
-    ))
+    map_other = None if is_local else cache(partial(manifest.mapping.map_local, resolve=False))
 
     plan = {}
     input_targets = set()
@@ -462,11 +458,9 @@ def capture_members(entries, *, sync, digest_regular_files=True, root=None, supp
         if receipt is not None and digest_regular_files and receipt.digest is None:
             raise FileVersionCaptureError(f"Published output has no content identity: {path}")
         current = FileVersion.capture(
-            path, digest=digest_regular_files, require_digest=digest_regular_files,
+            path, digest=digest_regular_files, strict=True,
             expected=receipt if receipt is not None else supplied.get(path),
         )
-        if current.fingerprint is None or not stat.S_ISREG(current.fingerprint.mode):
-            raise FileVersionCaptureError(f"Expected regular file at {path}")
         if sync:
             sync_file_data(path, current.fingerprint)
             directories.add(os.path.dirname(path))
@@ -525,8 +519,10 @@ def capture_local_manifest(files, *, versions=None, excluded=(), require_outputs
 def snapshot_result_files(result_files, *, sync=True, digest_regular_files=True):
     """Capture resolved files without discovering declarations again."""
     outputs = result_files.outputs
-    if outputs.captured_at is not None or outputs.first_failed_file is not None:
+    if outputs.captured_at is not None:
         return result_files
+    if failure := outputs.first_failed_file:
+        raise OSError(failure.availability_message or "File collection failed")
     if outputs.declarations is not None:
         raise ValueError("File capture requires materialized output membership")
     versions = capture_members(outputs.members, sync=sync, digest_regular_files=digest_regular_files,

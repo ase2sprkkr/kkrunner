@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 from kkrunner.files.manifest import FileManifest
 from kkrunner.files.paths import is_canonical_path
-from kkrunner.execution import ExecutionStatus, FailurePhase, RunFileState, RunState, merge_terminal_outcome
+from kkrunner.execution import ExecutionStatus, FailurePhase, NO_EXECUTION_FAILURES, RunFileState, RunState, merge_terminal_outcome
 from kkrunner.runs.metadata import freeze_metadata
 from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
 from kkrunner.support.durability import (
@@ -216,9 +216,7 @@ class RunRecord:
                     and latest.execution.backend_id is None and backend_id is None):
                 # No producer or staging owner exists. Settle unused declarations
                 # directly rather than pretending output has been published.
-                from kkrunner.runs.processing import skipped_collection_fields
-
-                changes.update(skipped_collection_fields(latest.execution.target, latest.files))
+                changes.update(latest.collection_fields(skip=True))
             elif latest.file_state in (RunFileState.NEW, RunFileState.WAITING):
                 # The producer supplied its final decision, not a file plan.
                 # Discovery and collection retain the same file reservation.
@@ -277,6 +275,44 @@ class RunRecord:
             )
         )
 
+    def collection_retry_required(self):
+        """For an explicit request without pending completion, decide whether to reopen files."""
+        if self.file_state == RunFileState.DONE or self.files.outputs.captured_at is not None:
+            return False
+        if self.file_state == RunFileState.FAILED:
+            return True
+        if not self.state.is_terminal:
+            raise ValueError("File collection requires a confirmed exit")
+        raise ValueError("Backend output has not been confirmed ready for collection")
+
+    def collection_fields(self, *, files=None, collection_error=None, skip=False, preprocessing_error=None):
+        """Classify collection evidence or settle outputs without a producer."""
+        producer_error = self.file_message if not skip and self.file_failure_phase == FailurePhase.OUTPUT else None
+        settle_failed = files is None or collection_error is None or producer_error is not None
+        files = self.files if files is None else files
+        skip = skip or (producer_error is None and collection_error is None and self.failure_phase in NO_EXECUTION_FAILURES)
+        if skip:
+            files = files.with_outputs(files.outputs.publish_results(pending=("skipped", None)))
+        if preprocessing_error is not None:
+            phase, message = FailurePhase.PREPROCESSING, preprocessing_error
+        elif producer_error is not None:
+            phase, message = FailurePhase.OUTPUT, producer_error
+        elif collection_error is not None or (failed := files.outputs.first_failed_file):
+            from kkrunner.files.transport import requires_file_transfer
+
+            phase = (FailurePhase.DISCOVERY if not skip and self.file_state == RunFileState.DISCOVERING
+                     else FailurePhase.DOWNLOAD if requires_file_transfer(self.execution.target, shared_filesystem=files.shared_filesystem)
+                     else FailurePhase.FILES)
+            message = str(collection_error) if collection_error is not None else (failed.availability_message or "File collection failed")
+        elif skip or files.outputs.captured_at is not None:
+            return dict(files=files, file_state=RunFileState.DONE if skip else RunFileState.READY,
+                        file_failure_phase=None, file_message=None)
+        else:
+            return None
+        if not skip and settle_failed:
+            files = files.with_outputs(files.outputs.publish_results(pending=("failed", message)))
+        return dict(files=files, file_state=RunFileState.FAILED, file_failure_phase=phase, file_message=message)
+
     def update_files(self, *, files=None, file_state=None, file_failure_phase=None,
                      file_message=None):
         """Publish the complete file snapshot produced under exclusive file ownership.
@@ -287,8 +323,8 @@ class RunRecord:
         updates availability separately under its own ownership.
         """
         return self._update(lambda latest: latest._with_files(
-            files=files, file_state=file_state, file_failure_phase=file_failure_phase,
-            file_message=file_message,
+            files=None if files is self.files else files, file_state=file_state,
+            file_failure_phase=file_failure_phase, file_message=file_message,
         ))
 
     def _with_files(self, *, files=None, file_state=None, file_failure_phase=None,
@@ -310,9 +346,7 @@ class RunRecord:
                 raise ValueError("Reserved filesystem namespace and synchronization policy cannot change")
             changes["files"] = files
         if file_state is not None:
-            if file_state == RunFileState.READY and not self.processing_required:
-                file_state = RunFileState.DONE
-            elif file_state == RunFileState.POSTPROCESSING:
+            if file_state == RunFileState.POSTPROCESSING:
                 if not self.processing_required or not self.state.is_terminal:
                     raise ValueError("Processing requires an ended calculation and a declared processor")
                 if not (self.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
@@ -322,7 +356,7 @@ class RunRecord:
                 if self.files.outputs.captured_at is None:
                     raise ValueError("Postprocessing requires captured files")
             if (file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
-                    and self.state == RunState.CANCELLED):
+                    and (not self.processing_required or self.state == RunState.CANCELLED)):
                 # Decide cancellation against the latest native facts.
                 file_state = RunFileState.DONE
             changes.update(file_state=file_state, file_failure_phase=file_failure_phase,
@@ -616,32 +650,12 @@ class RunStore:
         self._ensure_layout()
         with self._locked_record(record.id) as (previous_path, latest):
             latest = resolve_reference(latest, record)
-            return self._commit_update(previous_path, latest, updater(latest))
-
-    def _commit_update(self, previous_path, current, updated):
-        """Publish a change or finish an interrupted move without rewriting."""
-        if updated is current:
-            self._move_record(previous_path, self._path(current))
-            return current
-        return self._write_unlocked(updated, data=updated.to_dict(), previous_path=previous_path)
-
-    def reassign_project(
-        self, run_id: str, project_id: str | None, *, expected_project_id: str | None,
-    ) -> RunRecord:
-        """Explicitly change a run's project without touching execution or files.
-
-        Ordinary lifecycle updates intentionally cannot modify project_id. This
-        administrative operation has its own lock and checks the previous
-        association to prevent an outdated project browser from overwriting a
-        concurrent reassignment. The owning ProjectRepository validates the
-        destination and serializes reassignment against project deletion.
-        """
-        self._ensure_layout()
-        with self._locked_record(run_id) as (previous_path, current):
-            if current.project_id != expected_project_id:
-                raise ValueError(f"Run {run_id!r} belongs to a different project now")
-            updated = current if current.project_id == project_id else replace(current, project_id=project_id)
-            return self._commit_update(previous_path, current, updated)
+            updated = updater(latest)
+            if updated is latest:
+                # Finish an interrupted move without rewriting.
+                self._move_record(previous_path, self._path(latest))
+                return latest
+            return self._write_unlocked(updated, data=updated.to_dict(), previous_path=previous_path)
 
     def forget(self, run, *, force=False):
         """Forget persisted metadata, never the running process or result files.
@@ -722,55 +736,46 @@ class RunStore:
         return (record for record in self._records_in_directory(self._active_directory, on_error=on_error)
                 if record.is_active)
 
-    def runs(self, *, active=None, limit=None, newest=False, on_error=None):
-        """List run history.
+    def iter_records(self, *, on_error=None):
+        """Enumerate history without ordering individual records."""
+        for entries in self._history_batches(on_error=on_error):
+            yield from entries
 
-        Strict by default: an invalid record raises CorruptRunRecord. History
-        viewers may supply on_error(exception) to report unreadable records
-        without changing their files. Reservation checks report them as blockers.
-        """
+    def _history_batches(self, *, newest=False, on_error=None):
+        # Merge active and dated snapshots, including interrupted moves.
+        by_day = {}
+        for record in self._records_in_directory(self._active_directory, on_error=on_error):
+            by_day.setdefault(_run_day(record.id), {})[record.id] = record
+        days = {day.name for day in self._day_directories()}
+        for name in sorted(days | by_day.keys(), reverse=newest):
+            entries = by_day.pop(name, {})
+            for record in self._records_in_directory(self.directory / name, on_error=on_error):
+                if record.id in entries:
+                    # Re-read a concurrently moving identity before selection.
+                    try:
+                        record = self.get(record.id)
+                    except (FileNotFoundError, CorruptRunRecord) as exc:
+                        del entries[record.id]
+                        if isinstance(exc, CorruptRunRecord):
+                            if on_error is None:
+                                raise
+                            on_error(exc)
+                        continue
+                entries[record.id] = record
+            yield entries.values()
+
+    def runs(self, *, active=None, limit=None, newest=False, on_error=None):
+        """List ordered history; corrupt records raise unless on_error is provided."""
         if limit is not None and limit < 0:
             raise ValueError("limit must be non-negative")
         if limit == 0:
             return ()
-
         if active is True:
             return select_history(self.active_records(on_error=on_error), limit=limit, newest=newest)
-
-        # Terminal entries can remain in active/ after an interrupted move.
-        # Merge both namespaces by creation date, retaining the existing
-        # limit optimization for dated history.
-        by_day = {}
-        for record in self._records_in_directory(
-            self._active_directory, on_error=on_error,
-        ):
-            by_day.setdefault(_run_day(record.id), {})[record.id] = record
-        days = {day.name: day for day in self._day_directories()}
         records = []
-        for name in sorted(days.keys() | by_day.keys(), reverse=newest):
-            entries = by_day.pop(name, {})
-            if name in days:
-                for record in self._records_in_directory(
-                    days[name], on_error=on_error,
-                ):
-                    if record.id not in entries:
-                        entries[record.id] = record
-                        continue
-                    # The active snapshot preceded the dated snapshot.
-                    # Resolve a moving record before applying the state
-                    # filter or returning it, not after discarding its
-                    # second (potentially terminal) observation.
-                    try:
-                        entries[record.id] = self.get(record.id)
-                    except FileNotFoundError:
-                        del entries[record.id]
-                    except CorruptRunRecord as exc:
-                        if on_error is None:
-                            raise
-                        del entries[record.id]
-                        on_error(exc)
+        for entries in self._history_batches(newest=newest, on_error=on_error):
             remaining = None if limit is None else limit - len(records)
-            records.extend(select_history(entries.values(), active=active, limit=remaining, newest=newest))
+            records.extend(select_history(entries, active=active, limit=remaining, newest=newest))
             if limit is not None and len(records) >= limit:
                 break
         return tuple(records)

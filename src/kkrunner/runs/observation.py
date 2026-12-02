@@ -7,7 +7,7 @@ from kkrunner.backends.contracts import UnsupportedCapability
 from kkrunner.client import backend_execution
 from kkrunner.execution import ExecutionStatus, RunFileState, RunState
 from kkrunner.runs import files as run_files
-from kkrunner.runs.processing import finish_files, skipped_collection_fields
+from kkrunner.runs.processing import finish_files
 from kkrunner.runs.records import validate_record_identity
 from kkrunner.runs.stores import file_ownership, resolve_record
 from kkrunner.backends.support.messages import status_reply
@@ -94,24 +94,23 @@ def follow_record(record, on_output, *, from_start=False):
 
 
 def apply_file_observation(record, *, status=None, before=None, collect=False,
-                            retrieve_ended=False, publish=None):
-    """Merge independent facts and settle files; recover unobserved publication under ownership."""
-    before = record if before is None else before
-    if status is not None and (status.output_pending is not None or record.store is None):
-        record = record.update_native(status, before=before, recover_unobserved=record.store is None)
+                            retrieve_ended=False):
+    """Merge facts and settle a stored record under its file reservation."""
+    if status is not None and (not status.state.is_terminal or status.output_pending is True):
+        record = record.update_native(status, before=before)
         status = None
     if status is None and not record.file_completion_pending:
         return record
-    if record.store is None:
-        return finish_observed_files(
-            record, collect=collect, retrieve_ended=retrieve_ended, publish=publish,
-        )
     with ExitStack() as ownership:
-        store, owned = ownership.enter_context(file_ownership(record, required=False))
-        if status is not None:
-            record = record.update_native(status, before=before, recover_unobserved=owned is not None)
-        elif owned is not None:
-            record = resolve_record(record, store)
+        owned = None
+        try:
+            store, owned = ownership.enter_context(file_ownership(record, required=False))
+        finally:
+            # Native facts must be recorded even if claiming the files fails.
+            if status is not None:
+                record = record.update_native(status, before=before, recover_unobserved=owned is not None)
+            elif owned is not None:
+                record = resolve_record(record, store)
         if owned is not None and record.file_completion_pending:
             return finish_observed_files(
                 record, ownership, collect=collect, retrieve_ended=retrieve_ended,
@@ -161,13 +160,15 @@ def _refresh_owned(record, *, retrieve_ended):
     with ExitStack() as ownership:
         try:
             store, owned = ownership.enter_context(file_ownership(record, required=False))
-            latest = resolve_record(record, store)
-            if owned is not None and latest.file_state == RunFileState.PREPROCESSING:
-                latest = latest.update_files(**skipped_collection_fields(
-                    latest.execution.target, latest.files,
-                    preprocessing_error=("Client preprocessing was interrupted before submission"
-                                         if latest.state != RunState.CANCELLED else None),
-                ))
+            def settle(latest):
+                if latest.file_state == RunFileState.PREPROCESSING:
+                    return latest._with_files(**latest.collection_fields(
+                        skip=True,
+                        preprocessing_error="Client preprocessing was interrupted before submission"
+                        if latest.state != RunState.CANCELLED else None,
+                    ))
+                return latest
+            latest = record._update(settle) if owned is not None else resolve_record(record, store)
         except FileNotFoundError:
             if record.file_state == RunFileState.PREPROCESSING:
                 return None, False
@@ -197,23 +198,20 @@ def refresh_records(records, *, already_read=False, retrieve_ended=False):
             validate_record_identity(current[key], record)
         current[key] = record
     queries = []
-    for key, record in tuple(current.items()):
+    for key, record in current.items():
         fresh = already_read
         while True:
             if (record.file_state == RunFileState.PREPROCESSING
                     or _submission_recoverable(record) or record.file_completion_pending):
                 record, query = _refresh_owned(record, retrieve_ended=retrieve_ended)
-                if record is None:
-                    current.pop(key, None)
-                else:
-                    current[key] = record
                 break
             query = record.native_status_queryable
             if query or fresh:
                 break
             # A caller's snapshot with no actionable facts may be stale.
-            record = current[key] = resolve_record(record, record.store)
+            record = resolve_record(record, record.store)
             fresh = True
+        current[key] = record
         if query:
             queries.append(key)
 
@@ -224,4 +222,4 @@ def refresh_records(records, *, already_read=False, retrieve_ended=False):
                 current[key], status=status, collect=True,
                 retrieve_ended=retrieve_ended,
             )
-    return tuple(current[key] for key in keys if key in current)
+    return tuple(current[key] for key in keys if current[key] is not None)

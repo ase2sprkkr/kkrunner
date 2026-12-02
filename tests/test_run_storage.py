@@ -65,7 +65,7 @@ def test_active_queries_and_conflicts_do_not_scan_dated_history(tmp_path, monkey
         store.get(old.id)
 
 
-def test_lifecycle_moves_single_record_and_preserves_history_order(tmp_path):
+def test_lifecycle_moves_single_record_and_preserves_history_order(tmp_path, monkeypatch):
     store = RunStore(tmp_path / "runs")
     peer = RunStore(store.directory)
     running = store.save(_record(store, tmp_path, "running", RunState.RUNNING,
@@ -83,6 +83,15 @@ def test_lifecycle_moves_single_record_and_preserves_history_order(tmp_path):
     finished = store._update(running, lambda current: replace(current, state=RunState.FINISHED, file_state=RunFileState.DONE))
     assert _records(store) == {history_path, store._path(newer)}
     assert peer.get(running.id) == finished
+    assert peer.runs(active=True) == ()
+    assert peer.runs(active=False) == (finished, newer)
+    def interrupt(*args, **kwargs):
+        raise OSError("interrupted reopening")
+    with monkeypatch.context() as patch:
+        patch.setattr(records_module, "durable_write_json", interrupt)
+        with peer.submission_lock(), pytest.raises(OSError, match="interrupted reopening"):
+            peer._update(finished, lambda current: replace(current, file_state=RunFileState.COLLECTING))
+    assert peer.get(finished.id) == finished
     assert peer.runs(active=True) == ()
     assert peer.runs(active=False) == (finished, newer)
     with peer.submission_lock():
@@ -163,26 +172,6 @@ def test_interrupted_archiving_is_readable_and_repaired_without_rewriting(tmp_pa
         assert destination.stat().st_mtime_ns == before.st_mtime_ns
     peer.forget(finished)
     assert store.runs() == ()
-
-
-def test_interrupted_reopening_does_not_hide_active_reservation(tmp_path, monkeypatch):
-    store = RunStore(tmp_path / "runs")
-    finished = store.save(_record(store, tmp_path, "finished", RunState.FAILED,
-                                  "2025-01-01T10:00:00+00:00"))
-    with monkeypatch.context() as patch:
-        def interrupt(*args, **kwargs):
-            raise OSError("interrupted reopening")
-        patch.setattr(records_module, "durable_write_json", interrupt)
-        with store.submission_lock(), pytest.raises(OSError, match="interrupted reopening"):
-            store._update(finished, lambda current: replace(current, file_state=RunFileState.COLLECTING))
-    peer = RunStore(store.directory)
-    assert peer.get(finished.id) == finished
-    assert peer.runs(active=True) == ()
-    assert peer.runs(active=False) == (finished,)
-    with peer.submission_lock():
-        resumed = peer._update(finished, lambda current: replace(current, file_state=RunFileState.COLLECTING))
-    assert store.runs(active=True) == (resumed,)
-    assert len(_records(peer)) == 1
 
 
 @pytest.mark.parametrize("newest", [False, True])
@@ -315,6 +304,23 @@ def test_duplicate_identity_is_corrupt_and_only_explicit_tolerant_listing_skips_
     assert store.runs(active=active, newest=newest, on_error=errors.append) == (good,)
     assert len(errors) == 1
     assert (historical.read_bytes(), stranded.read_bytes()) == original
+    stranded.unlink()
+    assert store.get(finished.id) == finished
+    backup = store.directory / "backup"
+    backup.mkdir()
+    (backup / historical.name).write_bytes(historical.read_bytes())
+    (store.directory / "unrelated-file.txt").write_text("not a shard")
+    assert {item.id for item in store.runs()} == {good.id, finished.id}
+    wrong_day = store.directory / "2026-10-19"
+    if wrong_day == historical.parent:
+        wrong_day = store.directory / "2026-10-20"
+    wrong_day.mkdir(exist_ok=True)
+    misplaced = wrong_day / historical.name
+    misplaced.write_bytes(historical.read_bytes())
+    assert store.get(finished.id) == finished
+    with pytest.raises(CorruptRunRecord, match="identity does not match") as error:
+        store.runs()
+    assert error.value.path == misplaced
 
 
 @pytest.mark.parametrize("component, state", [

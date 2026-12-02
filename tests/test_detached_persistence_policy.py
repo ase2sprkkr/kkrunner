@@ -1,5 +1,8 @@
 """Behavioral regression coverage for orthogonal persistence and detachment."""
 
+from kkrunner import MemoryRunStore
+import asyncio
+import io
 from tests._helpers import execution_configuration, configured_run
 
 
@@ -97,7 +100,6 @@ def test_raw_ssh_worker_detached_does_not_require_agent_or_client_streams(tmp_pa
     ("none", SupervisedBackend, True), ("disk", SupervisedBackend, False),
 ])
 def test_execution_tracking_is_independent_of_backend_and_detachment(tmp_path, monkeypatch, tracking, backend, detached):
-    from kkrunner import MemoryRunStore
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "backend-state"))
     manager = False if tracking == "none" else RunManager(
         MemoryRunStore() if tracking == "memory" else RunStore(tmp_path / "stored"))
@@ -131,82 +133,57 @@ def test_execution_tracking_is_independent_of_backend_and_detachment(tmp_path, m
     assert (tmp_path / "out.txt").read_text() == "finished\n"
 
 
-def test_detached_direct_can_stop_observing_without_stopping_process(tmp_path):
-    from kkrunner import MemoryRunStore
-    marker = tmp_path / "completed"
-    gate = tmp_path / "continue"
-    spec = ExecutionSpec.from_declarations(
-        (sys.executable, "-c",
-         "import pathlib,time; gate=pathlib.Path(%r); "
-         "deadline=time.monotonic()+5; "
-         "exec('while not gate.exists() and time.monotonic()<deadline: time.sleep(.02)'); "
-         "pathlib.Path(%r).write_text('done')" % (str(gate), str(marker))),directory=str(tmp_path), output_file=str(tmp_path / "out.txt"))
-    manager = RunManager(MemoryRunStore())
-    run = configured_run(execution_configuration(DirectBackend), spec, tracked=manager, detached=True)
+@pytest.mark.parametrize("backend, detached", [(DirectBackend, True), (DirectBackend, False), (SupervisedBackend, False)])
+def test_stop_observation_respects_detachment(tmp_path, monkeypatch, backend, detached):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    accepted = Event()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(run.run, on_submitted=lambda _: accepted.set())
-        try:
-            assert accepted.wait(5)
-            run.stop_observation()
-            assert future.result(timeout=5).return_code is None
-        finally:
-            run.stop_observation()
-    try:
-        assert run.result.return_code is None
-        assert run.state == RunState.UNKNOWN
-        before = manager.store.get(run.id)
-        assert before.execution.backend_id
-        run.close()
-        assert manager.store.get(run.id) == before
-        assert not marker.exists()
-    finally:
-        gate.touch()
-    assert _eventually_exists(marker)
 
-
-@pytest.mark.parametrize("backend", [DirectBackend, SupervisedBackend])
-def test_attached_stops_listeners_but_drains_output(tmp_path, backend, monkeypatch):
-    from threading import Event
-
-    gate = tmp_path / "continue"
+    gate, marker = tmp_path / "continue", tmp_path / "completed"
     spec = ExecutionSpec.from_declarations(
         (sys.executable, "-u", "-c",
-         "import pathlib,time; print('ready', flush=True); "
-         "gate=pathlib.Path(%r); deadline=time.monotonic()+5; "
-         "exec('while not gate.exists() and time.monotonic()<deadline: time.sleep(.02)'); "
-         "print('finished', flush=True)" % str(gate)),directory=str(tmp_path), output_file=str(tmp_path / "out.txt"))
+         "from pathlib import Path; import time\n"
+         "print('ready', flush=True)\n"
+         "deadline=time.monotonic()+10\n"
+         "while not Path('continue').exists() and time.monotonic()<deadline: time.sleep(.02)\n"
+         "Path('completed').touch(); print('finished', flush=True)"),
+        directory=tmp_path, output_file="out.txt")
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
-    run = configured_run(execution_configuration(backend), spec, detached=False, tracked=False)
-    ready = Event()
-    received = []
+    manager = RunManager(MemoryRunStore()) if detached else None
+    ready, received = Event(), []
 
     def listener(data, kind):
         received.append(data)
         if "ready" in data:
             ready.set()
 
-    from concurrent.futures import ThreadPoolExecutor
-    run.add_output_listener(listener)
+    run = configured_run(execution_configuration(backend), spec, detached=detached,
+                         tracked=manager if detached else False, output_listener=listener)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(run.run)
         try:
             assert ready.wait(5)
             run.stop_observation()
             run.stop_observation()
+            if detached:
+                assert future.result(timeout=5).return_code is None
+                assert run.state == RunState.UNKNOWN
+                before = manager.store.get(run.id)
+                assert before.execution.backend_id
+                run.close()
+                assert manager.store.get(run.id) == before
+                assert not marker.exists()
         finally:
             gate.touch()
-        assert future.result(timeout=5).return_code == 0
-    assert run.state == RunState.FINISHED
-    assert "finished" not in "".join(received)
-    assert (tmp_path / "out.txt").read_text() == "ready\nfinished\n"
+        if not detached:
+            assert future.result(timeout=5).return_code == 0
+            assert run.state == RunState.FINISHED
+            assert "finished" not in "".join(received)
+            assert (tmp_path / "out.txt").read_text() == "ready\nfinished\n"
+    assert _eventually_exists(marker)
 
 
-@pytest.mark.parametrize("use_pidfd", [False, True])
-def test_detached_native_wait_returns_exit_code_without_worker(tmp_path, monkeypatch, use_pidfd):
-    import asyncio
+@pytest.mark.parametrize("use_pidfd, cancel", [(False, False), (True, False), (False, True), (True, True)])
+def test_detached_native_wait_returns_exit_code_without_worker(tmp_path, monkeypatch, use_pidfd, cancel):
     from kkrunner.backends.implementations.direct.process import wait_detached_process
 
     if use_pidfd:
@@ -221,7 +198,8 @@ def test_detached_native_wait_returns_exit_code_without_worker(tmp_path, monkeyp
         monkeypatch.delattr(os, "pidfd_open", raising=False)
 
     async def exercise():
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(.2); raise SystemExit(7)"])
+        child = subprocess.Popen([sys.executable, "-c",
+            "import time; time.sleep(10)" if cancel else "import time; time.sleep(.2); raise SystemExit(7)"])
         try:
             if use_pidfd:
                 loop = asyncio.get_running_loop()
@@ -233,7 +211,15 @@ def test_detached_native_wait_returns_exit_code_without_worker(tmp_path, monkeyp
                     return original(fd, *args)
 
                 monkeypatch.setattr(loop, "add_reader", add_reader)
-            assert await asyncio.wait_for(wait_detached_process(child), 5) == 7
+            waiter = asyncio.create_task(wait_detached_process(child))
+            if cancel:
+                await asyncio.sleep(0)
+                waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+                assert child.poll() is None
+            else:
+                assert await asyncio.wait_for(waiter, 5) == 7
             if use_pidfd:
                 assert len(readers) == 1
                 with pytest.raises(OSError):
@@ -246,31 +232,10 @@ def test_detached_native_wait_returns_exit_code_without_worker(tmp_path, monkeyp
     asyncio.run(exercise())
 
 
-def test_detached_native_wait_cancellation_releases_only_observation():
-    import asyncio
-    from kkrunner.backends.implementations.direct.process import wait_detached_process
-
-    async def exercise():
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
-        try:
-            waiter = asyncio.create_task(wait_detached_process(child))
-            await asyncio.sleep(0)
-            waiter.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await waiter
-            assert child.poll() is None
-        finally:
-            child.kill()
-            child.wait()
-
-    asyncio.run(exercise())
-
-
 @pytest.mark.parametrize("operation, role", [
     ("run", "stdin"), ("submit", "stdin"), ("run", "output_file"), ("submit", "error_file"),
 ])
 def test_detached_direct_rejects_descriptorless_stream_before_cleanup(tmp_path, operation, role):
-    import io
     from kkrunner.backends.contracts import SubmissionNotStarted
 
     stale = tmp_path / "stale"
@@ -291,31 +256,19 @@ def test_detached_direct_rejects_descriptorless_stream_before_cleanup(tmp_path, 
     assert stale.read_text() == "previous result"
 
 
-def test_attached_direct_preserves_descriptorless_stdin(tmp_path):
-    import io
-
-    data = b"x" * (256 * 1024)
-    spec = ExecutionSpec.from_declarations(
-        (sys.executable, "-c", "import sys; print(len(sys.stdin.buffer.read()))"),directory=tmp_path, stdin=io.BytesIO(data), output_file="out", error_file="err")
-    run = configured_run(execution_configuration(DirectBackend), spec, detached=False)
-    assert run.run().return_code == 0
-    assert (tmp_path / "out").read_text().strip() == str(len(data))
-
-
-@pytest.mark.parametrize("operation", ["run", "submit"])
-def test_detached_direct_accepts_named_open_files(tmp_path, operation):
-    import asyncio
-
+@pytest.mark.parametrize("operation, detached", [("run", True), ("submit", True), ("run", False)])
+def test_direct_accepts_owned_input_streams(tmp_path, operation, detached):
     if operation == "submit" and not sys.platform.startswith("linux"):
         pytest.skip("This test requires a verifiable Linux process identity")
+    data = b"input bytes" if detached else b"x" * (256 * 1024)
     source = tmp_path / "input"
-    source.write_bytes(b"input bytes")
+    source.write_bytes(data)
     stdout, stderr = tmp_path / "out", tmp_path / "err"
-    with source.open("rb") as stdin, stdout.open("wb") as out, stderr.open("wb") as err:
+    with (source.open("rb") if detached else io.BytesIO(data)) as stdin, stdout.open("wb") as out, stderr.open("wb") as err:
         spec = ExecutionSpec.from_declarations(
             (sys.executable, "-c",
              "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); print('error', file=sys.stderr)"),directory=tmp_path, stdin=stdin, output_file=out, error_file=err)
-        run = configured_run(execution_configuration(DirectBackend), spec, detached=True)
+        run = configured_run(execution_configuration(DirectBackend), spec, detached=detached)
         if operation == "submit":
             run.submit()
             assert out.closed and err.closed
@@ -323,15 +276,14 @@ def test_detached_direct_accepts_named_open_files(tmp_path, operation):
         else:
             assert run.run().return_code == 0
         assert run.state == RunState.FINISHED
-        assert out.closed and err.closed
-    assert stdout.read_bytes() == b"input bytes"
+        if detached:
+            assert out.closed and err.closed
+    assert stdout.read_bytes() == data
     assert stderr.read_bytes() == b"error\n"
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux process identity")
 def test_detached_direct_accepts_identity_of_already_exited_child(tmp_path, monkeypatch):
-    import asyncio
-
     original = subprocess.Popen
     children = []
 
@@ -364,7 +316,6 @@ def test_detached_direct_accepts_identity_of_already_exited_child(tmp_path, monk
 def test_detached_direct_cancel_during_acceptance_preserves_native_outcome(tmp_path, operation):
     if operation == "submit" and sys.platform not in ("linux", "darwin"):
         pytest.skip("Explicit wait requires a verifiable process identity")
-    import asyncio
 
     async def scenario():
         run = configured_run(execution_configuration(DirectBackend), 

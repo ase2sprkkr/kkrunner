@@ -5,6 +5,7 @@ and file transfers are covered by their own suites; none of those mechanisms
 requires a legacy PSI/J executor wrapper.
 """
 
+from tests._helpers import async_test
 from tests._helpers import capture_stream
 
 import asyncio
@@ -217,87 +218,62 @@ def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatch, tmp
     assert err.getvalue() == b"" and attachments == [identity]
 
 
-def test_psij_subscription_changes_keep_native_attachment(monkeypatch, tmp_path):
+@async_test
+async def test_psij_subscription_changes_keep_native_attachment(monkeypatch, tmp_path):
     from kkrunner.support.growing_file_tail import follow_growing_files
 
-    async def exercise():
-        native = NativeJob()
-        native.update("ACTIVE")
-        attachments, attempts = [], []
-        attached, stopped, received = (asyncio.Event() for _ in range(3))
-        path = tmp_path / "stdout"
-        path.write_bytes(b"first\n")
-        control = asyncio.StreamReader()
-
-        def attach(identity):
-            attachments.append(identity)
-            attached.set()
-            return native
-
-        async def tail(*args, **kwargs):
-            attempts.append(True)
-            try:
-                return await follow_growing_files(*args, **kwargs)
-            finally:
-                stopped.set()
-
-        class Sink(io.BytesIO):
-            def write(self, data):
-                count = super().write(data)
-                received.set()
-                return count
-
-        monkeypatch.setattr(operations, "_attach_job", attach)
-        monkeypatch.setattr("kkrunner.support.growing_file_tail.follow_growing_files", tail)
-        out = Sink()
-        task = asyncio.create_task(capture_stream(PsijBackend.follow,
-            handle(executor_name="pbs"), out, io.BytesIO(), stdout_path=str(path),
-            output=False, control=control,
-        ))
-        try:
-            await asyncio.wait_for(attached.wait(), 2)
-            assert out.getvalue() == b""
-            control.feed_data(b"follow\n")
-            await asyncio.wait_for(received.wait(), 2)
-            control.feed_data(b"unfollow\n")
-            await asyncio.wait_for(stopped.wait(), 2)
-            path.write_bytes(b"first\nsecond\n")
-            native.update("COMPLETED", 0)
-            facts = await asyncio.wait_for(task, 2)
-            assert facts["state"] == "finished" and facts["return_code"] == 0
-            assert facts["output_drained"] is False
-            assert out.getvalue() == b"first\n"
-            assert len(attachments) == 1
-            assert len(attempts) == 1
-        finally:
-            if not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(exercise())
-
-
-def test_psij_follow_interprets_native_terminal_callback_without_worker_thread(monkeypatch):
-    from kkrunner.backends.implementations.slurm import scheduler
-
     native = NativeJob()
-    native.update("COMPLETED", 7, "native message")
-    attached = []
+    native.update("ACTIVE")
+    attachments, attempts = [], []
+    attached, stopped, received = (asyncio.Event() for _ in range(3))
+    path = tmp_path / "stdout"
+    path.write_bytes(b"first\n")
+    control = asyncio.StreamReader()
 
     def attach(identity):
-        attached.append(decode_psij_handle(identity))
+        attachments.append(identity)
+        attached.set()
         return native
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("Native terminal status needs neither a worker thread nor Slurm queries")
+    async def tail(*args, **kwargs):
+        attempts.append(True)
+        try:
+            return await follow_growing_files(*args, **kwargs)
+        finally:
+            stopped.set()
+
+    class Sink(io.BytesIO):
+        def write(self, data):
+            count = super().write(data)
+            received.set()
+            return count
 
     monkeypatch.setattr(operations, "_attach_job", attach)
-    monkeypatch.setattr(operations.asyncio, "to_thread", unexpected)
-    monkeypatch.setattr(scheduler, "_scheduler_output", unexpected)
-    facts = asyncio.run(capture_stream(PsijBackend.follow,
-        handle(executor_name="slurm", url="remote"), io.BytesIO(), io.BytesIO(), output=False))
-    assert attached == [{"native_id": "123", "executor_name": "slurm", "url": "remote"}]
-    assert facts == status_reply(RunState.FAILED, 7, error="native message", failure_phase=FailurePhase.EXECUTION)
+    monkeypatch.setattr("kkrunner.support.growing_file_tail.follow_growing_files", tail)
+    out = Sink()
+    task = asyncio.create_task(capture_stream(PsijBackend.follow,
+        handle(executor_name="pbs"), out, io.BytesIO(), stdout_path=str(path),
+        output=False, control=control,
+    ))
+    try:
+        await asyncio.wait_for(attached.wait(), 2)
+        assert out.getvalue() == b""
+        control.feed_data(b"follow\n")
+        await asyncio.wait_for(received.wait(), 2)
+        control.feed_data(b"unfollow\n")
+        await asyncio.wait_for(stopped.wait(), 2)
+        path.write_bytes(b"first\nsecond\n")
+        native.update("COMPLETED", 0)
+        facts = await asyncio.wait_for(task, 2)
+        assert facts["state"] == "finished" and facts["return_code"] == 0
+        assert facts["output_drained"] is False
+        assert out.getvalue() == b"first\n"
+        assert len(attachments) == 1
+        assert len(attempts) == 1
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("mpi, parallel, count, launcher, use_stdin, expected_parallel", [
@@ -354,46 +330,48 @@ def test_schedulers_agree_on_payload_resources_and_stdin(
             assert f"--ntasks={count}" in args
 
 
-def test_psij_first_terminal_callback_wins_across_threads(monkeypatch):
+@pytest.mark.parametrize("scenario", ["terminal", "invalid_initial", "invalid_callback"])
+@async_test
+async def test_psij_first_terminal_callback_wins_across_threads(monkeypatch, scenario):
+    registered = asyncio.Event()
 
-    async def exercise():
-        registered = asyncio.Event()
+    class Job(NativeJob):
+        def set_job_status_callback(self, callback):
+            super().set_job_status_callback(callback)
+            registered.set()
 
-        class Job(NativeJob):
-            def set_job_status_callback(self, callback):
-                super().set_job_status_callback(callback)
-                registered.set()
-
-        native = Job()
+    native = Job()
+    if scenario == "invalid_initial":
+        native.update("COMPLETED", "7")
+    else:
         native.update("ACTIVE")
-        monkeypatch.setattr(operations, "_attach_job", lambda _: native)
-        task = asyncio.create_task(capture_stream(PsijBackend.follow,
-            handle(), io.BytesIO(), io.BytesIO(), output=False,
-        ))
-        try:
-            await asyncio.wait_for(registered.wait(), 2)
-            callback = native.callback
+    monkeypatch.setattr(operations, "_attach_job", lambda _: native)
+    task = asyncio.create_task(capture_stream(PsijBackend.follow,
+        handle(), io.BytesIO(), io.BytesIO(), output=False))
+    try:
+        await asyncio.wait_for(registered.wait(), 2)
+        callback = native.callback
 
-            def deliver():
-                callback(native, NativeStatus("ACTIVE"))
-                callback(native, NativeStatus("COMPLETED", 7, "first"))
+        def deliver():
+            callback(native, NativeStatus("ACTIVE"))
+            callback(native, NativeStatus("COMPLETED", 7 if scenario == "terminal" else "7", "first"))
+            if scenario == "terminal":
                 callback(native, NativeStatus("CANCELED", 1, "second"))
 
+        if scenario != "invalid_initial":
             await asyncio.to_thread(deliver)
-            assert await asyncio.wait_for(task, 2) == {
-                "state": "failed", "return_code": 7,
-                "failure_phase": "execution", "error": "first",
-            }
-            assert native.callback is not callback
-            # A callback already captured by the native thread may arrive
-            # even after deregistration; it must not replace the outcome.
-            await asyncio.to_thread(callback, native, NativeStatus("COMPLETED", 0))
-            await asyncio.sleep(0)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(exercise())
+        if scenario == "terminal":
+            assert await asyncio.wait_for(task, 2) == status_reply(
+                RunState.FAILED, 7, failure_phase=FailurePhase.EXECUTION, error="first")
+        else:
+            with pytest.raises(TypeError, match="return_code must be an integer"):
+                await asyncio.wait_for(task, 2)
+        assert native.callback is not callback
+        await asyncio.to_thread(callback, native, NativeStatus("COMPLETED", "8"))
+        await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("operation, executor_name, initial, code, expected", [
@@ -420,7 +398,15 @@ def test_psij_operations_share_validated_native_attachment(monkeypatch, operatio
 
     def invoke(identity):
         if operation == "follow":
-            return asyncio.run(capture_stream(PsijBackend.follow, identity, io.BytesIO(), io.BytesIO(), output=False))
+            from kkrunner.backends.implementations.slurm import scheduler
+
+            def unexpected(*args, **kwargs):
+                pytest.fail("Terminal PSI/J status needs neither threads nor Slurm queries")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(operations.asyncio, "to_thread", unexpected)
+                patch.setattr(scheduler, "_scheduler_output", unexpected)
+                return asyncio.run(capture_stream(PsijBackend.follow, identity, io.BytesIO(), io.BytesIO(), output=False))
         if operation == "status":
             return PsijBackend.status([identity])[0]
         return PsijBackend.cancel(identity)
@@ -435,43 +421,6 @@ def test_psij_operations_share_validated_native_attachment(monkeypatch, operatio
     assert facts["state"] == expected
     if operation != "cancel":
         assert facts["return_code"] == code and facts["error"] == "native message"
-
-
-@pytest.mark.parametrize("initial", [False, True])
-def test_psij_invalid_native_observation_reaches_waiting_client(monkeypatch, initial):
-    async def exercise():
-        registered = asyncio.Event()
-
-        class Job(NativeJob):
-            def set_job_status_callback(self, callback):
-                super().set_job_status_callback(callback)
-                registered.set()
-
-        native = Job()
-        if initial:
-            native.update("COMPLETED", "7")
-        else:
-            native.update("ACTIVE")
-        monkeypatch.setattr(operations, "_attach_job", lambda identity: native)
-        task = asyncio.create_task(capture_stream(PsijBackend.follow,
-            handle(), io.BytesIO(), io.BytesIO(), output=False,
-        ))
-        try:
-            await asyncio.wait_for(registered.wait(), 2)
-            callback = native.callback
-            if not initial:
-                await asyncio.to_thread(callback, native, NativeStatus("COMPLETED", "7"))
-            with pytest.raises(TypeError, match="return_code must be an integer"):
-                await asyncio.wait_for(task, 2)
-            assert native.callback is not callback
-            # A late callback must not re-decode or replace the failed observation.
-            await asyncio.to_thread(callback, native, NativeStatus("COMPLETED", "8"))
-            await asyncio.sleep(0)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("initial, code, message, expected, diagnostic", [
