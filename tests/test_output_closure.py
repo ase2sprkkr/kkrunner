@@ -30,80 +30,32 @@ class _TrackedOutput:
         pass
 
 
-@pytest.mark.parametrize("symlink, denied", [(False, False), (True, False), (False, True)])
-def test_output_replacement_never_truncates_previous_reader(tmp_path, monkeypatch, symlink, denied):
-    import os
-    from kkrunner.files.streams import open_new_output
-
-    original = tmp_path / "out"
-    original.write_bytes(b"old")
-    path = original
-    if symlink:
-        path = tmp_path / "alias"
-        path.symlink_to(original)
-    with path.open("rb") as previous:
-        if denied:
-            def fail(*args):
-                raise PermissionError("cannot publish new output")
-            monkeypatch.setattr(os, "replace", fail)
-            with pytest.raises(PermissionError, match="cannot publish new output"):
-                open_new_output(path)
-            assert list(tmp_path.iterdir()) == [path]
-        else:
-            with open_new_output(path, "w+b", buffering=0) as current:
-                current.write(b"new")
-                current.seek(0)
-                assert current.read() == b"new"
-        assert previous.read() == b"old"
-    assert path.is_symlink() is symlink
-    assert original.read_bytes() == path.read_bytes() == (b"old" if denied else b"new")
-
-
-@pytest.mark.parametrize("remote", [False, True])
-def test_submission_releases_session_before_attempting_close(tmp_path, monkeypatch, remote):
-    from kkrunner.targets import SshTarget
-    from kkrunner import RunManager, MemoryRunStore
-    from kkrunner.files import FileMapping
-
-    output = _TrackedOutput(str(tmp_path / "out"), error=OSError("close failed"))
-    manager = RunManager(MemoryRunStore())
-    client = execution_configuration(SupervisedBackend, target=SshTarget("cluster") if remote else None)
-    run = configured_run(client, ExecutionSpec.from_declarations(("true",), directory=tmp_path,
-        output_file=output, mapping=FileMapping(local_root=tmp_path, remote_root="/remote")),
-        detached=True, tracked=manager)
-    if remote:
-        monkeypatch.setattr(file_session_module, "prepare_submission",
-            lambda record, **kwargs: ({"directory": record.execution.directory.target}, record.files))
-    monkeypatch.setattr(run, "_submit_native",
-        lambda *args, **kwargs: ("native-1", ExecutionStatus(RunState.RUNNING), None))
-    with pytest.raises(OSError, match="close failed"):
-        run.submit()
-    assert output.close_calls == 1
-    assert run.backend_id == (None if remote else "native-1")
-    assert run.file_state == (RunFileState.FAILED if remote else RunFileState.WAITING)
-    assert manager.store.get(run.id) == run.record
-
-
 @pytest.mark.parametrize("backend, mode, other", [
     (DirectBackend, "unused", "merged"),
     (SupervisedBackend, "unused", "handle"),
-    (DirectBackend, "success", "handle"),
-    (SupervisedBackend, "success", "merged"),
     (DirectBackend, "staging_error", "merged"),
     (SupervisedBackend, "close_error", "handle"),
     (SupervisedBackend, "close_error", "path"),
+    (SupervisedBackend, "submit_error", "absent"),
+    (SupervisedBackend, "remote_submit_error", "absent"),
 ])
 def test_run_releases_acquired_output_handles_once_even_on_failure(tmp_path, backend, mode, other, monkeypatch):
     from pathlib import Path
-    from kkrunner import RunManager, RunStore
+    from kkrunner import RunManager, RunStore, MemoryRunStore
+    from kkrunner.targets import SshTarget
+    from kkrunner.files import FileMapping
 
-    error = OSError("cannot close output") if mode == "close_error" else None
+    submit_only = mode.endswith("submit_error")
+    remote = mode == "remote_submit_error"
+    error = OSError("cannot close output") if mode == "close_error" or submit_only else None
     stdout = _TrackedOutput(str(tmp_path / "stdout.out"), error=error)
     separate = _TrackedOutput(str(tmp_path / "stderr.err"))
     stderr = {"merged": stdout, "handle": separate, "path": separate.name, "absent": None}[other]
-    spec = ExecutionSpec.from_declarations(("true",), directory=tmp_path, output_file=stdout, error_file=stderr)
-    manager = RunManager(RunStore(tmp_path / "history")) if mode == "close_error" else False
-    run = configured_run(execution_configuration(backend), spec, tracked=manager)
+    spec = ExecutionSpec.from_declarations(("true",), directory=tmp_path, output_file=stdout, error_file=stderr,
+        mapping=FileMapping(tmp_path, "/remote") if remote else None)
+    manager = RunManager(RunStore(tmp_path / "history")) if mode == "close_error" else RunManager(MemoryRunStore()) if submit_only else False
+    run = configured_run(execution_configuration(backend, target=SshTarget("cluster") if remote else None), spec,
+                         tracked=manager, detached=True if submit_only else None)
     assert stdout.close_calls == separate.close_calls == 0
 
     def submit(*args, **kwargs):
@@ -117,7 +69,16 @@ def test_run_releases_acquired_output_handles_once_even_on_failure(tmp_path, bac
 
     monkeypatch.setattr(run, "_submit_native", submit)
     monkeypatch.setattr("kkrunner.client.backend_execution.follow_native", observe)
-    if mode == "staging_error":
+    if submit_only:
+        if remote:
+            monkeypatch.setattr(file_session_module, "prepare_submission",
+                lambda record, **kwargs: ({"directory": record.execution.directory.target}, record.files))
+        with pytest.raises(OSError, match="cannot close output"):
+            run.submit()
+        assert run.backend_id == (None if remote else "job-1")
+        assert run.file_state == (RunFileState.FAILED if remote else RunFileState.WAITING)
+        assert manager.store.get(run.id) == run.record
+    elif mode == "staging_error":
         def fail(spec):
             raise OSError("flush failed")
         monkeypatch.setattr(file_session_module, "_flush_declared_handles", fail)
@@ -134,8 +95,6 @@ def test_run_releases_acquired_output_handles_once_even_on_failure(tmp_path, bac
         assert run.file_state is RunFileState.FAILED
         assert run.record.file_failure_phase is FailurePhase.DISCOVERY
         assert manager.store.get(run.id) == run.record
-    elif mode == "success":
-        run.run()
     run.close()
     run.close()
     assert stdout.close_calls == int(mode != "unused")

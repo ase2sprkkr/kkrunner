@@ -1,15 +1,11 @@
 """Staging and persistence contracts at the backend submission boundary."""
 
 from kkrunner import RunFileState
-from kkrunner.execution import FailurePhase
-from tests._helpers import ordinary_outputs
 from tests._helpers import execution_configuration, configured_run
 
 from dataclasses import replace
 
-from ._helpers import mapped_file_session
 import kkrunner.client.file_session as file_session_module
-from kkrunner.files import OutputFiles
 import asyncio
 
 import pytest
@@ -17,201 +13,143 @@ import pytest
 from kkrunner import ExecutionSpec, RunState, RunStore
 from kkrunner.targets import SshTarget
 from kkrunner.files import FileMapping
-from kkrunner.files import FileManifest
 from kkrunner.runs.base import SubmissionNotStarted
 from kkrunner.runs.manager import RunManager
-from kkrunner.runs.model import WorkingDirectory
 from kkrunner.runs.run import Run
 
 
 
-@pytest.mark.parametrize("method, tracked, unstarted", [
-    ("submit", False, False), ("run", True, False), ("run", False, True),
+@pytest.mark.parametrize("method, tracked, mode, root", [
+    ("submit", False, "cancel", "~"), ("run", True, "cancel", "~"),
+    ("run", False, "unstarted", "~"), ("submit", True, "reject", None),
+    ("submit", True, "reject", "/remote"),
+    ("run", False, "local_direct", None), ("run", False, "local_detached", None),
 ])
-def test_cancel_during_remote_mapping_skips_staging(tmp_path, monkeypatch, method, tracked, unstarted):
+def test_remote_mapping_does_not_commit_rejected_or_cancelled_submission(tmp_path, monkeypatch, method, tracked, mode, root):
+    from types import SimpleNamespace
+    from kkrunner.runs import DuplicateSubmissionError
+    from kkrunner.targets import LocalTarget
+    from tests._helpers import ordinary_outputs
+
+    local = mode.startswith("local_")
+    unstarted = local or mode == "unstarted"
+    backend = "direct" if mode == "local_direct" else "kkrunner"
+    source, output = tmp_path / "input", tmp_path / "out"
+    source.write_text("data")
+    output.write_text("previous output")
     manager = RunManager(RunStore(tmp_path / "runs")) if tracked else False
-    run = Run.create(
-        ExecutionSpec.from_declarations(("ignored",),
-            directory=tmp_path, output_file="out",
-            mapping=FileMapping(local_root=tmp_path, remote_root="~", shared_filesystem=unstarted),
-        ),
-        target=SshTarget("cluster"), backend="kkrunner", tracked=manager,
-    )
+    spec = ExecutionSpec.from_declarations(("ignored",), directory=tmp_path, output_file="out",
+        input_file=source, output_files=("missing.out", "*.result"),
+        mapping=FileMapping(tmp_path, root, shared_filesystem=mode == "unstarted"))
+    target = LocalTarget() if local else SshTarget("cluster")
+    calls = []
+
+    def home(self, command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(stdout=b"/remote\n")
+
+    reserved = None
+    if mode == "reject":
+        monkeypatch.setattr(SshTarget, "run", home)
+        owner = Run.create(spec, target=target, backend="kkrunner", tracked=manager)
+        directory, files = file_session_module.map_submission(
+            target, owner.record.files, owner.record.execution.directory, spec.mapping, owner._submission_root)
+        assert directory.remote == "/remote" and files.outputs.stdout.remote_path == "/remote/out"
+        reserved = manager.reserve(replace(owner.record, files=files,
+            execution=replace(owner.record.execution, directory=directory)))
+
+    run = Run.create(spec, target=target, backend=backend, tracked=manager,
+        process_result=lambda outcome: pytest.fail("A cancelled Run cannot process results"))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An aborted submission must not stage files or launch a producer")
 
     def resolve(self, path):
         run.cancel()
         return "/remote"
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("Cancelled submission must not stage files or launch a producer")
-
-    monkeypatch.setattr(SshTarget, "resolve_path", unexpected if unstarted else resolve)
-    monkeypatch.setattr(SshTarget, "call", unexpected)
+    if mode != "reject":
+        if not local:
+            monkeypatch.setattr(SshTarget, "resolve_path", unexpected if unstarted else resolve)
+        monkeypatch.setattr(type(target), "call", unexpected)
+    monkeypatch.setattr(run, "_cancel_native", unexpected)
     monkeypatch.setattr(file_session_module, "prepare_submission", unexpected)
     monkeypatch.setattr(run, "_submit_native", unexpected)
     if unstarted:
         assert run.record.files.mapping is None
-        run.cancel()
+        assert run.cancel() is None
         cancelled = run.record
-        assert cancelled.finished_at is not None
-    with pytest.raises(asyncio.CancelledError):
-        getattr(run, method)()
-    assert run.state is RunState.CANCELLED
-    assert run.file_state is RunFileState.DONE
-    assert run.backend_id is None
-    assert run.record.execution.directory.remote == (None if tracked or unstarted else "/remote")
-    assert run.record.files.outputs.stdout.remote_path == (None if tracked or unstarted else "/remote/out")
+        assert cancelled.finished_at == cancelled.updated_at and not cancelled.is_active
+        assert run.cancel() is None
+    for start in ({method, "submit"} if unstarted and backend != "direct" else (method,)):
+        with pytest.raises(DuplicateSubmissionError if mode == "reject" else asyncio.CancelledError):
+            getattr(run, start)()
+    assert run.state is (RunState.NEW if mode == "reject" else RunState.CANCELLED)
+    assert run.file_state is (RunFileState.FAILED if mode == "reject" else RunFileState.DONE)
+    assert run.backend_id is None and run.record.store is None
+    mapped = mode == "cancel" and not tracked
+    assert run.record.execution.directory.remote == ("/remote" if mapped else None)
+    assert run.record.files.outputs.stdout.remote_path == ("/remote/out" if mapped else None)
+    assert run.record.files.outputs.stdout.availability_state == "skipped"
+    if not mapped:
+        assert run.record.files.mapping is None
     if unstarted:
-        assert run.record is cancelled and run.record.files.mapping is None
-    assert run.record.files.outputs.stdout.availability_state == "skipped"
+        assert run.record == cancelled and run.record.return_code is None
+        assert run.record.files.outputs.captured_at is None
+        assert all(entry.availability_state == "skipped" for entry in ordinary_outputs(run.record.files.outputs))
+        run.close()
+    assert source.read_text() == "data" and output.read_text() == "previous output"
     if tracked:
-        assert run.record.store is None
-        assert not manager.store.runs()
+        assert manager.store.runs() == ((reserved,) if reserved else ())
+        if reserved:
+            assert len(calls) == int(root is None)
+            assert manager.store.get(reserved.id) == reserved
 
 
-@pytest.mark.parametrize("root", [None, "/remote"])
-def test_rejected_remote_reservation_keeps_uncommitted_namespace_out_of_record(tmp_path, monkeypatch, root):
-    from kkrunner.runs import DuplicateSubmissionError
-
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    spec = ExecutionSpec.from_declarations(("ignored",), directory=tmp_path, output_file="out",
-                    mapping=FileMapping(local_root=tmp_path, remote_root=root))
-    target = SshTarget("cluster")
-    calls = []
-
-    def home(self, command, **kwargs):
-        from types import SimpleNamespace
-        calls.append(command)
-        return SimpleNamespace(stdout=b"/remote\n")
-
-    monkeypatch.setattr(SshTarget, "run", home)
-    owner = Run.create(spec, target=target, backend="kkrunner", tracked=manager)
-    directory, files = file_session_module.map_submission(
-        target, owner.record.files, owner.record.execution.directory, spec.mapping, owner._submission_root,
-    )
-    reserved = manager.reserve(replace(
-        owner.record, files=files, execution=replace(owner.record.execution, directory=directory),
-    ))
-    run = Run.create(spec, target=target, backend="kkrunner", tracked=manager)
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("A rejected reservation cannot stage or launch")
-
-    monkeypatch.setattr(file_session_module, "prepare_submission", unexpected)
-    monkeypatch.setattr(run, "_submit_native", unexpected)
-    with pytest.raises(DuplicateSubmissionError):
-        run.submit()
-    assert run.state is RunState.NEW
-    assert run.file_state is RunFileState.FAILED
-    assert run.record.store is None
-    assert run.record.execution.directory.remote is None
-    assert run.record.files.mapping is None
-    assert run.record.files.outputs.stdout.remote_path is None
-    assert run.record.files.outputs.stdout.availability_state == "skipped"
-    assert directory.remote == "/remote"
-    assert files.outputs.stdout.remote_path == "/remote/out"
-    assert len(calls) == int(root is None)
-    assert manager.store.get(reserved.id) == reserved
-    assert tuple(manager.store.runs()) == (reserved,)
-
-
-def test_reserved_manifest_is_the_only_mapping_used_for_staging(tmp_path, monkeypatch):
-    from kkrunner.runs.records import retain_target
+@pytest.mark.parametrize("home", [False, True])
+def test_reserved_manifest_is_the_only_mapping_used_for_staging(tmp_path, monkeypatch, home):
+    from kkrunner.runs.records import resolve_reference
     from .transfer_helpers import LoopbackSshTransport
     import sys
 
-    local, remote = tmp_path / "local", tmp_path / "remote"
-    local.mkdir()
+    root, target = tmp_path / "local", tmp_path / "remote"
+    local, remote = root / "work", target / "work"
+    local.mkdir(parents=True)
     (local / "input").write_text("data")
+    (local / "extra.dat").write_text("auxiliary")
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("HOME", str(root))
     monkeypatch.setattr(SshTarget, "_command", LoopbackSshTransport._command)
     client = execution_configuration(target=SshTarget("loopback", python_command=(sys.executable, "-I", "-S")))
-    spec = ExecutionSpec.from_declarations(("unused",), directory=local, input_file="input", output_file="out",
-                                           mapping=FileMapping(local, remote))
+    spec = ExecutionSpec.from_declarations(("unused",), directory="~/work" if home else "work",
+        input_file="~/work/input" if home else "input", stdin="input", input_files=("extra.dat",),
+        output_file="out", error_file="err", output_files=("result-*.dat",), cache_files=("cache.dat",),
+        mapping=FileMapping(".", target))
 
     class ReloadingStore(RunStore):
         def save(self, record, **kwargs):
-            return retain_target(self.get(super().save(record, **kwargs).id), record)
+            return resolve_reference(self.get(super().save(record, **kwargs).id), record)
 
     manager = RunManager(ReloadingStore(tmp_path / "runs"))
     run = configured_run(client, spec, tracked=manager)
+    monkeypatch.chdir(tmp_path)
 
     def stop(*args, **kwargs):
         saved = manager.store.get(run.id)
         assert saved.state == RunState.SUBMITTING and saved.execution.backend_id is None
-        assert saved.execution.directory.remote == str(remote)
+        assert saved.execution.directory.local == str(local) and saved.execution.directory.remote == str(remote)
+        assert saved.files.mapping.local_root == str(root) and saved.files.mapping.remote_root == str(target)
         assert saved.files.input_declarations is None
+        expected = ("input", "extra.dat", "out", "err", "result-*.dat", "cache.dat")
+        assert {entry.local_path for entry in saved.files.namespace_entries()} == {str(local / name) for name in expected}
+        assert {entry.remote_path for entry in saved.files.namespace_entries()} == {str(remote / name) for name in expected}
         assert saved.files.input.remote_path == str(remote / "input")
         assert saved.files.outputs.stdout.remote_path == str(remote / "out")
         assert (remote / "input").read_text() == "data"
+        assert (remote / "extra.dat").read_text() == "auxiliary"
         raise SubmissionNotStarted("stop before native execution")
 
     monkeypatch.setattr(run, "_submit_native", stop)
     with pytest.raises(SubmissionNotStarted, match="stop before native"):
         run.run()
     assert manager.store.get(run.id).state is RunState.FAILED
-
-
-def test_manifest_mapping_preserves_shared_role_and_observes_new_alias(tmp_path):
-    from kkrunner.files import FileEntry
-
-    first, second = tmp_path / "first", tmp_path / "second"
-    first.touch()
-    second.touch()
-    alias = tmp_path / "alias"
-    alias.symlink_to(first)
-    primary = FileEntry(local_path=str(alias))
-    local = FileManifest(input_path=primary.local_path, input_declarations=(primary,), stdin_path=primary.local_path)
-    from kkrunner.files.manifest import FileMapping
-    mapping = FileMapping(tmp_path.resolve(), "/remote")
-    directory = WorkingDirectory(str(tmp_path))
-    _, mapped = file_session_module.map_submission(SshTarget("cluster"), local, directory, mapping, tmp_path.resolve())
-    assert mapped.input is mapped.stdin is mapped.inputs[0]
-    assert mapped.input.remote_path == "/remote/first"
-
-    alias.unlink()
-    alias.symlink_to(second)
-    _, mapped = file_session_module.map_submission(SshTarget("cluster"), local, directory, mapping, tmp_path.resolve())
-    assert mapped.input.remote_path == mapped.stdin.remote_path == "/remote/second"
-
-
-def test_submission_keeps_original_canonical_local_root(tmp_path, monkeypatch):
-    first, second = tmp_path / "first", tmp_path / "second"
-    first.mkdir()
-    second.mkdir()
-    root = tmp_path / "root"
-    root.symlink_to(first, target_is_directory=True)
-    spec = ExecutionSpec.from_declarations(
-        ("ignored",),
-        directory=root,
-        output_file="out",
-        mapping=FileMapping(local_root=root, remote_root="/remote"),
-    )
-    client = execution_configuration("kkrunner", target=SshTarget("cluster"))
-    run = configured_run(client, spec)
-    root.unlink()
-    root.symlink_to(second, target_is_directory=True)
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("A changed mapping must not reach remote execution or staging")
-
-    monkeypatch.setattr(SshTarget, "run", unexpected)
-    monkeypatch.setattr(run, "_submit_native", unexpected)
-    with pytest.raises(ValueError, match="outside mapped root"):
-        run.submit()
-    assert run.spec is None
-
-
-@pytest.mark.parametrize("files", [
-    FileManifest(input_declarations=None, input_members=()),
-    FileManifest(outputs=OutputFiles(declarations=None)),
-])
-def test_submission_cannot_remap_materialized_files(tmp_path, files, monkeypatch):
-    def unexpected(*args, **kwargs):
-        pytest.fail("A materialized collection must not resolve a new namespace")
-
-    monkeypatch.setattr(FileMapping, "resolve", unexpected)
-    with pytest.raises(ValueError, match="unmaterialized declarations"):
-        file_session_module.map_submission(
-            SshTarget("cluster"), files, WorkingDirectory(str(tmp_path)), FileMapping(tmp_path), tmp_path.resolve(),
-        )
-

@@ -36,15 +36,15 @@ def _local_stat(path, *, regular_only=False):
     return FileFingerprint.from_stat(info) if not regular_only or stat.S_ISREG(info.st_mode) else None
 
 
-def _observe_file_pairs(target, pairs, local_info, *, digest_paths=()):
+def _observe_file_pairs(target, pairs, *, digest_paths=()):
     """Observe remote members once, using already observed local metadata.
 
     Request digests only for possible equality or independent identity consumption.
     """
     sources, digest = {}, {}
-    for local, remote in pairs:
+    for remote, info in pairs:
         sources[remote] = None
-        if (info := local_info.get(local)) is not None and stat.S_ISREG(info.mode):
+        if info is not None and stat.S_ISREG(info.mode):
             size = info.size
             digest[remote] = size if digest.get(remote, size) == size else None
     if not sources:
@@ -52,7 +52,7 @@ def _observe_file_pairs(target, pairs, local_info, *, digest_paths=()):
     for remote in digest_paths:
         if remote in sources:
             digest.setdefault(remote, None)
-    selection = (True if not local_info and len(digest) == len(sources)
+    selection = (True if len(digest) == len(sources) and all(size is None for size in digest.values())
                  else digest or False)
     return file_transport.query_target_files(target, list(sources), digest=selection)
 
@@ -101,34 +101,36 @@ def map_submission(target, files, directory, mapping, local_root):
 def _stage_regular_inputs(endpoint, manifest, plan, digests):
     """Stage resolved regular files and remove absent optional members from the plan."""
     policy = manifest.input_sync
-    uploads, candidates, local_info = [], [], {}
+    uploads, candidates = [], []
+    observe_local = cache(partial(_local_stat, regular_only=True))
     for target, entry in plan.items():
         if entry.kind != "file":
             continue
         if policy == FileSyncPolicy.ALWAYS:
-            if _local_stat(entry.local_path, regular_only=True) is not None:
-                uploads.append((entry.local_path, target))
+            if observe_local(entry.local_path) is not None:
+                uploads.append(target)
                 continue
             if not entry.optional:
                 raise FileNotFoundError(f"Local input file does not exist: {entry.local_path}")
-        if policy == FileSyncPolicy.CHANGED and entry.local_path not in local_info:
-            local_info[entry.local_path] = _local_stat(entry.local_path, regular_only=True)
-        candidates.append((entry.local_path, target))
+        candidates.append(target)
 
-    observed = _observe_file_pairs(endpoint, candidates, local_info, digest_paths=digests)
-    for source, target in candidates:
-        remote = observed[target]
-        local_exists, remote_exists, match = _compare_file_pair(source, remote, local_info.get(source))
+    compare = policy == FileSyncPolicy.CHANGED
+    observed = _observe_file_pairs(endpoint, ((path, observe_local(plan[path].local_path) if compare else None)
+                                              for path in candidates), digest_paths=digests)
+    for target in candidates:
+        entry, remote = plan[target], observed[target]
+        source = entry.local_path
+        local_exists, remote_exists, match = _compare_file_pair(source, remote, observe_local(source) if compare else None)
         if policy == FileSyncPolicy.MISSING and not remote_exists:
-            local_exists = _local_stat(source, regular_only=True) is not None
+            local_exists = observe_local(source) is not None
         if not local_exists and not remote_exists:
-            if not plan[target].optional:
+            if not entry.optional:
                 raise FileNotFoundError(f"Input file exists neither locally nor remotely: {source}")
             del plan[target]
             digests.pop(target, None)
             continue
         if policy.should_transfer(local_exists, remote_exists, same_content=match is not None):
-            uploads.append((source, target))
+            uploads.append(target)
         elif remote_exists and "digest" in remote:
             digests[target] = remote["digest"]
 
@@ -136,13 +138,12 @@ def _stage_regular_inputs(endpoint, manifest, plan, digests):
         # Resolve source aliases only at the transfer boundary.
         received = file_transport.put_files(
             endpoint,
-            ((os.path.realpath(source), target, target in digests) for source, target in uploads),
+            ((os.path.realpath(plan[target].local_path), target, target in digests) for target in uploads),
             source_directory=manifest.mapping.local_root,
             destination_directory=manifest.mapping.remote_root,
             overwrite=policy != FileSyncPolicy.MISSING,
         )
-        digests.update((target, digest) for target, digest in received.items()
-                       if digest is not None)
+        digests.update((target, digest) for target, digest in received.items() if digest is not None)
 
 
 def _stage_inputs(endpoint, manifest, plan, input_targets, *, sync, digest_inputs=True, observed=None):
@@ -179,29 +180,25 @@ def _stage_inputs(endpoint, manifest, plan, input_targets, *, sync, digest_input
 
         # Only NEVER leaves input identities to be observed after staging.
         # Other policies already obtained every requested digest.
-        observation_paths = [
-            target for target in input_targets if plan[target].kind == "file"
-        ] if verify else ()
-        digest = digests if verify else {}
+        observation_paths = [target for target in input_targets if plan[target].kind == "file"] if verify else ()
         if outputs.caches and manifest.output_sync != FileSyncPolicy.NEVER:
             requests = dict.fromkeys((entry.remote_path, entry.kind) for entry in outputs.caches)
-            cache_requests = tuple(requests)
-            requests.update(dict.fromkeys((path, "file") for path in observation_paths))
-            observations = observe_members(requests, target=endpoint, root=manifest.mapping.remote_root, digest=digest)
-            outputs = replace(outputs, cache_baselines=tuple(
-                (path, observations[path]["fingerprint"]) for path in dict.fromkeys(
-                    path for request in cache_requests for path, _ in requests[request])))
-            if verify:
-                for entry in outputs.caches:
-                    if entry.kind == "tree":
-                        for _ in select_members(plan, entry, requests[entry.remote_path, entry.kind],
-                                                required=False, remote=True, by_target=True,
-                                                map_other=manifest.mapping.map_remote, availability="pending"):
-                            pass
-        else:
+            requests.update(((path, "file"), None) for path in observation_paths)
+            observations = observe_members(requests, target=endpoint, root=manifest.mapping.remote_root,
+                                           digest=digests if verify else {})
+            baselines = {}
+            for entry in outputs.caches:
+                members = requests[entry.remote_path, entry.kind]
+                baselines.update((path, observations[path]["fingerprint"]) for path, _ in members)
+                if verify and entry.kind == "tree":
+                    for _ in select_members(plan, entry, members, required=False, remote=True, by_target=True,
+                                            map_other=manifest.mapping.map_remote, availability="pending"):
+                        pass
+            outputs = replace(outputs, cache_baselines=tuple(baselines.items()))
+        elif observation_paths:
             observations = file_transport.query_target_files(
-                endpoint, observation_paths, digest=True if len(digest) == len(observation_paths) else digest or False,
-            ) if observation_paths else {}
+                endpoint, observation_paths, digest=True if len(digests) == len(observation_paths) else digests or False,
+            )
         for path in observation_paths:
             item = observations.get(path)
             if item is not None and item["status"] == "ok" and stat.S_ISREG(item["fingerprint"].mode):
@@ -210,8 +207,8 @@ def _stage_inputs(endpoint, manifest, plan, input_targets, *, sync, digest_input
             else:
                 del plan[path]
         selected = (
-            (plan[target], FileVersion(fingerprint=None, digest=digests[target])
-             if digests.get(target) is not None else None)
+            (plan[target], FileVersion(fingerprint=None, digest=digest)
+             if (digest := digests.get(target)) is not None else None)
             for target in input_targets if target in plan
         )
 
@@ -279,9 +276,6 @@ def validate_collection(target, files):
 def _collect_result_group(target, mapping, directories, transfers, *, policy, output,
                           mark, baselines, digest_regular_files):
     """Apply one role's policy to its prepared destinations."""
-    directories = {entry.local_path: entry for entry in directories
-                   if entry.availability_state != "available" or not os.path.isdir(entry.local_path)}
-    mark(directories.values(), "pending")
     compare = output or policy == FileSyncPolicy.NEVER
     compare_local = compare and policy != FileSyncPolicy.ALWAYS
     cache_missing = not output and policy == FileSyncPolicy.MISSING
@@ -296,20 +290,18 @@ def _collect_result_group(target, mapping, directories, transfers, *, policy, ou
                 if policy != FileSyncPolicy.NEVER and (compare_local or cache_missing):
                     raise
         regular = info is not None and stat.S_ISREG(info.mode)
-        if published and regular:
-            state = "available"
-        elif policy == FileSyncPolicy.NEVER and info is None or cache_missing and regular:
-            state = "skipped"
-        else:
-            state = "pending"
-        mark(aliases, state)
-        if state != "pending":
+        if (published and regular or cache_missing and regular
+                or policy == FileSyncPolicy.NEVER and info is None):
+            mark(aliases, "available" if published and regular else "skipped")
             del transfers[destination]
-        elif compare_local:
-            local_info[destination] = info
+        else:
+            if any(entry.availability_state != "pending" for entry in aliases):
+                mark(aliases, "pending")
+            if compare_local and info is not None:
+                local_info[destination] = info
 
     observed = _observe_file_pairs(
-        target, ((path, remote) for path, (remote, _, _) in transfers.items()), local_info,
+        target, ((remote, local_info.get(path)) for path, (remote, _, _) in transfers.items()),
     )
     failure = None
     for destination, (remote, expected, aliases) in tuple(transfers.items()):
@@ -350,21 +342,20 @@ def _collect_result_group(target, mapping, directories, transfers, *, policy, ou
         create = synchronize
         if synchronize and not output:
             create = [path for path, entry in directories.items()
-                      if entry.remote_path not in baselines or not stat.S_ISDIR(baselines[entry.remote_path].mode)]
+                      if (baseline := baselines.get(entry.remote_path)) is None or not stat.S_ISDIR(baseline.mode)]
         existing = ensure_directories(directories, root=root, create=create)
+        for path, present in existing.items():
+            mark((directories[path],), "available" if present else "pending" if synchronize else "skipped")
 
     download_result_files(
-        target, transfers, source_directory=mapping.remote_root,
-        destination_directory=root, overwrite=policy != FileSyncPolicy.MISSING,
+        target, mapping, transfers, overwrite=policy != FileSyncPolicy.MISSING,
         mark=mark, digest=output and digest_regular_files,
     )
 
     # A selected child can create a previously absent directory implicitly.
-    missing = [path for path, present in existing.items() if not present]
-    if synchronize and missing:
-        existing.update(ensure_directories(missing, root=root, create=False))
-    for path, present in existing.items():
-        mark((directories[path],), "available" if present else "skipped")
+    if synchronize and (missing := [path for path, present in existing.items() if not present]):
+        for path, present in ensure_directories(missing, root=root, create=False).items():
+            mark((directories[path],), "available" if present else "skipped")
 
 
 def _collect_remote_results(target, manifest, *, policy, digest_regular_files=True):
@@ -393,8 +384,9 @@ def _collect_remote_results(target, manifest, *, policy, digest_regular_files=Tr
             names = {entry.local_path for entry in selected} | transfers.keys()
             if conflict := claimed & names:
                 raise ValueError(f"Conflicting result roles: {min(conflict)}")
-            claimed.update(names)
-            groups.append((role, tuple(entry for entry in selected if entry.kind == "directory"), transfers))
+            claimed = names
+            directories = {entry.local_path: entry for entry in selected if entry.kind == "directory"}
+            groups.append((role, directories, transfers))
 
         for role, directories, transfers in groups:
             _collect_result_group(

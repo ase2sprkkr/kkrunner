@@ -6,24 +6,19 @@ from ._helpers import input_version
 from tests._helpers import execution_configuration
 
 import kkrunner.client.file_session as file_session_module
-from kkrunner.files import OutputFiles
 from kkrunner.files.manifest import FileSyncPolicy
 from ._helpers import attached_file_fixture
-from ._helpers import mapped_file_session, discover_and_collect
+from ._helpers import mapped_file_session
 
-from dataclasses import asdict
 from pathlib import Path
 
 import pytest
 
 from ._helpers import save_snapshot
 
-from kkrunner import RunFileState
 from kkrunner import ExecutionSpec, RunState, FileSpec
 from kkrunner.targets import LocalTarget
 from kkrunner.files import FileMapping
-from kkrunner.files.manifest import FileManifest
-from kkrunner.execution import ExecutionStatus
 
 
 class SharedMount(LocalTarget):
@@ -46,14 +41,17 @@ class SharedMount(LocalTarget):
         pytest.fail("Shared files must not be transferred")
 
 
-def test_shared_filesystem_staging_and_finalization(tmp_path):
-    from ._helpers import discover_fixture, collect_fixture
+@pytest.mark.parametrize("policy", [FileSyncPolicy.ALWAYS, FileSyncPolicy.NEVER])
+def test_shared_filesystem_staging_and_finalization(tmp_path, monkeypatch, policy):
+    from kkrunner import RunManager, RunStore
+    from kkrunner.targets import SshTarget
+    from kkrunner.client.file_access import snapshot_file
+    from kkrunner.files import transport
 
     local = tmp_path / "local"
     local.mkdir()
     remote = tmp_path / "remote"
     remote.symlink_to(local, target_is_directory=True)
-    (local / "in").write_text("input")
     (local / "written").write_text("generated input")
     (local / "tree").mkdir()
     (local / "tree" / "data").write_text("data")
@@ -68,11 +66,13 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
         output_files=(local / "*.dat", FileSpec(local / "outdir", kind="directory")),
         cache_files=(local / "cache-*",),
         mapping=mapping,
-        input_sync="always",
-        output_sync="always",
+        input_sync=policy, output_sync=policy,
     )
-    assert spec.files.input_sync is spec.files.output_sync is FileSyncPolicy.ALWAYS
+    assert spec.files.input_sync is spec.files.output_sync is policy
     staging_directory, session = mapped_file_session(execution_configuration(target=SharedMount()), spec)
+    with pytest.raises(FileNotFoundError, match="Shared input file does not exist"):
+        file_session_module.prepare_submission(session.record, spec=spec)
+    (local / "in").write_text("input")
     request, staged_files = file_session_module.prepare_submission(session.record, spec=spec)
     session = attached_file_fixture(session.target, staged_files)
     assert request["directory"] == str(remote)
@@ -90,8 +90,25 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
     (remote / "cache-one").write_text("cache")
     (remote / "outdir").mkdir()
     (remote / "outdir" / "result").write_text("directory")
-    discover_fixture(session, ExecutionStatus(RunState.FINISHED, return_code=0))
-    files = collect_fixture(session)
+    manager = RunManager(RunStore(tmp_path / "runs"))
+    record = manager.store.save(RunRecord.new(store=manager.store, directory=local,
+        remote_directory=remote, target=SshTarget("cluster"), files=staged_files))
+    record = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted("shared-job"))
+
+    def call(target, operation, identity):
+        assert operation.method == "status" and identity == ["shared-job"]
+        return [{"state": "finished", "return_code": 0}]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("No separate file observation or transfer for shared files")
+
+    monkeypatch.setattr(SshTarget, "call", call)
+    monkeypatch.setattr(SshTarget, "call_stream", unexpected)
+    monkeypatch.setattr(transport, "get_files", unexpected)
+    monkeypatch.setattr(transport, "put_files", unexpected)
+    finished, = manager.refresh((record,))
+    assert finished.state == RunState.FINISHED
+    files = finished.files
     assert files.shared_filesystem
     assert files.outputs.first_failed_file is None
     assert {Path(_path).name for _path, version in files.outputs.versions_by_path().items()} == {
@@ -106,77 +123,6 @@ def test_shared_filesystem_staging_and_finalization(tmp_path):
                    if entry.local_path == str(local / name)]
         assert member.remote_path == str(remote / name)
 
-
-
-def test_shared_missing_required_input_is_not_a_transfer(tmp_path):
-    spec = ExecutionSpec.from_declarations(
-        ("true",),
-        directory=str(tmp_path),
-        input_file=tmp_path / "missing",
-        mapping=FileMapping(local_root=tmp_path, remote_root=tmp_path, shared_filesystem=True),
-    )
-    staging_directory, session = mapped_file_session(execution_configuration(target=SharedMount()), spec)
-    with pytest.raises(FileNotFoundError, match="Shared input file does not exist"):
-        file_session_module.prepare_submission(session.record, spec=spec)
-
-
-def test_shared_finished_status_uses_local_artifacts_and_snapshot(tmp_path, monkeypatch):
-    from kkrunner import RunManager, RunStore
-    from kkrunner.targets import SshTarget
-    from kkrunner.files.manifest import FileEntry, FileMapping
-    from kkrunner.runs import FailurePhase
-
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    client = execution_configuration(target=SshTarget("cluster"))
-    output = tmp_path / "result.out"
-    files = FileManifest(
-        outputs=OutputFiles(declarations=(FileEntry(str(output), "/work/result.out"),), stdout_index=0),
-        mapping=FileMapping(str(tmp_path), "/work", shared_filesystem=True),
-        input_sync=FileSyncPolicy.NEVER, output_sync=FileSyncPolicy.NEVER)
-    record = manager.store.save(RunRecord.new(store=manager.store,
-        directory=tmp_path, remote_directory="/work", target=client.target,
-        backend=client.backend, files=files,
-    ))
-    record = save_snapshot(
-        record, state=RunState.RUNNING,
-        execution=record.execution.submitted("shared-job"),
-    )
-    def call(target, operation, identity):
-        if operation.method == "status":
-            assert identity == ["shared-job"]
-            return [{"state": "finished", "return_code": 0}]
-        assert operation.method == "acknowledge" and identity == "shared-job"
-        return True
-
-    monkeypatch.setattr(SshTarget, "call", call)
-    from kkrunner.client.file_access import snapshot_file
-    from kkrunner.files import transport
-    def unexpected_transfer(*args, **kwargs):
-        pytest.fail("No transfer of shared files")
-
-    monkeypatch.setattr(transport, "get_files", unexpected_transfer)
-    monkeypatch.setattr(transport, "put_files", unexpected_transfer)
-
-    output.write_text("shared result")
-    finished = manager.refresh((record,))[0]
-    assert finished.state == RunState.FINISHED
-    assert finished.files.shared_filesystem
-    _path, _version = next(iter(finished.files.outputs.versions_by_path().items()))
-    assert _version.is_current(_path)
-    assert snapshot_file(finished, output) == b"shared result"
-
-    # No separate copy is available if a shared result is later deleted.
-    output.unlink()
+    assert snapshot_file(finished, local / "stdout") == b"out"
+    (local / "stdout").unlink()
     assert manager.retrieve_result_files(finished) == finished
-
-
-
-@pytest.mark.parametrize("field,value,error", [
-    ("shared_filesystem", 1, TypeError),
-    ("filesystem_id", "", ValueError),
-])
-def test_mapping_rejects_invalid_shared_fields(tmp_path, field, value, error):
-    from kkrunner.files.manifest import FileMapping
-
-    with pytest.raises(error):
-        FileMapping(local_root=tmp_path, remote_root="/remote", **{field: value})

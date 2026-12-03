@@ -1,3 +1,4 @@
+from tests._helpers import wait_until
 """Cancellation of direct jobs using identity persisted across client restarts."""
 from kkrunner.runs.records import RunRecord
 import os
@@ -25,8 +26,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("remote, leader_already_exited", [(False, False), (True, True)])
-def test_cancellation_terminates_descendant_ignoring_term(tmp_path, remote, leader_already_exited):
+@pytest.mark.parametrize("remote, leader_already_exited, persisted", [(False, False, False), (True, True, False), (False, False, True)])
+def test_cancellation_terminates_descendant_ignoring_term(tmp_path, remote, leader_already_exited, persisted):
     """A dead leader must neither confirm cancellation nor prevent escalation."""
     descendant = (
         "import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
@@ -46,17 +47,27 @@ def test_cancellation_terminates_descendant_ignoring_term(tmp_path, remote, lead
             leader.terminate()
             leader.wait(timeout=5)
         assert DirectBackend.status([identity])[0]["state"] == "running"
-        if remote:
+        if persisted:
+            store = RunStore(tmp_path / "runs")
+            record = store.save(RunRecord.new(store=store, directory=tmp_path,
+                target=LocalTarget(), backend=BackendConfig("direct")))
+            record = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted(identity))
+            restarted = RunManager(RunStore(store.directory))
+            outcome = {"state": restarted.cancel(record.id).state.value}
+            assert restarted.store.get(record.id).execution.backend_id == identity
+        elif remote:
             outcome = LoopbackSshTransport(isolated=True).call(
                 Operation.for_backend(DirectBackend, "cancel"), identity, timeout=0.05, rpc_timeout=5,
             )
         else:
             outcome = DirectBackend.cancel(identity, timeout=0.05)
         assert outcome["state"] in ("cancelled", "running")
-        deadline = time.monotonic() + 5
-        while DirectBackend.status([identity])[0]["state"] == "running" and time.monotonic() < deadline:
-            time.sleep(0.01)
+        wait_until(lambda: DirectBackend.status([identity])[0]["state"] != "running")
         assert DirectBackend.status([identity])[0]["state"] == "finished"
+        assert DirectBackend.cancel(identity)["state"] == "finished"
+        if persisted:
+            leader.wait(timeout=5)
+            assert leader.returncode in (-signal.SIGTERM, -signal.SIGKILL)
         try:
             from kkrunner.support.procfs import read_proc_stat
 
@@ -132,34 +143,4 @@ def test_direct_cancel_does_not_signal_reused_pid(monkeypatch):
     assert [state for state, _ in process.observe_process(identity, read_boot)] == ["running", "running", "finished"]
     process.read_boot_id.assert_called_once_with()
 
-
-def test_restart_manager_cancels_saved_direct_job(tmp_path):
-    child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True,
-    )
-    try:
-        manager = RunManager(RunStore(tmp_path / "runs"))
-        record = manager.store.save(RunRecord.new(store=manager.store,
-            directory=tmp_path,
-            target=LocalTarget(),
-            backend=BackendConfig("direct"),
-        ))
-        record = save_snapshot(
-            record,
-            state=RunState.RUNNING,
-            execution=record.execution.submitted(direct_identity(child.pid)),
-        )
-        restarted = RunManager(RunStore(tmp_path / "runs"))
-        identity = record.execution.backend_id
-        assert DirectBackend.status([identity])[0]["state"] == "running"
-        outcome = restarted.cancel(record.id)
-        assert outcome.state in (RunState.RUNNING, RunState.CANCELLED)
-        child.wait(timeout=4)
-        assert child.returncode in (-signal.SIGTERM, -signal.SIGKILL)
-        assert DirectBackend.cancel(identity)["state"] == "finished"
-        assert restarted.store.get(record.id).execution.backend_id == identity
-    finally:
-        if child.poll() is None:
-            os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
 

@@ -2,7 +2,7 @@
 
 from kkrunner.backends.contracts import decode_reply
 from tests._helpers import async_test
-from tests._helpers import execution_configuration, configured_run, read_frames
+from tests._helpers import read_frames
 
 import asyncio
 import sys
@@ -10,15 +10,13 @@ from tempfile import TemporaryFile
 
 import pytest
 
-from kkrunner import ExecutionSpec, Run
 from kkrunner.backends import SupervisedBackend
 from .transfer_helpers import LoopbackSshTransport
-from kkrunner.files import FileMapping
 from kkrunner.targets.implementations.ssh.follow import follow_framed_command, open_framed_call
 from kkrunner.execution import RunState
 from kkrunner.backends.contracts import ObservationUnavailable
 from kkrunner.remote.stream import (
-    STREAM_MAGIC, StreamProtocolError, receive_frames, stream_protocol,
+    STREAM_MAGIC, StreamProtocolError, stream_protocol,
 )
 
 
@@ -53,255 +51,193 @@ class _FinishedCommand:
         self.terminated = True
 
 
-async def observe_command(process, on_output):
-    from kkrunner.targets import Target
-
-    class CommandTarget(Target):
-        async def open_call(self, operation, identity, on_output, **options):
-            return open_framed_call(process, on_output, diagnostics=process.diagnostics, **options)
-
-    return await CommandTarget().follow(None, None, on_output)
-
-
+@pytest.mark.parametrize("confirmed, diagnostic", [
+    (True, "Warning: transport diagnostic"), (False, ""), (False, "SSH connection lost"),
+    (True, "trailing"),
+])
 @async_test
-async def test_framed_transport_preserves_output_and_receipt_despite_helper_failure():
+async def test_framed_transport_preserves_output_and_receipt_despite_helper_failure(confirmed, diagnostic, caplog):
+    terminal = {"state": "finished" if confirmed else "unknown", "return_code": 0 if confirmed else None}
     payload = (
         STREAM_MAGIC + _PROTOCOL.encode("out", b"stdout\n")
         + _PROTOCOL.encode("err", b"stderr\n")
-        + _PROTOCOL.encode("terminal", {"state": "finished", "return_code": 0})
+        + _PROTOCOL.encode("terminal", terminal)
     )
     diagnostics = TemporaryFile()
+    trailing = diagnostic == "trailing"
+    finish = (f"sys.stdin.buffer.read(1); os.write(1, {_PROTOCOL.encode('out', b'extra')!r})" if trailing else
+              f"os.close(1); sys.stdin.buffer.read(); print({diagnostic!r}, file=sys.stderr); sys.exit(2)")
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-c",
-        f"import os, sys; os.write(1, {payload!r}); os.close(1); "
-        "sys.stdin.buffer.read(); print('Warning: transport diagnostic', file=sys.stderr); sys.exit(2)",
+        sys.executable, "-c", f"import os, sys; os.write(1, {payload!r}); " + finish,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=diagnostics,
     )
     chunks = []
     call = open_framed_call(process, lambda chunk, kind, offset: chunks.append((kind, chunk)),
                             diagnostics=diagnostics, submitting=False)
     try:
+        if confirmed:
+            assert await asyncio.wait_for(call.wait(), 5) == decode_reply(terminal)
+            if trailing:
+                assert not call._task.done()
+                process.stdin.write(b"\n")
+                await process.stdin.drain()
+                await call.close()
+                assert await call.wait() == decode_reply(terminal)
+                assert "data after terminal frame" in caplog.text
+                assert chunks == [("out", b"stdout\n"), ("err", b"stderr\n")]
+                assert diagnostics.closed
+                return
         # Do not let Call.close() send EOF on behalf of the transport.
-        with pytest.raises(StreamProtocolError, match="status 2.*Warning: transport diagnostic"):
+        with pytest.raises(StreamProtocolError) as error:
             await asyncio.wait_for(asyncio.shield(call._task), 5)
+        message = "Remote stream helper exited with status 2"
+        if diagnostic:
+            message += "; remote transport diagnostic: " + diagnostic
+        assert str(error.value) == message
         assert chunks == [("out", b"stdout\n"), ("err", b"stderr\n")]
-        assert await call.wait() == decode_reply({"state": "finished", "return_code": 0})
+        if confirmed:
+            assert await call.wait() == decode_reply(terminal)
+        else:
+            with pytest.raises(StreamProtocolError) as repeated:
+                await call.wait()
+            assert str(repeated.value) == message
         assert process.stdin.is_closing() and diagnostics.closed
     finally:
         await call.close()
 
 
-@pytest.mark.parametrize("payload", [
-    b"[]", b'{"output_drained":true}', b'{"state":"invalid"}', b"{invalid",
+@pytest.mark.parametrize("invalid", [
+    "missing", "partial_header", "partial_payload", b"[]", b'{"output_drained":true}',
+    b'{"state":"invalid"}', b"{invalid", "unexpected_start", "duplicate_start",
 ])
 @async_test
-async def test_invocation_rejects_invalid_terminal_facts(payload):
+async def test_invocation_requires_valid_ordered_native_frames(invalid):
     from kkrunner.remote.stream import _HEADER
 
-    process = _FinishedCommand(STREAM_MAGIC + _HEADER.pack(b"T", 0, len(payload)) + payload)
-    with pytest.raises(StreamProtocolError, match="terminal frame|status frame JSON"):
-        await observe_command(process, lambda *_: None)
+    started = {"state": "running", "remote_id": "job"}
+    start_frame = _PROTOCOL.encode("started", started)
+    prefix = STREAM_MAGIC + _PROTOCOL.encode("out", b"partial")
+    header = _HEADER.pack(b"O", 0, 4)
+    if invalid == "partial_header":
+        suffixes = [header[:size] for size in range(1, len(header))]
+    else:
+        suffixes = [header + b"ab" if invalid == "partial_payload" else
+            b"" if invalid == "missing" else start_frame if invalid == "unexpected_start" else
+            start_frame * 2 if invalid == "duplicate_start" else _HEADER.pack(b"T", 0, len(invalid)) + invalid]
+    missing = isinstance(invalid, str) and invalid in ("missing", "partial_header", "partial_payload")
+    start = isinstance(invalid, str) and invalid.endswith("_start")
+    for suffix in suffixes:
+        chunks = []
+        process = _FinishedCommand(prefix + suffix)
+        call = open_framed_call(process, lambda data, kind, offset: chunks.append((kind, data)),
+                               diagnostics=process.diagnostics, submitting=invalid == "duplicate_start")
+        try:
+            if invalid == "duplicate_start":
+                assert await call.wait(acceptance=True) == (started, None)
+            message = ("Unexpected execution-start frame" if start else "without terminal frame" if invalid == "missing"
+                       else "middle of a frame" if missing else "terminal frame|status frame JSON")
+            with pytest.raises(ObservationUnavailable if missing else StreamProtocolError, match=message):
+                await call.wait()
+            assert chunks == [("out", b"partial")]
+        finally:
+            await call.close()
+        assert process.diagnostics.closed
 
 
-def test_frame_header_distinguishes_clean_eof_from_truncation():
-    from kkrunner.remote.stream import _HEADER
-
-    async def check():
-        complete = STREAM_MAGIC + _PROTOCOL.encode("out", b"data")
-        assert [frame async for frame in read_frames(_reader_with(complete))] == [
-            ("out", None, b"data"),
-        ]
-        header = _HEADER.pack(b"O", 0, 4)
-        for size in range(1, len(header)):
-            with pytest.raises(ObservationUnavailable, match="middle of a frame"):
-                await _consume_frames(complete + header[:size])
-        with pytest.raises(ObservationUnavailable, match="middle of a frame"):
-            await _consume_frames(complete + header + b"ab")
-
-    async def _consume_frames(data):
-        async def emit(*args, **kwargs):
-            pass
-        await receive_frames(_reader_with(data), emit)
-
-    asyncio.run(check())
-
-
+@pytest.mark.parametrize("detached", [True, False], ids=["supervised-eof", "direct-cancel"])
 @async_test
-async def test_follow_rejects_clean_exit_without_terminal_receipt():
-    process = _FinishedCommand(STREAM_MAGIC + _PROTOCOL.encode("out", b"partial"))
-    chunks = []
-    with pytest.raises(ObservationUnavailable, match="without terminal frame"):
-        await observe_command(process, lambda data, kind, offset: chunks.append((kind, data)))
-    assert chunks == [("out", b"partial")]
-
-
-def test_ssh_supervised_observer_attaches_before_live_only_program_launch(tmp_path, monkeypatch):
-    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "backend-state"))
-    local_root, remote_root = tmp_path / "local", tmp_path / "remote"
-    workdir = local_root / "calculation"
-    workdir.mkdir(parents=True)
-    remote_root.mkdir()
-    marker = remote_root / "calculation" / "started"
-
-    class NoSecondObserver(LoopbackSshTransport):
-        async def follow(self, operation, identity, on_output, **options):
-            pytest.fail("New supervised submission must not open another SSH FOLLOW")
-
-    client = execution_configuration(SupervisedBackend, target=NoSecondObserver())
-    spec = ExecutionSpec.from_declarations(
-        argv=(sys.executable, "-c",
-              "from pathlib import Path; import sys; Path('started').touch(); "
-              "print('first'); print('warning', file=sys.stderr)"),directory=workdir, mapping=FileMapping(local_root=local_root, remote_root=remote_root))
-    seen = {"out": [], "err": []}
-    run = configured_run(client, spec, tracked=False,
-                            output_listener=lambda text, kind: seen[kind].append(text))
-    assert run.run().return_code == 0
-    assert {kind: "".join(chunks) for kind, chunks in seen.items()} == {
-        "out": "first\n", "err": "warning\n",
-    }
-    assert marker.exists()
-
-
-@async_test
-async def test_ssh_observer_eof_closes_helper_without_cancelling_detached_job(tmp_path, monkeypatch):
-    """EOF alone, without terminating SSH, must release a silent observation."""
+async def test_ssh_control_remains_independent_of_producer_output(tmp_path, monkeypatch, detached):
+    """EOF releases detached observation; CANCEL kills even a backpressured attached child."""
+    import os
+    import signal
+    import psutil
+    from kkrunner.backends import DirectBackend
     from kkrunner.targets.contracts import Operation
     from kkrunner.targets.implementations.ssh.rpc import live_payload, operation_command
+    from tests._helpers import async_wait_until
 
+    if os.name != "posix":
+        pytest.skip("Process groups and pipe readiness require POSIX")
     monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "backend-state"))
-    gate = tmp_path / "release"
-    output = tmp_path / "stdout"
-    error = tmp_path / "stderr"
-
-    request = {
-        "argv": [sys.executable, "-c",
-                 "import time; from pathlib import Path\n"
-                 "while not Path('release').exists(): time.sleep(.01)\n"
-                 "print('finished')"],
-        "directory": str(tmp_path), "detached": True,
-        "output_file": str(output), "error_file": str(error),
-    }
+    gate, output, pid_file = (tmp_path / name for name in ("release", "stdout", "pid"))
+    program = ("import time; from pathlib import Path\n"
+               "while not Path('release').exists(): time.sleep(.01)\n"
+               "print('finished')" if detached else
+               "import os; from pathlib import Path; Path('pid').write_text(str(os.getpid()));\n"
+               "while True: os.write(2, b'x' * 65536)")
+    request = {"argv": [sys.executable, "-u", "-c", program],
+               "directory": str(tmp_path), "detached": detached}
+    if detached:
+        request.update(output_file=str(output), error_file=str(tmp_path / "stderr"))
     command = operation_command(
-        Operation.for_backend(SupervisedBackend, "stream"),
-        python=(sys.executable,),
+        Operation.for_backend(SupervisedBackend if detached else DirectBackend, "stream"),
+        python=(sys.executable,) if detached else (sys.executable, "-I"),
     )
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    process.stdin.write(live_payload((request,), {}))
-    remote_id = None
+    process = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=65536 if detached else 1024)
+    remote_id = child_pid = None
     frames = read_frames(process.stdout)
+
+    def producer_pid():
+        try:
+            return int(pid_file.read_text())
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def alive():
+        try:
+            return psutil.Process(child_pid).status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
+        except psutil.NoSuchProcess:
+            return False
+
     try:
-        kind, _, facts = await asyncio.wait_for(frames.__anext__(), 10)
+        process.stdin.write(live_payload((request,), {}))
+        await asyncio.wait_for(process.stdin.drain(), 5)
+        if not detached:
+            child_pid = await async_wait_until(producer_pid)
+            await async_wait_until(lambda: process.stdout._paused)
+            process.stdin.write(b"cancel\n")
+            await asyncio.wait_for(process.stdin.drain(), 5)
+            # Do not consume the blocked pipe until the producer is dead.
+            await async_wait_until(lambda: not alive(), timeout=3)
+            _, diagnostics, code = await asyncio.wait_for(asyncio.gather(
+                process.stdout.read(), process.stderr.read(), process.wait()), 5)
+            process.stdin.close()
+            assert code == 0, diagnostics.decode(errors="replace")
+            return
+
+        kind, _, facts = await asyncio.wait_for(anext(frames), 10)
         assert kind == "started"
         remote_id = facts["remote_id"]
         process.stdin.close()
-        # No signal to the helper: closing stdin alone must be sufficient.
-        code = await asyncio.wait_for(process.wait(), 5)
-        assert code == 0, (await process.stderr.read()).decode(errors="replace")
-        # EOF retires the observer; it is not a native terminal receipt.
+        assert await asyncio.wait_for(process.wait(), 5) == 0, (await process.stderr.read()).decode(errors="replace")
         assert [frame async for frame in frames] == []
         assert SupervisedBackend.status([remote_id])[0]["state"] == "running"
         gate.touch()
 
-        async def finished():
-            while True:
-                facts = SupervisedBackend.status([remote_id])[0]
-                if RunState(facts["state"]).is_terminal and not facts.get("output_pending"):
-                    return facts
-                await asyncio.sleep(.01)
+        def finished():
+            facts = SupervisedBackend.status([remote_id])[0]
+            if RunState(facts["state"]).is_terminal and not facts.get("output_pending"):
+                return facts
 
-        facts = await asyncio.wait_for(finished(), 5)
+        facts = await async_wait_until(finished)
         assert facts["return_code"] == 0
         assert output.read_bytes() == b"finished\n"
     finally:
         gate.touch()
         await frames.aclose()
+        if child_pid is None and not detached:
+            child_pid = producer_pid()
+        if child_pid is not None and alive():
+            try:
+                os.killpg(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         if process.returncode is None:
             process.kill()
-            await process.wait()
+            await asyncio.wait_for(process.communicate(), 5)
         if remote_id is not None:
             SupervisedBackend.cancel(remote_id)
-
-
-@pytest.mark.parametrize("reply", [b"", ConnectionResetError(), BrokenPipeError()])
-@pytest.mark.parametrize("ended", [True, False])
-def test_supervised_cancel_handles_worker_retirement_race(monkeypatch, reply, ended):
-    from kkrunner.backends.implementations.supervised import backend
-
-    running = {"state": "running", "return_code": None}
-    latest = {"state": "finished", "return_code": 0} if ended else running
-    observations = iter((running, latest))
-    monkeypatch.setattr(backend, "decode_supervised_handle", lambda _: {
-        "kind": "kkrunner", "socket_path": "/unused",
-    })
-    monkeypatch.setattr(backend, "_status", lambda _: next(observations))
-
-    class Connection:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            pass
-
-        def settimeout(self, timeout):
-            pass
-
-        def connect(self, path):
-            pass
-
-        def sendall(self, data):
-            pass
-
-        def makefile(self, mode):
-            assert mode == "rb"
-            return self
-
-        def readline(self, size):
-            if isinstance(reply, BaseException):
-                raise reply
-            return reply
-
-    monkeypatch.setattr(backend.socket, "socket", lambda *args: Connection())
-    if ended:
-        assert SupervisedBackend.cancel("saved") == latest
-    else:
-        with pytest.raises(type(reply) if isinstance(reply, BaseException) else RuntimeError):
-            SupervisedBackend.cancel("saved")
-
-
-@pytest.mark.parametrize("diagnostic", [b"", b"SSH connection lost\n"])
-@async_test
-async def test_failed_framed_observer_reports_transport_diagnostic_once(diagnostic):
-    process = _FinishedCommand(
-        STREAM_MAGIC + _PROTOCOL.encode("terminal", {"state": "unknown", "return_code": None}),
-        diagnostic, returncode=2,
-    )
-    with pytest.raises(StreamProtocolError) as error:
-        await observe_command(process, lambda *_: None)
-    expected = "Remote stream helper exited with status 2"
-    if diagnostic:
-        expected += "; remote transport diagnostic: SSH connection lost"
-    assert str(error.value) == expected
-    assert process.returncode == 2
-
-
-@pytest.mark.parametrize("accept_start, count", [(False, 1), (True, 2)])
-@async_test
-async def test_framed_start_callback_is_single_use(accept_start, count):
-    started = {"state": "running", "remote_id": "job"}
-
-    process = _FinishedCommand(STREAM_MAGIC + _PROTOCOL.encode("started", started) * count)
-    call = open_framed_call(process, lambda *_: None, diagnostics=process.diagnostics, submitting=accept_start)
-    try:
-        if accept_start:
-            assert await call.wait(acceptance=True) == (started, None)
-        with pytest.raises(StreamProtocolError, match="Unexpected execution-start frame"):
-            await call.wait()
-    finally:
-        await call.close()
 
 
 @pytest.mark.parametrize("already_closed", [False, True])
@@ -356,88 +292,6 @@ async def test_framed_retirement_drains_stdout_after_cancelled_callback(monkeypa
         await asyncio.gather(observer, return_exceptions=True)
         await asyncio.wait_for(process.communicate(), 5)
         diagnostics.close()
-
-
-@async_test
-async def test_call_publishes_native_receipt_before_ssh_cleanup(caplog):
-    """The transport task may still be reading EOF after the calculation ended."""
-    from kkrunner.targets.implementations.ssh.follow import open_framed_call
-
-    terminal = {"state": "finished", "return_code": 0}
-    process = _FinishedCommand(b"")
-    process.stdout = asyncio.StreamReader()
-    call = open_framed_call(process, lambda *_: None, diagnostics=process.diagnostics, submitting=False)
-    process.stdout.feed_data(STREAM_MAGIC + _PROTOCOL.encode("terminal", terminal))
-    assert await asyncio.wait_for(call.wait(), 1) == decode_reply(terminal)
-    assert not call._task.done()
-    process.stdout.feed_data(_PROTOCOL.encode("out", b"unexpected trailing data"))
-    process.stdout.feed_eof()
-    await call.close()
-    assert await call.wait() == decode_reply(terminal)
-    assert "data after terminal frame" in caplog.text
-    assert process.diagnostics.closed
-
-
-@async_test
-async def test_ssh_receiver_failure_keeps_control_and_receipt_channel_open():
-    from kkrunner.client.output import OutputObservers
-    from kkrunner.targets.implementations.ssh.follow import open_framed_call
-
-    commands = []
-    rejected = asyncio.Event()
-
-    class Control:
-        closed = False
-
-        def write(self, data):
-            commands.append(data)
-
-        async def drain(self):
-            pass
-
-        def is_closing(self):
-            return self.closed
-
-        def close(self):
-            self.closed = True
-
-    process = _FinishedCommand(b"")
-    process.stdin = Control()
-    process.stdout = asyncio.StreamReader()
-
-    def output(data, kind, offset):
-        rejected.set()
-        raise OSError("receiver failed")
-
-    call = open_framed_call(process, output, diagnostics=process.diagnostics, submitting=False)
-    listener = lambda *_: None
-    subscription = OutputObservers(listener)
-    waiter = asyncio.create_task(call.wait(subscription))
-    try:
-        process.stdout.feed_data(STREAM_MAGIC + _PROTOCOL.encode("out", b"first"))
-        await asyncio.wait_for(rejected.wait(), 2)
-        assert commands == [b"unfollow\n"]
-        assert not process.stdin.closed
-        assert not call._task.done()
-        # A change in the requested subscription must not re-enable the
-        # failed receiver or send a duplicate unfollow.
-        subscription.remove(listener)
-        subscription.add(listener)
-        await asyncio.sleep(0)
-        assert commands == [b"unfollow\n"]
-        await call.cancel()
-        assert commands == [b"unfollow\n", b"cancel\n"]
-        process.stdout.feed_data(_PROTOCOL.encode("terminal", {"state": "cancelled", "return_code": -15}))
-        process.stdout.feed_eof()
-        assert await asyncio.wait_for(waiter, 2) == decode_reply({
-            "state": "cancelled", "return_code": -15, "output_error": "receiver failed",
-        })
-    finally:
-        process.stdout.feed_eof()
-        await call.close()
-        if not waiter.done():
-            waiter.cancel()
-            await asyncio.gather(waiter, return_exceptions=True)
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
@@ -508,6 +362,7 @@ async def test_ssh_relays_uninterpreted_producer_bytes_and_control(disconnect):
     (False, "named"), (True, "partial"), (True, "mixed"), (False, "terminal"),
     (True, "running"), (False, "receiver_fails"), (True, "receiver_fails_running"),
     (False, "retired"), (True, "missing"), (False, "launch_failure"),
+    *((False, "launch_" + name) for name in ("eof", "short_header", "short_frame", "bad_header", "bad_channel")),
 ])
 def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypatch, remote, scenario):
     """The same recovery contract must hold for a socket and the SSH byte relay."""
@@ -536,6 +391,8 @@ def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypa
         "mixed": (STREAM_MAGIC + _PROTOCOL.encode("err", b"live", offset=10)
                   + _PROTOCOL.encode("err", b"later", offset=20)),
         "terminal": first + _PROTOCOL.encode("terminal", {"state": "finished", "return_code": 0, "output_drained": False}),
+        "launch_eof": b"", "launch_short_header": STREAM_MAGIC[:3], "launch_short_frame": first[:-1],
+        "launch_bad_header": b"BADMAGIC", "launch_bad_channel": STREAM_MAGIC + b"X" + _PROTOCOL.encode("out", b"bad")[1:],
     }.get(scenario, first)
 
     async def check(path):
@@ -544,7 +401,7 @@ def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypa
             "receipt_id": receipt_id, "socket_path": path,
         })
         native = (status_reply("failed", 127, failure_phase="launch", error="Executable not found")
-                  if scenario == "launch_failure" else status_reply("running" if running else "finished",
+                  if scenario.startswith("launch_") else status_reply("running" if running else "finished",
                                                                     None if running else 0))
         publish_state(receipt_id, native, remote_id)
         execution = SimpleNamespace(backend=SimpleNamespace(implementation=SupervisedBackend, name="kkrunner"),
@@ -570,7 +427,7 @@ def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypa
 
         (tmp_path / "alias").mkdir()
         observation = asyncio.to_thread(follow_saved_execution, execution, receive,
-                                        from_start=True, stdout_path=str(output),
+                                        from_start=True, stdout_path=None if scenario.startswith("launch_") else str(output),
                                         stderr_path=str(tmp_path / "alias" / ".." / "out")
                                         if scenario in ("named", "retired") else None)
         if scenario in ("retired", "missing", "launch_failure"):
@@ -585,6 +442,14 @@ def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypa
                 assert b"".join(chunks["out"]) == b"firstsecond" and not chunks["err"]
             return
         async with await asyncio.start_unix_server(send, path) as server:
+            if scenario.startswith("launch_"):
+                if scenario in ("launch_bad_header", "launch_bad_channel"):
+                    with pytest.raises(StreamProtocolError, match="unknown protocol header|unknown channel code"):
+                        await asyncio.wait_for(observation, 15)
+                else:
+                    assert await asyncio.wait_for(observation, 15) == native
+                assert not any(chunks.values())
+                return
             if running:
                 with pytest.raises(ObservationUnavailable) as caught:
                     await asyncio.wait_for(observation, 15)

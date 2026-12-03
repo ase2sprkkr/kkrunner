@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from kkrunner import ExecutionSpec, Run, RunManager, RunState, RunFileState, RunStore
+from kkrunner import ExecutionSpec
 from kkrunner.client.file_session import map_submission, prepare_submission, validate_collection
-from kkrunner.files import FileEntry, FileManifest, FileMapping, FileSpec, OutputFiles
+from kkrunner.files import FileEntry, FileManifest, FileMapping, OutputFiles
 from kkrunner.files.fingerprints import FileFingerprint
 from kkrunner.runs import RunRecord, WorkingDirectory
-from kkrunner.targets import LocalTarget, SshTarget
+from kkrunner.targets import SshTarget
 
 
 @pytest.mark.parametrize("root, expected, queries", [
@@ -41,14 +41,32 @@ def test_mapping_resolves_target_root_once_and_preserves_lexical_namespace(tmp_p
     assert calls == [("sh", "-c", 'printf "%s" "$HOME"')] * queries
 
 
-def test_mapping_protects_root_and_preserves_internal_aliases(tmp_path):
+def test_mapping_protects_root_and_preserves_internal_aliases(tmp_path, monkeypatch):
+    from tests._helpers import configured_run, execution_configuration
     root, outside = tmp_path / "local", tmp_path / "outside"
     actual = root / "actual"
     actual.mkdir(parents=True)
     outside.mkdir()
     (root / "inside").symlink_to(actual, target_is_directory=True)
     (root / "outside").symlink_to(outside, target_is_directory=True)
+    from kkrunner.files import FileVersion
+
+    # Lexical normalization precedes physical resolution, even through a symlink.
+    (actual / "child").mkdir()
+    (root / "nested").symlink_to(actual / "child", target_is_directory=True)
+    (root / "value").write_text("lexical")
+    (actual / "value").write_text("different")
+    monkeypatch.chdir(root)
+    spelling = "nested/../value"
+    assert FileVersion.capture(spelling, strict=True).digest == FileVersion.capture(root / "value", strict=True).digest
+    declared = FileManifest.from_declarations(directory=root, input_file=spelling, input_files=("nested",))
+    assert declared.input.local_path == str(root / "value")
+    assert declared.inputs[1].local_path == str(root / "nested")
+    monkeypatch.chdir(tmp_path)
     mapping = FileMapping(root, "/remote")
+    for field, value, error in (("shared_filesystem", 1, TypeError), ("filesystem_id", "", ValueError)):
+        with pytest.raises(error):
+            replace(mapping, **{field: value})
     assert mapping.map_remote("/remote") == root
     for path in ("/remote-other/file", "/remote/../file", "/remote/nested/../file"):
         with pytest.raises(ValueError, match="outside mapped root"):
@@ -66,8 +84,20 @@ def test_mapping_protects_root_and_preserves_internal_aliases(tmp_path):
 
     record = RunRecord.new(directory=root, remote_directory="/remote", target=SshTarget("cluster"),
                            files=FileManifest(mapping=mapping))
+    alias = tmp_path / "submission-root"
+    alias.symlink_to(root, target_is_directory=True)
+    spec = ExecutionSpec.from_declarations(("ignored",), directory=alias,
+        output_file="out", mapping=FileMapping(alias, "/remote"))
+    run = configured_run(execution_configuration("kkrunner", target=record.execution.target), spec)
     root.rename(tmp_path / "moved")
     root.symlink_to(outside, target_is_directory=True)
+    def unexpected(*args, **kwargs):
+        pytest.fail("Changed mapping must not reach remote execution or staging")
+    monkeypatch.setattr(SshTarget, "run", unexpected)
+    monkeypatch.setattr(run, "_submit_native", unexpected)
+    with pytest.raises(ValueError, match="outside mapped root"):
+        run.submit()
+    assert run.spec is None
     assert RunRecord.from_dict(record.to_dict()).files.mapping == mapping
     for field, value in (("local_root", str(root / ".." / root.name)), ("remote_root", "~/remote"),
                          ("remote_root", "/remote//job"), ("remote_root", "/scratch/../remote")):
@@ -83,26 +113,34 @@ def test_mapping_protects_root_and_preserves_internal_aliases(tmp_path):
             mapping.map_remote(remote)
 
 
-def test_submission_preserves_remote_only_cache_and_rejects_remapping(tmp_path):
+def test_submission_preserves_remote_only_cache_and_rejects_remapping(tmp_path, monkeypatch):
     target = SshTarget("cluster")
     mapping = FileMapping(tmp_path.resolve(), "/remote")
     cache = FileEntry(remote_path="/remote/remote-only")
     baselines = ((cache.remote_path, FileFingerprint(1, 2, 3, 4, 5, 6)),)
-    declared = FileManifest(outputs=OutputFiles(caches=(cache,), cache_baselines=baselines))
+    first, second, alias = (tmp_path / name for name in ("first", "second", "alias"))
+    first.touch()
+    second.touch()
+    alias.symlink_to(first)
+    primary = FileEntry(local_path=str(alias))
+    declared = FileManifest(input_path=primary.local_path, input_declarations=(primary,), stdin_path=primary.local_path,
+                            outputs=OutputFiles(caches=(cache,), cache_baselines=baselines))
+    with pytest.raises(ValueError, match="committed file mapping"):
+        prepare_submission(RunRecord.new(directory=tmp_path, target=target, files=declared),
+                           spec=ExecutionSpec.from_declarations(("unused",), directory=tmp_path))
     directory, files = map_submission(target, declared, WorkingDirectory(str(tmp_path)), mapping, tmp_path.resolve())
     assert files.mapping == mapping and declared.mapping is None
     assert files.outputs.caches == (cache,)
     assert files.outputs.cache_baselines == baselines
+    assert files.input is files.stdin is files.inputs[0]
+    assert files.input.remote_path == "/remote/first"
+    alias.unlink()
+    alias.symlink_to(second)
+    _, remapped = map_submission(target, declared, WorkingDirectory(str(tmp_path)), mapping, tmp_path.resolve())
+    assert remapped.input.remote_path == remapped.stdin.remote_path == "/remote/second"
     with pytest.raises(ValueError, match="already committed"):
         map_submission(target, files, directory, mapping, tmp_path.resolve())
-
-
-def test_submission_requires_committed_mapping(tmp_path):
-    target = SshTarget("cluster")
-    files = FileManifest(outputs=OutputFiles(
-        declarations=(FileEntry(tmp_path / "out", "/remote/out"),), stdout_index=0,
-    ))
-    with pytest.raises(ValueError, match="committed file mapping"):
-        prepare_submission(RunRecord.new(directory=tmp_path, target=target, files=files),
-                           spec=ExecutionSpec.from_declarations(("unused",), directory=tmp_path))
-
+    monkeypatch.setattr(FileMapping, "resolve", lambda *a: pytest.fail("A materialized collection must not resolve a new namespace"))
+    for materialized in (FileManifest(input_declarations=None), FileManifest(outputs=OutputFiles(declarations=None))):
+        with pytest.raises(ValueError, match="unmaterialized declarations"):
+            map_submission(target, materialized, directory, mapping, tmp_path.resolve())

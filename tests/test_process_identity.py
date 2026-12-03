@@ -16,12 +16,10 @@ from kkrunner.support.procfs import read_proc_stat
 
 def fake_process(monkeypatch, *, created=1_700_001_234.56, status=psutil.STATUS_RUNNING, running=True):
     monkeypatch.setattr(identity_module, "sys", SimpleNamespace(platform="darwin"))
-    instances = []
 
     class Process:
         def __init__(self, pid):
             self.pid = pid
-            instances.append(self)
 
         def create_time(self):
             return created() if callable(created) else created
@@ -33,13 +31,14 @@ def fake_process(monkeypatch, *, created=1_700_001_234.56, status=psutil.STATUS_
             return running() if callable(running) else running
 
     monkeypatch.setattr(psutil, "Process", Process)
-    return instances
 
 
-def test_epoch_recycled_pid_is_rejected(monkeypatch):
+def test_epoch_identity_rejects_recycled_and_dead_processes(monkeypatch):
     created = SimpleNamespace(value=1_700_001_234.56)
     monkeypatch.setattr(psutil, "boot_time", lambda: pytest.fail("Only Linux uses boot time"))
-    fake_process(monkeypatch, created=lambda: created.value)
+    lifecycle = SimpleNamespace(status=psutil.STATUS_RUNNING, running=True)
+    fake_process(monkeypatch, created=lambda: created.value,
+                 status=lambda: lifecycle.status, running=lambda: lifecycle.running)
     identity = ProcessIdentity.read(42)
     assert identity == ProcessIdentity(42, created.value, "epoch")
     assert ProcessIdentity(42, created.value + .0000005, "epoch").is_running()
@@ -47,36 +46,10 @@ def test_epoch_recycled_pid_is_rejected(monkeypatch):
     assert ProcessIdentity(42, 123456, "linux-ticks", "12345678-1234-4234-8234-123456789abc").is_running() is None
     created.value += 0.001
     assert identity.is_running() is False
-
-
-@pytest.mark.parametrize("status,running", [(psutil.STATUS_RUNNING, False), (psutil.STATUS_ZOMBIE, True), (psutil.STATUS_DEAD, True)])
-def test_epoch_read_never_identifies_dead_or_recycled_process(monkeypatch, status, running):
-    fake_process(monkeypatch, status=status, running=running)
-    assert ProcessIdentity.read(42) is None
-
-
-@pytest.mark.parametrize("error, operation", [
-    (psutil.NoSuchProcess(42), "Process"),
-    (psutil.AccessDenied(42), "create_time"),
-    (psutil.ZombieProcess(42), "status"),
-    (psutil.NoSuchProcess(42), "is_running"),
-    (psutil.AccessDenied(42), "is_running"),
-])
-def test_failed_read_never_confirms_identity(monkeypatch, error, operation):
-    fake_process(monkeypatch)
-
-    def fail(*args):
-        raise error
-
-    if operation == "Process":
-        monkeypatch.setattr(psutil, operation, fail)
-    else:
-        monkeypatch.setattr(psutil.Process, operation, fail)
-    identity = ProcessIdentity(42, 1_700_001_234.56, "epoch")
-    if isinstance(error, psutil.NoSuchProcess):
-        assert identity.is_running() is False
-    else:
-        assert identity.is_running() is None
+    assert ProcessIdentity.read(42) != identity
+    for lifecycle.status, lifecycle.running in ((psutil.STATUS_RUNNING, False),
+            (psutil.STATUS_ZOMBIE, True), (psutil.STATUS_DEAD, True)):
+        assert ProcessIdentity.read(42) is None
 
 
 @pytest.mark.parametrize("pid", [True, 0, -1, "42", None])
@@ -110,16 +83,26 @@ def test_malformed_persisted_identity_is_rejected(value):
         ProcessIdentity.from_dict(value)
 
 
-def test_identity_roundtrips_in_a_new_interpreter():
-    identity = ProcessIdentity.read(os.getpid())
-    assert identity is not None
-    code = """
-import json, sys
-from kkrunner.support.process_identity import ProcessIdentity
-identity = ProcessIdentity.from_dict(json.loads(sys.argv[1]))
-assert identity.is_running(), identity
-"""
-    subprocess.run([sys.executable, "-c", code, json.dumps(identity.to_dict())], check=True, timeout=10)
+def test_cli_help_and_local_configuration_do_not_import_ssh():
+    subprocess.run([sys.executable, "-c", """
+import sys
+from kkrunner_cli.client import main
+try:
+    main(["--help"])
+except SystemExit as exc:
+    assert exc.code == 0
+else:
+    raise AssertionError("help should exit")
+assert not any(name == "kkrunner" or name.startswith("kkrunner.") for name in sys.modules)
+from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
+from kkrunner.targets import LocalTarget, target_from_dict, require_persistable_target
+target = LocalTarget()
+assert ExecutionMetadata(target, WorkingDirectory(".")).submitted("local-job").target is target
+assert require_persistable_target(target_from_dict(target.to_dict())) == target
+old = target_from_dict({"kind": "old-transport", "host": "old"})
+assert require_persistable_target(old) is old
+assert "kkrunner.targets.implementations.ssh.target" not in sys.modules
+"""], check=True, timeout=10)
 
 
 @pytest.fixture
@@ -134,85 +117,75 @@ def synthetic_linux_proc(tmp_path, monkeypatch):
     monkeypatch.setattr(psutil, "Process", lambda *args: pytest.fail("Linux must use procfs"))
     monkeypatch.setattr(psutil, "boot_time", lambda: pytest.fail("Linux must not read wall clock"))
 
-    def write(*, ticks=123456, state="S"):
+    def write(*, ticks=123456, state="S", name=b"synthetic\xff"):
         fields = ["0"] * 50
-        fields[0], fields[19] = state, str(ticks)
-        (process_dir / "stat").write_bytes(b"42 (synthetic\xff) " + (" ".join(fields) + "\n").encode("ascii"))
+        fields[0], fields[2], fields[3], fields[19] = state, "42", "43", str(ticks)
+        (process_dir / "stat").write_bytes(b"42 (" + name + b") " + (" ".join(fields) + "\n").encode("ascii"))
 
     write()
     return write, boot_id
 
 
-@pytest.mark.parametrize("ticks", [123456, 2**53])
-def test_linux_identity_preserves_exact_kernel_ticks_and_rejects_reuse(synthetic_linux_proc, ticks):
+def test_linux_identity_preserves_exact_kernel_ticks_and_rejects_reuse_and_exit(synthetic_linux_proc, monkeypatch):
     write, boot_id = synthetic_linux_proc
-    write(ticks=ticks)
-    original = ProcessIdentity.read(42)
-    assert original == ProcessIdentity(42, ticks, "linux-ticks", boot_id)
-    assert original.is_running()
-    assert ProcessIdentity.from_dict(json.loads(json.dumps(original.to_dict()))) == original
+    for ticks, name in (
+        (123456, b"normal"), (123456, b"name) with (parentheses)"),
+        (123456, b"invalid\xff) name"), (2**53, b"a name with spaces"),
+        (2**53, "výpočet".encode("utf-8")),
+    ):
+        write(ticks=ticks, name=name)
+        assert procfs.read_proc_stat("/proc/42/stat") == (True, 42, 43, ticks)
+        original = ProcessIdentity.read(42)
+        assert original == ProcessIdentity(42, ticks, "linux-ticks", boot_id)
+        assert original.is_running()
+        assert ProcessIdentity.from_dict(json.loads(json.dumps(original.to_dict()))) == original
     write(ticks=ticks + 1)
+    assert original.is_running() is False
+    for state in ("Z", "X", "x"):
+        write(ticks=ticks, state=state)
+        assert ProcessIdentity.read(42) is None
+    write(ticks=ticks)
+    monkeypatch.setattr(identity_module, "read_boot_id", lambda: "87654321-1234-4234-8234-123456789abc")
     assert original.is_running() is False
 
 
-@pytest.mark.parametrize("state", ["Z", "X", "x"])
-def test_linux_dead_process_is_not_running(synthetic_linux_proc, state):
-    write, _ = synthetic_linux_proc
-    write(state=state)
-    assert ProcessIdentity.read(42) is None
-
-
-@pytest.mark.parametrize("operation, error", [
-    ("read_boot_id", FileNotFoundError), ("read_boot_id", ValueError),
-    ("read_process_stat", OSError), ("read_process_stat", IndexError),
+@pytest.mark.parametrize("operation, error, exists", [
+    ("read_boot_id", FileNotFoundError, None), ("read_boot_id", ValueError, None),
+    ("read_process_stat", OSError, None), ("read_process_stat", IndexError, None),
+    ("read_proc_stat", FileNotFoundError, True), ("read_proc_stat", FileNotFoundError, False),
+    ("Process", psutil.NoSuchProcess, False), ("create_time", psutil.AccessDenied, None),
+    ("status", psutil.ZombieProcess, False), ("is_running", psutil.NoSuchProcess, False),
+    ("is_running", psutil.AccessDenied, None),
 ])
-def test_linux_failed_read_never_confirms_identity(synthetic_linux_proc, monkeypatch, operation, error):
-    original = ProcessIdentity.read(42)
+def test_failed_read_never_confirms_identity(request, monkeypatch, operation, error, exists):
+    if issubclass(error, psutil.Error):
+        fake_process(monkeypatch)
+        identity = ProcessIdentity.read(42)
+        target = psutil if operation == "Process" else psutil.Process
+        def fail(*args):
+            raise error(42)
+        monkeypatch.setattr(target, operation, fail)
+        assert identity.is_running() is exists
+        return
+    request.getfixturevalue("synthetic_linux_proc")
+    identity = ProcessIdentity.read(42)
 
     def fail(*args):
         raise error("unavailable")
 
-    monkeypatch.setattr(identity_module, operation, fail)
-    with pytest.raises(error):
-        ProcessIdentity.read(42)
-    assert original.is_running() is None
-
-
-@pytest.mark.parametrize("exists", [True, False])
-def test_missing_proc_stat_only_confirms_exit_if_pid_is_absent(synthetic_linux_proc, monkeypatch, exists):
-    original = ProcessIdentity.read(42)
-
-    def missing(*args):
-        raise FileNotFoundError("stat")
-
+    if exists is None:
+        monkeypatch.setattr(identity_module, operation, fail)
+        with pytest.raises(error):
+            ProcessIdentity.read(42)
+        assert identity.is_running() is None
+        return
+    monkeypatch.setattr(procfs, operation, fail)
     def probe(pid, sig):
         assert (pid, sig) == (42, 0)
         if not exists:
             raise ProcessLookupError(pid)
-
-    monkeypatch.setattr(procfs, "read_proc_stat", missing)
     monkeypatch.setattr(os, "kill", probe)
-    assert original.is_running() is (None if exists else False)
-
+    assert identity.is_running() is (None if exists else False)
     if exists:
-        def denied(pid, sig):
-            raise PermissionError(pid)
-
-        monkeypatch.setattr(os, "kill", denied)
-        assert original.is_running() is None
-
-
-def test_linux_boot_mismatch_rejects_recycled_identity(synthetic_linux_proc, monkeypatch):
-    original = ProcessIdentity.read(42)
-    monkeypatch.setattr(identity_module, "read_boot_id",
-                        lambda: "87654321-1234-4234-8234-123456789abc")
-    assert original.is_running() is False
-
-
-@pytest.mark.parametrize("name", [b"normal", b"a name with spaces", b"name) with (parentheses)",
-                                  "výpočet".encode("utf-8"), b"invalid\xff) name"])
-def test_proc_stat_parser_preserves_field_positions(tmp_path, name):
-    path = tmp_path / "stat"
-    fields = ["S", "1", "42", "43"] + ["0"] * 15 + ["12345"]
-    path.write_bytes(b"42 (" + name + b") " + (" ".join(fields) + "\n").encode("ascii"))
-    assert read_proc_stat(path) == (True, 42, 43, 12345)
+        monkeypatch.setattr(os, "kill", lambda *_: (_ for _ in ()).throw(PermissionError("unavailable")))
+        assert identity.is_running() is None

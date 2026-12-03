@@ -37,12 +37,6 @@ def configured_command(config, argv, **options):
     return run(argv, backend=config.backend, target=config.target, **options)
 
 
-def cancel_execution(execution):
-    from kkrunner.client.backend_execution import cancel_native
-
-    return cancel_native(execution)
-
-
 def native_call_run(backend, target, *, spec=None, submission_key=None, backend_id=None, detached=False):
     """Use a real Run for native operation tests without staging any files."""
     from dataclasses import replace
@@ -369,3 +363,20 @@ def paired_directories(tmp_path, names=("local", "remote")):
     first.mkdir()
     second.mkdir()
     return first, second
+
+
+def wait_until(predicate, *, timeout=5, interval=.01, message="Condition not reached"):
+    import time
+    deadline = time.monotonic() + timeout
+    while not (result := predicate()):
+        assert time.monotonic() < deadline, message
+        time.sleep(interval)
+    return result
+
+
+async def async_wait_until(predicate, timeout=5, *, interval=.01):
+    async def poll():
+        while not (result := predicate()):
+            await asyncio.sleep(interval)
+        return result
+    return await asyncio.wait_for(poll(), timeout)

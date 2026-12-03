@@ -7,8 +7,7 @@ from subprocess import SubprocessError
 
 from kkrunner.files.paths import directory_entry_path, relative_local_path
 from kkrunner.targets.contracts import Operation
-from kkrunner.files.fingerprints import FileFingerprint
-from kkrunner.files.versions import FileVersion, FileVersionCaptureError
+from kkrunner.files.versions import FileVersion
 from kkrunner.files.queries import remote_file_cleanup
 from kkrunner.files.snapshots import snapshot_request
 from kkrunner.files import transport
@@ -27,13 +26,12 @@ def plan_result_downloads(mapping, requests, version_at=None, *, overwrite=False
             entry = Path(destination)
             if not entry.is_relative_to(local_root):
                 raise ValueError(f"Local path {destination} is outside mapped root {local_root}")
-            remote = None
+            remote = None if verify else member.remote_path
             if not verify:
-                remote = member.remote_path
-                if remote is None or not overwrite:
-                    entry = local_root / relative_local_path(entry, local_root) if entry.is_symlink() else entry
-                    if remote is None:
-                        remote = mapping.map_local(entry, resolve=False)
+                if remote is None:
+                    remote = mapping.map_local(entry, resolve=entry.is_symlink())
+                elif not overwrite and entry.is_symlink():
+                    relative_local_path(entry, local_root)
             if remote is not None and (remote == remote_root or posixpath.commonpath((remote_root, remote)) != remote_root):
                 raise ValueError(f"File {remote} is outside source root {remote_root}")
         except (OSError, SubprocessError) as exc:
@@ -54,29 +52,19 @@ def plan_result_downloads(mapping, requests, version_at=None, *, overwrite=False
     return transfers, errors
 
 
-def download_result_files(target, transfers, *, source_directory, destination_directory,
-                          overwrite, mark, digest=True, best_effort=False):
-    """Execute a canonical retrieval plan and publish results to its aliases."""
+def download_result_files(target, mapping, transfers, *, overwrite, mark, digest=True, best_effort=False):
+    """Download exact remote members and publish results to their aliases."""
+    if not transfers:
+        return
     received = {}
-    error = batch_error = None
+    batch_error = None
     try:
-        for path, (remote, expected, _) in transfers.items():
-            if remote is not None:
-                continue
-            try:
-                if directory_entry_path(path) != path or expected is None:
-                    raise FileVersionCaptureError(f"Cannot verify historical file: {path}")
-                received[path] = FileVersion.capture(path, expected=FileVersion(None, expected),
-                                                     fingerprint=FileFingerprint.from_stat(os.lstat(path)))
-            except (OSError, ValueError) as exc:
-                received[path] = str(exc)
-        if len(received) < len(transfers):
-            transport.get_files(
-                target, ((remote, path, expected if expected is not None else digest)
-                         for path, (remote, expected, _) in transfers.items() if remote is not None),
-                source_directory=source_directory, destination_directory=destination_directory,
-                results=received, overwrite=overwrite, best_effort=best_effort,
-            )
+        transport.get_files(
+            target, ((remote, path, expected if expected is not None else digest)
+                     for path, (remote, expected, _) in transfers.items()),
+            source_directory=mapping.remote_root, destination_directory=mapping.local_root,
+            results=received, overwrite=overwrite, best_effort=best_effort,
+        )
     except (OSError, SubprocessError, RuntimeError) as exc:
         if not best_effort:
             raise
@@ -87,10 +75,6 @@ def download_result_files(target, transfers, *, source_directory, destination_di
             version = result if isinstance(result, FileVersion) else None
             state, message = ("available", None) if version is not None else ("failed", result)
             mark(transfers[destination][2], state, message, version=version)
-            if version is None and not best_effort and error is None:
-                error = OSError(result)
-    if error is not None:
-        raise error
 
 
 def snapshot_file(run, file, *, destination=None):

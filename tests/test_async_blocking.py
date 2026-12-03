@@ -9,16 +9,21 @@ from threading import Event
 import pytest
 
 from kkrunner import ExecutionSpec, MemoryRunStore, RunFileState, RunManager, RunState
-from kkrunner.backends import DirectBackend
+from kkrunner.backends import DirectBackend, SupervisedBackend
 
-@pytest.mark.parametrize("stage", ["preprocess", "process", "files"])
+@pytest.mark.parametrize("stage", ["reservation", "preprocess", "validate", "process", "files", "acknowledgement"])
 def test_blocking_work_isolated_from_unrelated_execution(tmp_path, monkeypatch, stage):
     from concurrent.futures import ThreadPoolExecutor
     from kkrunner import RunStore
     from kkrunner.runs.records import RunRecord
 
-    manager = RunManager(RunStore(tmp_path / "history") if stage == "files" else MemoryRunStore())
-    client = execution_configuration(DirectBackend)
+    reserving = stage == "reservation"
+    prelaunch = stage in ("reservation", "preprocess", "validate")
+    acknowledging = stage == "acknowledgement"
+    manager = RunManager(RunStore(tmp_path / "history") if stage in ("files", "acknowledgement") else MemoryRunStore())
+    client = execution_configuration(SupervisedBackend if acknowledging else DirectBackend)
+    if acknowledging:
+        monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
     entered, release = Event(), Event()
 
     def pause(*args):
@@ -29,6 +34,7 @@ def test_blocking_work_isolated_from_unrelated_execution(tmp_path, monkeypatch, 
     source = tmp_path / "input"
     source.write_text("data")
     options = {
+        "reservation": {"preprocess": lambda: pytest.fail("Cancelled reservation reached preprocessing")},
         "preprocess": {"preprocess": pause},
         "process": {"process_result": pause},
     }.get(stage, {})
@@ -37,7 +43,22 @@ def test_blocking_work_isolated_from_unrelated_execution(tmp_path, monkeypatch, 
         input_file=source, output_file="first.out"), tracked=manager, **options)
     second = configured_run(client, ExecutionSpec.from_declarations(
         (sys.executable, "-c", "print('second')"), directory=tmp_path,
-        output_file="second.out"))
+        output_file="second.out"), tracked=manager if acknowledging else False)
+    if acknowledging:
+        from kkrunner.targets import LocalTarget
+        original_call = LocalTarget.call
+        def acknowledge(target, operation, *args, **kwargs):
+            if operation.method == "acknowledge":
+                run = first if args[0] == first.backend_id else second
+                saved = manager.store.get(run.id)
+                assert saved.file_state == RunFileState.DONE and saved.execution.backend_id == args[0]
+                owner = manager.store.observation_lock(saved)
+                assert owner.acquire(blocking=False)
+                owner.release()
+                if run is first:
+                    pause()
+            return original_call(target, operation, *args, **kwargs)
+        monkeypatch.setattr(LocalTarget, "call", acknowledge)
     if stage == "files":
         update = RunRecord.update_files
 
@@ -48,33 +69,66 @@ def test_blocking_work_isolated_from_unrelated_execution(tmp_path, monkeypatch, 
 
         monkeypatch.setattr(RunRecord, "update_files", publish)
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        task = pool.submit(first.run)
+    if reserving:
+        attempting = Event()
+        publish, reserve = first._record_native, manager.reserve
+
+        def slow_cancel(status, **kwargs):
+            if status.state == RunState.CANCELLED:
+                pause()
+            return publish(status, **kwargs)
+
+        def reserve_attempt(*args, **kwargs):
+            attempting.set()
+            return reserve(*args, **kwargs)
+
+        monkeypatch.setattr(first, "_record_native", slow_cancel)
+        monkeypatch.setattr(manager, "reserve", reserve_attempt)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        cancellation = pool.submit(first.cancel) if reserving else None
         owner = None
         try:
-            assert entered.wait(5)
-            owner = manager.store.observation_lock(first.record)
-            assert not owner.acquire(blocking=False)
+            if reserving:
+                assert entered.wait(5)
+            task = pool.submit(first.run, validate_inputs=pause if stage == "validate" else None)
+            assert (attempting if reserving else entered).wait(5)
+            if not reserving and not acknowledging:
+                owner = manager.store.observation_lock(first.record)
+                assert not owner.acquire(blocking=False)
             assert pool.submit(second.run).result(timeout=5).return_code == 0
-            if stage in ("preprocess", "process"):
+            if acknowledging:
+                assert manager.store.get(second.id).file_state == RunFileState.DONE
+                assert not task.done()
+            if prelaunch and not reserving:
+                assert first.state is RunState.NEW
+            if not reserving and (prelaunch or stage == "process"):
                 pool.submit(first.cancel).result(timeout=5)
+            if prelaunch and not reserving:
+                assert first.state is RunState.CANCELLED
+                assert first.file_state is RunFileState.PREPROCESSING
+                assert source.read_text() == "data"
             assert not task.done()
             if owner is not None:
                 assert not owner.acquire(blocking=False)
         finally:
             release.set()
-        if stage == "preprocess":
+        if cancellation is not None:
+            assert cancellation.result(timeout=5) is None
+        if prelaunch:
             with pytest.raises(asyncio.CancelledError):
                 task.result(timeout=5)
         else:
             assert task.result(timeout=5).return_code == 0
     record = manager.store.get(first.id)
-    assert record.state == (RunState.CANCELLED if stage == "preprocess" else RunState.FINISHED)
+    assert first.record == record
+    assert record.state == (RunState.CANCELLED if prelaunch else RunState.FINISHED)
     assert record.file_state == (RunFileState.POSTPROCESSED if stage == "process" else RunFileState.DONE)
     assert not record.is_active
     assert (tmp_path / "second.out").read_text() == "second\n"
-    if stage == "preprocess":
+    if prelaunch:
         assert first.backend_id is None
+        assert source.read_text() == "data"
         assert not (tmp_path / "first.out").exists()
     else:
         assert (tmp_path / "first.out").read_text() == "first\n"
@@ -83,111 +137,3 @@ def test_blocking_work_isolated_from_unrelated_execution(tmp_path, monkeypatch, 
     if owner is not None:
         assert owner.acquire(blocking=False)
         owner.release()
-
-
-def test_cancel_during_reservation_adopts_committed_record(tmp_path, monkeypatch):
-    from kkrunner import RunStore, RunState
-
-    manager = RunManager(RunStore(tmp_path / "history"))
-    entered, release = Event(), Event()
-    original = manager.store.save
-
-    def save(record):
-        saved = original(record)
-        entered.set()
-        assert release.wait(10)
-        return saved
-
-    def preprocess():
-        pytest.fail("A cancelled reservation must not enter preprocessing")
-
-    monkeypatch.setattr(manager.store, "save", save)
-    run = configured_run(execution_configuration(DirectBackend), 
-        ExecutionSpec.from_declarations(
-            (sys.executable, "-c", "print('unexpected')"),directory=tmp_path, output_file="out"),
-        tracked=manager, preprocess=preprocess,
-    )
-
-    async def scenario():
-        task = asyncio.create_task(asyncio.to_thread(run.run))
-        try:
-            assert await asyncio.to_thread(entered.wait, 5)
-            await asyncio.to_thread(run.cancel)
-            await asyncio.sleep(0)
-            assert not task.done()
-        finally:
-            release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
-        record = manager.store.get(run.id)
-        assert not record.is_active
-        assert record.execution.backend_id is None
-        assert record.state == RunState.CANCELLED
-        assert run.record == record
-        assert run.record.store is manager.store
-        assert not (tmp_path / "out").exists()
-        owner = manager.store.observation_lock(record)
-        assert owner.acquire(blocking=False)
-        owner.release()
-
-    asyncio.run(scenario())
-
-
-def test_tracked_submission_does_not_wait_on_record_lock_in_client_loop(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from kkrunner import RunState
-    from kkrunner.support.client_loop import run_on_client_loop_sync
-
-    manager = RunManager(MemoryRunStore())
-    client = execution_configuration(DirectBackend)
-    run = configured_run(client, 
-        ExecutionSpec.from_declarations(
-            (sys.executable, "-c", "print('unexpected')"),directory=tmp_path, output_file="cancelled.out"),
-        tracked=manager,
-        preprocess=lambda: pytest.fail("A cancelled reservation must not enter preprocessing"),
-    )
-    entered, release, reserving = Event(), Event(), Event()
-    publish = run._record_native
-    reserve = manager.reserve
-
-    def slow_cancel(status, **kwargs):
-        if status.state == RunState.CANCELLED:
-            entered.set()
-            assert release.wait(10)
-        return publish(status, **kwargs)
-
-    def reserve_attempt(*args, **kwargs):
-        reserving.set()
-        return reserve(*args, **kwargs)
-
-    monkeypatch.setattr(run, "_record_native", slow_cancel)
-    monkeypatch.setattr(manager, "reserve", reserve_attempt)
-
-    async def ping():
-        return True
-
-    async def scenario():
-        task = asyncio.create_task(asyncio.to_thread(run.run))
-        try:
-            assert await asyncio.to_thread(reserving.wait, 5)
-            assert await asyncio.wait_for(asyncio.to_thread(run_on_client_loop_sync, ping), 3)
-            assert not task.done()
-        finally:
-            release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        cancellation = pool.submit(run.cancel)
-        try:
-            assert entered.wait(5)
-            asyncio.run(scenario())
-        finally:
-            release.set()
-        assert cancellation.result(timeout=5) is None
-    assert run.state == RunState.CANCELLED
-    assert run.record == manager.store.get(run.id)
-    assert not run.record.is_active
-    assert run.backend_id is None
-
-

@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from kkrunner.runs import CorruptRunRecord, ExecutionMetadata, RunRecord, WorkingDirectory
+from kkrunner.runs import ExecutionMetadata, RunRecord, WorkingDirectory
 from kkrunner.runs.records import _RUN_RECORD_SCHEMA_VERSION
 from kkrunner.targets import LocalTarget
 from kkrunner.files import FileEntry, FileManifest
@@ -15,17 +15,10 @@ from kkrunner.files.versions import FileVersion
 from kkrunner import RunFileState, RunState, RunStore
 
 
-@pytest.mark.parametrize("schema_version", [*range(_RUN_RECORD_SCHEMA_VERSION), None,
-                                            float(_RUN_RECORD_SCHEMA_VERSION), str(_RUN_RECORD_SCHEMA_VERSION), 99])
-def test_only_current_run_record_schema_is_supported(schema_version):
-    with pytest.raises(ValueError, match="unsupported schema version"):
-        RunRecord.from_dict({"schema_version": schema_version})
-
-
-@pytest.mark.parametrize("backend_id, backend_name", [
-    (None, "direct"), ("backend-42", "psij"), ("backend-42", "slurm"), (None, "kkrunner"),
+@pytest.mark.parametrize("backend_id, backend_name, empty", [
+    (None, "direct", False), ("backend-42", "psij", False), ("backend-42", "slurm", False), (None, "kkrunner", True),
 ])
-def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backend_id, backend_name):
+def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backend_id, backend_name, empty):
     from kkrunner.backends.config import BackendConfig
     from kkrunner.files import FileMapping
     from kkrunner.targets import SshTarget
@@ -52,11 +45,15 @@ def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backen
     metadata["test"]["task"] = "changed"
     path = tmp_path / "input.dat"
     path.write_text("input")
+    stream = FileEntry(tmp_path / "combined.log", None if target.is_local else "/work/combined.log")
     cache = FileEntry(remote_path="/remote/cache")
     baselines = ((cache.remote_path, FileFingerprint(1, 2, 3, 4, 5, 6)),)
+    diagnostic = FileEntry(tmp_path / "*.out", kind="pattern", availability_state="failed", availability_message="not created")
+    outputs = OutputFiles(failed_declarations=(diagnostic,)) if empty else named_outputs(
+        (FileEntry(tmp_path / "result"),), (cache,), stdout=stream, stderr=stream, cache_baselines=baselines)
     record = replace(record, files=FileManifest(input_declarations=None, input_members=(FileEntry(path, None if target.is_local else "/work/input.dat",
                                                     version=FileVersion.capture(path)),),
-        outputs=OutputFiles(caches=(cache,), cache_baselines=baselines),
+        outputs=outputs,
         mapping=None if target.is_local else FileMapping(tmp_path, "/work")))
     saved = store.save(record)
     data = saved.to_dict()
@@ -72,103 +69,79 @@ def test_current_schema_round_trips_with_one_execution_identity(tmp_path, backen
         with pytest.raises(TypeError, match="immutable"):
             value["items"][0]["value"] = 1
     assert isinstance(loaded.files.inputs[0].version.fingerprint, FileFingerprint)
-    assert isinstance(loaded.files.outputs.cache_baselines[0][1], FileFingerprint)
-
-
-def test_new_record_date_and_explicit_id_validation(tmp_path, monkeypatch):
-    from kkrunner.runs import records
-
-    monkeypatch.setattr(records, "_now", lambda: "2028-02-29T23:59:59+00:00")
-    first = RunRecord.new(directory=tmp_path)
-    second = RunRecord.new(directory=tmp_path)
-    assert first.id.startswith("20280229-")
-    assert len(first.id) == len("20280229-") + 32
-    assert first.id != second.id
-    assert RunRecord.new(directory=tmp_path, run_id="20280229-custom").id == "20280229-custom"
-    for invalid in ("20280228-wrong-day", "20280230-invalid", "legacy", ""):
-        with pytest.raises(ValueError):
-            RunRecord.new(directory=tmp_path, run_id=invalid)
-
-
-@pytest.mark.parametrize("field, name", [
-    ("local_path", "relative"), ("local_path", "/local/../input"),
-    ("remote_path", "~/input"), ("remote_path", "/remote/../input"),
-    ("input_path", "relative"), ("stdin_path", "/local/../input"), ("optional", True),
-])
-def test_file_decoder_rejects_invalid_names_and_roles(field, name):
-    from dataclasses import asdict
-
-    data = asdict(FileManifest(input_declarations=(FileEntry("/local/input", "/remote/input"),),
-                               input_path="/local/input", stdin_path="/local/input"))
-    if field in ("local_path", "remote_path", "optional"):
-        data["input_declarations"][0][field] = name
-    else:
-        data[field] = name
-        with pytest.raises(ValueError, match="literal input declaration"):
-            FileManifest.from_dict(data)
-        data["input_declarations"] = None
-    error = "required literal input declaration" if field == "optional" else "canonical absolute pathname"
-    with pytest.raises(ValueError, match=error):
-        FileManifest.from_dict(data)
-
-
-@pytest.mark.parametrize("role, error", [
-    ("captured_at", "Final capture requires materialized outputs"),
-    ("members", "concrete"), ("caches", "concrete"), ("input_members", "require literal"),
-    ("duplicate-output", "Duplicate recorded result member"), ("duplicate-cache", "Duplicate recorded result member"),
-])
-def test_decoder_rejects_inconsistent_membership(tmp_path, role, error):
-    from dataclasses import asdict
-
-    data = asdict(FileManifest())
-    entry = asdict(FileEntry(tmp_path / "*.cache", kind="pattern"))
-    if role == "captured_at":
-        data["outputs"][role] = "captured"
-    elif role == "input_members":
-        data["input_declarations"] = None
-        data[role] = [entry]
-    else:
-        data["outputs"]["declarations"] = None
-        if role.startswith("duplicate-"):
-            entry = asdict(FileEntry(tmp_path / "out", "/remote/out"))
-            data["outputs"]["members"] = [entry]
-            role = "members" if role == "duplicate-output" else "caches"
-        data["outputs"][role] = [*data["outputs"][role], entry]
-    with pytest.raises(ValueError, match=error):
-        FileManifest.from_dict(data)
-
-
-@pytest.mark.parametrize("empty", [False, True])
-def test_output_and_cache_membership_round_trip_together(tmp_path, empty):
-    from dataclasses import asdict
-
-    stream = FileEntry(tmp_path / "combined.log", "/remote/combined.log")
-    cache = FileEntry(tmp_path / "cache", "/remote/cache")
-    diagnostic = FileEntry(tmp_path / "*.out", kind="pattern", availability_state="failed",
-                           availability_message="not created")
-    outputs = OutputFiles(failed_declarations=(diagnostic,)) if empty else named_outputs(
-        (FileEntry(tmp_path / "result"),), (cache,), stdout=stream, stderr=stream,
-        cache_baselines=((cache.remote_path, FileFingerprint(1, 2, 3, 4, 5, 6)),))
     frozen = selected_outputs(outputs)
     for state in (outputs, frozen, frozen.publish_results(captured_at="captured")):
-        files = FileManifest(outputs=state)
-        restored = FileManifest.from_dict(json.loads(json.dumps(asdict(files))))
+        files = replace(record.files, outputs=state)
+        restored = RunRecord.from_dict(replace(record, files=files).to_dict()).files
         assert restored == files
         if empty:
-            assert not tuple(restored.namespace_entries())
-            assert restored.outputs.first_failed_file == diagnostic
+            assert not restored.outputs.entries and restored.outputs.first_failed_file == diagnostic
         else:
             assert restored.outputs.stdout is restored.outputs.stderr
             if state.captured_at is None:
                 assert isinstance(restored.outputs.cache_baselines[0][1], FileFingerprint)
             else:
-                assert restored.outputs.cache_baselines == ()
+                assert not restored.outputs.cache_baselines
+
+
+@pytest.mark.parametrize("field, value, materialized, error", [
+    ("local_path", "relative", False, "canonical absolute pathname"),
+    ("local_path", "/local/../input", False, "canonical absolute pathname"),
+    ("remote_path", "~/input", False, "canonical absolute pathname"),
+    ("remote_path", "/remote/../input", False, "canonical absolute pathname"),
+    ("input_path", "relative", False, "literal input declaration"),
+    ("stdin_path", "/local/../input", False, "literal input declaration"),
+    ("input_path", "relative", True, "canonical absolute pathname"),
+    ("stdin_path", "/local/../input", True, "canonical absolute pathname"),
+    ("optional", True, False, "required literal input declaration"),
+    ("captured_at", "captured", False, "Final capture requires materialized outputs"),
+    ("members", "pattern", True, "concrete"), ("caches", "pattern", True, "concrete"),
+    ("input_members", "pattern", True, "require literal"),
+    ("members", "duplicate", True, "Duplicate recorded result member"),
+    ("caches", "duplicate", True, "Duplicate recorded result member"),
+    ("pathless", None, False, "location"),
+    *(( "availability", kind, False, "Only concrete file entries") for kind in ("pattern", "tree")),
+])
+def test_file_decoder_rejects_inconsistent_membership(field, value, materialized, error):
+    from dataclasses import asdict
+
+    entry = asdict(FileEntry("/local/input", "/remote/input"))
+    data = asdict(FileManifest())
+    if field == "pathless":
+        entry.update(local_path=None, remote_path=None)
+        data["outputs"]["declarations"] = [entry]
+    elif field == "availability":
+        entry.update(kind=value, availability_state="available")
+        data["outputs"]["declarations"] = [entry]
+    elif field in ("local_path", "remote_path", "optional", "input_path", "stdin_path"):
+        data.update(input_path="/local/input", stdin_path="/local/input",
+                    input_declarations=None if materialized else [entry])
+        if field in ("input_path", "stdin_path"):
+            data[field] = value
+        else:
+            entry[field] = value
+    elif field == "captured_at":
+        data["outputs"][field] = value
+    elif field == "input_members":
+        data.update(input_declarations=None, input_members=[asdict(FileEntry("/local/*.cache", kind="pattern"))])
+    else:
+        outputs = data["outputs"]
+        outputs["declarations"] = None
+        if value == "duplicate":
+            outputs["members"] = [entry]
+            outputs[field] = [*outputs[field], entry]
+        else:
+            outputs[field] = [asdict(FileEntry("/local/*.cache", kind="pattern"))]
+    with pytest.raises(ValueError, match=error):
+        FileManifest.from_dict(data)
 
 
 _MISSING = object()
 
 
 @pytest.mark.parametrize("keys, value, error", [
+    *[(("schema_version",), version, "unsupported schema version") for version in
+      (*range(_RUN_RECORD_SCHEMA_VERSION), None, float(_RUN_RECORD_SCHEMA_VERSION), str(_RUN_RECORD_SCHEMA_VERSION), 99)],
     ((), [], "must be a JSON object"),
     ((), None, "must be a JSON object"),
     ((), 42, "must be a JSON object"),
@@ -195,7 +168,7 @@ _MISSING = object()
     (("execution", "submission_key"), "", "submission_key"),
     (("execution", "directory", "local"), "relative", "canonical absolute"),
     (("execution", "directory", "local"), "/work/../case", "canonical absolute"),
-    (("files", "input_sync"), "unsupported", "input_sync"),
+    *((("files", name), "unsupported", name) for name in ("input_sync", "output_sync")),
     (("files", "outputs", "stdout_index"), 1, "Named stream indices"),
     (("files", "outputs", "caches"), {}, "arrays"),
     (("files", "outputs", "cache_baselines"), [["/work/cache", "invalid"]], "array"),

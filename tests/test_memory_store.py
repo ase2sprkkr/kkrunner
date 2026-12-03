@@ -1,8 +1,5 @@
 """Memory and disk stores share identity rules, not persistence."""
-from kkrunner.backends import DirectBackend
 from tests._helpers import reserve_submitting
-from ._helpers import input_version
-from tests._helpers import execution_configuration, configured_run
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -19,13 +16,49 @@ from kkrunner.files import FileEntry, FileManifest, OutputFiles
 from kkrunner.runs import DuplicateSubmissionError, RunRecord
 
 
-def test_disk_store_updates_do_not_lock_unrelated_records(tmp_path):
+def test_disk_store_updates_do_not_lock_unrelated_records(tmp_path, monkeypatch):
     from threading import Event
     from kkrunner.support.file_locks import FileLock
+    import os
+    from pathlib import Path
 
     store = RunStore(tmp_path / "runs")
     manager = RunManager(store)
     first, second = (store.save(RunRecord.new(store=manager.store, directory=tmp_path)) for _ in range(2))
+    path = store._run_lock_path(first.id)
+    owner, contender = FileLock(path), FileLock(path)
+    opened = []
+    original_open = Path.open
+
+    def track_open(self, *args, **kwargs):
+        file = original_open(self, *args, **kwargs)
+        if self == path:
+            opened.append(file)
+        return file
+
+    def fail(*args):
+        raise OSError("lock operation failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", track_open)
+        if os.name == "nt":
+            import msvcrt
+            patch.setattr(msvcrt, "locking", fail)
+        else:
+            import fcntl
+            patch.setattr(fcntl, "flock", fail)
+        with pytest.raises(OSError, match="lock operation failed"):
+            owner.acquire()
+        assert len(opened) == 1 and opened[0].closed
+    with owner:
+        assert not contender.acquire(blocking=False)
+        contender.release()
+        assert not contender.acquire(blocking=False)
+        with pytest.raises(RuntimeError, match="already acquired"):
+            owner.acquire(blocking=False)
+    assert contender.acquire(blocking=False)
+    assert not owner.acquire(blocking=False)
+    contender.release()
     entered, release = Event(), Event()
 
     def hold_update(current):
@@ -38,7 +71,6 @@ def test_disk_store_updates_do_not_lock_unrelated_records(tmp_path):
         try:
             assert entered.wait(5)
             # The transaction must still exclude a second writer of this ID.
-            contender = FileLock(store._run_lock_path(first.id))
             assert not contender.acquire(blocking=False)
             with store.submission_lock():
                 independent = pool.submit(store._update, second,
@@ -49,27 +81,8 @@ def test_disk_store_updates_do_not_lock_unrelated_records(tmp_path):
         finally:
             release.set()
         assert held.result(timeout=5).message == "first update"
-
-
-def test_atomic_conflicts_between_stores(tmp_path):
-    disk, memory = RunStore(tmp_path / "runs"), MemoryRunStore()
-    a = RunManager(disk, conflict_stores=[memory])
-    b = RunManager(memory, conflict_stores=[disk])
-    files = FileManifest(outputs=OutputFiles(declarations=(FileEntry(str(tmp_path / "out")),), stdout_index=0))
-    barrier = Barrier(2)
-
-    def reserve(manager):
-        record = RunRecord.new(store=manager.store, directory=tmp_path, files=files)
-        barrier.wait(timeout=5)
-        try:
-            return reserve_submitting(manager, record)
-        except DuplicateSubmissionError:
-            return None
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(reserve, (a, b)))
-    assert sum(r is not None for r in results) == 1
-    assert len(disk.runs(active=True)) + len(memory.runs(active=True)) == 1
+    with owner:
+        assert not contender.acquire(blocking=False)
 
 
 @pytest.fixture(params=["disk", "memory"])
@@ -77,129 +90,69 @@ def store(request, tmp_path):
     return RunStore(tmp_path / "store") if request.param == "disk" else MemoryRunStore()
 
 
-def test_store_validates_ids_before_accessing_history(store):
-    for bad_id in ("", "..", "a/b", "a\\b", "legacy-id", "20260230-invalid", "20260101-"):
-        for operation in (store.get, store.observation_lock, store.forget):
-            with pytest.raises(ValueError):
-                operation(bad_id)
-    assert not store.runs()
-    if store.durable:
-        record = RunRecord.new(store=store, directory=store.directory)
-        for operation in (lambda: store.get(record.id), lambda: store.forget(record.id),
-                          lambda: record.update_native(ExecutionStatus(RunState.RUNNING))):
-            with pytest.raises(FileNotFoundError):
-                operation()
-        assert not store.directory.exists()
-        store.directory.mkdir()
-        assert not tuple(store.active_records()) and not store._layout_marker.exists()
-
-
-@pytest.mark.parametrize("by_id, operation", [(True, "collect_files"), (False, "collect_files"), (True, "forget")])
-def test_history_edits_respect_ownership_and_current_record(store, tmp_path, monkeypatch, by_id, operation):
-    manager = RunManager(store)
-    record = store.save(RunRecord.new(store=store, directory=tmp_path))
-    stale = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted("native"))
-    current = save_snapshot(stale, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0)
-    reference = stale.id if by_id else stale
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("Local completed history requires neither backend nor transfer")
-
-    monkeypatch.setattr("kkrunner.support.client_loop._client_loop", unexpected)
-    monkeypatch.setattr("kkrunner.targets.implementations.ssh.target.SshTarget.call_stream", unexpected)
-    with store.observation_lock(stale), pytest.raises(RuntimeError, match="live client"):
-        getattr(manager, operation)(reference)
-    assert store.get(stale.id) == current
-    assert getattr(manager, operation)(reference) == current
-    assert store.runs() == (() if operation == "forget" else (current,))
-
-
-def test_foreign_attach_observes_and_completes_in_own_store(tmp_path):
-    import sys
-    from kkrunner import ExecutionSpec, Run
-
-    disk, memory = RunStore(tmp_path / "runs"), MemoryRunStore()
-    a, b = RunManager(disk), RunManager(memory)
-    marker, gate = tmp_path / "done", tmp_path / "gate"
-    spec = ExecutionSpec.from_declarations(
-        (sys.executable, "-c",
-         "import pathlib,time; gate=pathlib.Path(%r); deadline=time.monotonic()+8; "
-         "exec('while not gate.exists() and time.monotonic()<deadline: time.sleep(.02)'); "
-         "pathlib.Path(%r).write_text('done')" % (str(gate), str(marker))),directory=str(tmp_path), output_file=str(tmp_path / "out"))
-    disk.save(RunRecord.new(store=a.store, directory=tmp_path, run_id=dated_id("same")))
-    run = configured_run(execution_configuration(DirectBackend), spec, tracked=b,
-                     detached=True, run_id=dated_id("same"))
-    run.submit()
-    try:
-        record = memory.get(run.id)
-        assert not record.state.is_terminal and record.detached
-        attached = a.attach(record)
-        gate.touch()
-        attached.wait()
-        assert memory.get(dated_id("same")).state == RunState.FINISHED
-        assert disk.get(dated_id("same")).state == RunState.NEW
-        assert marker.exists()
-    finally:
-        gate.touch()
-
-
-def test_attach_is_lazy_and_failed_wait_releases_ownership_for_retry(store, tmp_path, monkeypatch):
-    manager = RunManager(store)
-    from kkrunner.runs import run as run_module
-    client = execution_configuration(DirectBackend)
-    record = store.save(RunRecord.new(store=store, directory=tmp_path,
-        target=client.target, backend=client.backend, detached=True))
-    stale = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted("native"))
-    owner = store.observation_lock(stale)
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("Attachment must not query the backend")
-
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", unexpected)
-    with owner:
-        with pytest.raises(ValueError, match="processing"):
-            manager.attach(stale, process_result=lambda outcome: outcome)
-        attached = manager.attach(stale)
-        with pytest.raises(RuntimeError, match="A live client owns this run"):
-            attached.wait()
-
-    with monkeypatch.context() as patch:
-        patch.setattr("kkrunner.client.backend_execution.status_executions",
-                      lambda *args: ((0, ExecutionStatus(RunState.RUNNING)),))
-        patch.setattr(run_module, "finish_files",
-                      lambda *a, **k: pytest.fail("Failed native observation must not collect files"))
-        def fail_observer(**kwargs):
-            raise OSError("observer configuration failed")
-        patch.setattr(attached, "_configure_observation", fail_observer)
-        with pytest.raises(OSError, match="observer configuration failed"):
-            attached.wait()
-    assert owner.acquire(blocking=False)
-    owner.release()
-    save_snapshot(stale, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0)
-    assert manager.attach(stale).wait().return_code == 0
-    assert owner.acquire(blocking=False)
-    owner.release()
-
-
-def test_only_save_creates_record_and_forget_never_deletes_files(store, tmp_path):
+def test_only_save_creates_record_and_forget_never_deletes_files(store, tmp_path, monkeypatch):
     from kkrunner.runs import ActiveRunDeletionError
 
     manager = RunManager(store)
     path = tmp_path / "answer.out"
     path.write_text("keep")
-    record = RunRecord.new(store=store, directory=tmp_path,
-        files=FileManifest(outputs=OutputFiles(declarations=(FileEntry(path),))))
+    from kkrunner.runs import records
 
-    def absent():
-        for operation in (lambda: record.update_native(ExecutionStatus(RunState.RUNNING)),
-                          lambda: manager.collect_files(record),
-                          lambda: store.forget(record.id, force=True)):
+    with monkeypatch.context() as patch:
+        patch.setattr(records, "_now", lambda: "2028-02-29T23:59:59+00:00")
+        record = RunRecord.new(store=store, directory=tmp_path,
+            files=FileManifest(outputs=OutputFiles(declarations=(FileEntry(path),))))
+        assert record.id.startswith("20280229-") and len(record.id) == 41
+        assert RunRecord.new(directory=tmp_path).id != record.id
+        assert RunRecord.new(directory=tmp_path, run_id="20280229-custom").id == "20280229-custom"
+        for invalid in ("20280228-wrong-day", "20280230-invalid", "legacy", ""):
+            with pytest.raises(ValueError):
+                RunRecord.new(directory=tmp_path, run_id=invalid)
+
+    for bad_id in ("", "..", "a/b", "a\\b", "legacy-id", "20260230-invalid", "20260101-"):
+        for operation in (store.get, store.observation_lock, store.forget):
+            with pytest.raises(ValueError):
+                operation(bad_id)
+
+    def absent(*, collect=True):
+        operations = [lambda: store.get(record.id),
+                      lambda: record.update_native(ExecutionStatus(RunState.RUNNING)),
+                      lambda: store.forget(record.id, force=True)]
+        if collect:
+            operations.append(lambda: manager.collect_files(record))
+        for operation in operations:
             with pytest.raises(FileNotFoundError):
                 operation()
         assert store.runs() == ()
 
-    absent()
+    absent(collect=False)
+    if store.durable:
+        assert not store.directory.exists()
+        store.directory.mkdir()
+        assert not tuple(store.active_records()) and not store._layout_marker.exists()
+    with pytest.raises(FileNotFoundError):
+        manager.collect_files(record)
+    if store.durable:
+        peer = RunStore(store.directory)
+        save = store.save
+
+        def create_before_save(candidate, **kwargs):
+            peer.save(replace(record, state=RunState.FAILED, file_state=RunFileState.DONE))
+            return save(candidate, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "save", create_before_save)
+            with pytest.raises(ValueError, match="already exists"):
+                manager.reserve(record)
+        published = peer.get(record.id)
+        assert published.state == RunState.FAILED
+        peer.forget(published)
     saved = store.save(record)
+    from kkrunner.backends.contracts import SubmissionNotStarted
+    from kkrunner import ExecutionSpec, Run
+    with pytest.raises(SubmissionNotStarted, match="observation-only"):
+        Run(record=saved, spec=ExecutionSpec.from_declarations(("unused",), directory=tmp_path)).run()
+    assert store.get(saved.id) == saved
     with pytest.raises(ValueError, match="already exists"):
         store.save(saved)
     with pytest.raises(ActiveRunDeletionError, match="Use force=True"):
@@ -220,59 +173,35 @@ def test_only_save_creates_record_and_forget_never_deletes_files(store, tmp_path
         replacement = manager.reserve(proposed)
     manager.forget(replacement, force=True)
     absent()
-    # A new terminal record with the same pathname can be forgotten without force.
-    terminal = store.save(replace(RunRecord.new(directory=tmp_path, files=record.files),
-                                  state=RunState.FINISHED, file_state=RunFileState.DONE))
-    assert manager.forget(terminal.id) == terminal
-    assert path.read_text() == "keep"
-
-
-def test_reused_id_rejects_stale_record(store, tmp_path, monkeypatch):
-    manager = RunManager(store)
-    old = store.save(RunRecord.new(store=manager.store, directory=tmp_path, run_id=dated_id("reused")))
-    store.forget(old, force=True)
-    new = store.save(replace(RunRecord.new(store=manager.store, directory=tmp_path, run_id=old.id),
-                             created_at=old.created_at[:10] + "T00:00:00+00:00"))
-    with pytest.raises(ValueError, match="different persistent identity"):
-        store._update(old, lambda current: pytest.fail("Stale record reached updater"))
-    with pytest.raises(ValueError, match="different persistent identity"):
-        manager.collect_files(old)
-    with pytest.raises(ValueError, match="different persistent identity"):
-        store.forget(old, force=True)
+    # Reusing a deleted identity must not permit the old snapshot to update the replacement.
+    stale = store.save(replace(RunRecord.new(directory=tmp_path, files=record.files, run_id=record.id),
+                               created_at=record.created_at[:10] + "T00:00:00+00:00"))
+    for operation in (lambda: store._update(record, lambda _: pytest.fail("Stale record reached updater")),
+                      lambda: manager.collect_files(record), lambda: store.forget(record, force=True)):
+        with pytest.raises(ValueError, match="different persistent identity"):
+            operation()
     with monkeypatch.context() as patch:
         patch.setattr(store, "get", lambda *_: pytest.fail("Validate identities before reading"))
         patch.setattr("kkrunner.client.backend_execution.status_executions", lambda *_: pytest.fail("No backend query"))
         with pytest.raises(ValueError, match="different persistent identity"):
-            manager.refresh((old, new))
-    assert store.get(new.id) == new
+            manager.refresh((record, stale))
+    assert store.get(stale.id) == stale
+    terminal = save_snapshot(stale, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0)
 
+    def unexpected(*args, **kwargs):
+        pytest.fail("Local completed history requires neither backend nor transfer")
 
-@pytest.mark.parametrize("active", [None, False, "unordered"])
-def test_history_listing_uses_latest_state_when_run_moves_during_scan(tmp_path, monkeypatch, active):
-    directory = tmp_path / "runs"
-    reader = RunStore(directory)
-    writer = RunStore(directory)
-    manager = RunManager(writer)
-    running = save_snapshot(
-        manager.store.save(RunRecord.new(store=manager.store, directory=tmp_path)), state=RunState.RUNNING,
-    )
-    enumerate_records = reader._records_in_directory
-    completed = []
-
-    def observe(directory, **kwargs):
-        records = tuple(enumerate_records(directory, **kwargs))
-        if directory == reader._active_directory:
-            assert records == (running,)
-            completed.append(save_snapshot(
-                running, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0,
-            ))
-        return records
-
-    monkeypatch.setattr(reader, "_records_in_directory", observe)
-    observed = tuple(reader.iter_records()) if active == "unordered" else reader.runs(active=active)
-    assert observed == tuple(completed) and len(completed) == 1
-    assert not observed[0].is_active
-
+    monkeypatch.setattr("kkrunner.support.client_loop._client_loop", unexpected)
+    monkeypatch.setattr("kkrunner.targets.implementations.ssh.target.SshTarget.call_stream", unexpected)
+    with store.observation_lock(stale):
+        for operation, reference in ((manager.collect_files, stale), (manager.collect_files, stale.id),
+                                     (manager.forget, stale.id)):
+            with pytest.raises(RuntimeError, match="live client"):
+                operation(reference)
+        assert store.get(stale.id) == terminal
+    assert manager.collect_files(stale) == manager.collect_files(stale.id) == terminal
+    assert manager.forget(terminal.id) == terminal
+    assert path.read_text() == "keep"
 
 
 @pytest.mark.parametrize("memory", [False, True])
@@ -280,10 +209,13 @@ def test_history_order_filters_and_limits_with_timestamp_ties(tmp_path, memory):
     store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
     records = []
     for day, hour, running in ((3, 0, True), (1, 0, False), (2, 17, True), (2, 12, False),
-                               (2, 12, True), (2, 12, False), (3, 0, False), (1, 8, True)):
+                               (2, 12, True), (2, 12, False), (3, 0, False), (1, 8, True),
+                               (1, 12, False), (3, 12, False)):
         timestamp = f"2026-01-{day:02d}T{hour:02d}:00:00+00:00"
-        record = store.save(replace(RunRecord.new(store=store, directory=tmp_path),
-                                    id=dated_id(created_at=timestamp), created_at=timestamp))
+        identity = dated_id(created_at=timestamp)
+        record = store.save(replace(RunRecord.new(store=store, directory=tmp_path,
+            files=FileManifest(outputs=OutputFiles(declarations=(FileEntry(tmp_path / identity),)))),
+            id=identity, created_at=timestamp))
         if not running:
             record = save_snapshot(record, state=RunState.FINISHED, file_state=RunFileState.DONE, return_code=0)
         records.append(record)
@@ -300,18 +232,51 @@ def test_history_order_filters_and_limits_with_timestamp_ties(tmp_path, memory):
                 assert store.runs(active=active, newest=newest, limit=limit) == expected[:limit]
     with pytest.raises(ValueError):
         store.runs(limit=-1)
+    if not memory:
+        from kkrunner.runs import CorruptRunRecord
+
+        running = next(record for record in records if record.is_active)
+        for newest in (False, True):
+            history = store.runs(active=False, newest=newest)
+            good, bad, *_, skipped = history
+            bad_path, skipped_path = store._path(bad), store._path(skipped)
+            original = {path: path.read_bytes() for path in (bad_path, skipped_path)}
+            try:
+                skipped_path.write_text("invalid json")
+                assert good in store.runs(active=False, newest=newest, limit=2)
+                assert running in store.runs(active=True)
+                running = store._update(running, lambda current: replace(current, message=str(newest)))
+                proposed = RunRecord.new(directory=tmp_path, files=running.files)
+                assert RunManager(store).conflicts(proposed) == (running,)
+                bad_path.write_text("invalid json")
+                with pytest.raises(CorruptRunRecord):
+                    store.runs(active=False, newest=newest, limit=1)
+                errors = []
+                assert store.runs(active=False, newest=newest, limit=1, on_error=errors.append) == (good,)
+                assert [error.path for error in errors] == [bad_path]
+            finally:
+                for path, data in original.items():
+                    path.write_bytes(data)
 
 
 @pytest.mark.parametrize("memory", [False, True])
-def test_reservations_bind_only_on_success_and_distinguish_store_identity(tmp_path, memory):
+def test_reservations_bind_only_on_success_and_distinguish_store_identity(tmp_path, monkeypatch, memory):
     store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
     foreign = MemoryRunStore()
     manager = RunManager(store, conflict_stores=[foreign])
     files = FileManifest(outputs=OutputFiles(declarations=(FileEntry(tmp_path / "out"),), stdout_index=0))
     proposed = RunRecord.new(directory=tmp_path, run_id=dated_id("same"), files=files)
     active = reserve_submitting(RunManager(foreign), RunRecord.new(directory=tmp_path, run_id=proposed.id, files=files))
-    with pytest.raises(DuplicateSubmissionError) as exc:
-        reserve_submitting(manager, proposed)
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "refresh", lambda *a, **k: pytest.fail("Reservation must not refresh another run"))
+        with patch.context() as interrupted:
+            def stop_scan(*args, **kwargs):
+                raise KeyboardInterrupt("reservation interrupted")
+            interrupted.setattr(store, "active_records", stop_scan)
+            with pytest.raises(KeyboardInterrupt, match="reservation interrupted"):
+                reserve_submitting(manager, proposed)
+        with pytest.raises(DuplicateSubmissionError) as exc:
+            reserve_submitting(manager, proposed)
     assert exc.value.record is proposed
     assert exc.value.conflicts == manager.conflicts(proposed) == (active,)
     assert proposed.store is None and not store.runs()
@@ -330,22 +295,30 @@ def test_reservations_bind_only_on_success_and_distinguish_store_identity(tmp_pa
     with pytest.raises(DuplicateSubmissionError) as error:
         third.reserve(proposed)
     assert set(error.value.file_conflicts) == {saved.key, peer.key}
+    manager.forget(saved, force=True)
+    manager.forget(peer, force=True)
 
+    if not memory:
+        barrier = Barrier(2)
 
-@pytest.mark.parametrize("operation, by_id", [
-    ("attach", False), ("forget", True), ("retry_postprocessing", False),
-])
-def test_history_ownership_requires_a_store(tmp_path, operation, by_id):
-    manager = RunManager()
-    record = RunRecord.new(directory=tmp_path)
-    with pytest.raises(RuntimeError, match="No run store is configured"):
-        args = (lambda outcome: outcome,) if operation == "retry_postprocessing" else ()
-        getattr(manager, operation)(record.id if by_id else record, *args)
+        def reserve(concurrent):
+            record = RunRecord.new(directory=tmp_path, files=files)
+            barrier.wait(timeout=5)
+            try:
+                return reserve_submitting(concurrent, record)
+            except DuplicateSubmissionError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(reserve, (manager, RunManager(foreign, conflict_stores=[store]))))
+        assert sum(record is not None for record in results) == 1
+        assert len(store.runs(active=True)) + len(foreign.runs(active=True)) == 1
 
 
 @pytest.mark.parametrize("memory", [False, True])
-def test_foreign_history_operations_use_record_owner(tmp_path, memory):
+def test_foreign_history_operations_use_record_owner(tmp_path, memory, monkeypatch):
     from kkrunner.execution import FailurePhase
+    from tests._helpers import selected_outputs
 
     disk, transient = RunStore(tmp_path / "runs"), MemoryRunStore()
     owner, other = (transient, disk) if memory else (disk, transient)
@@ -354,19 +327,45 @@ def test_foreign_history_operations_use_record_owner(tmp_path, memory):
     output.write_text("finished")
     files = FileManifest(outputs=OutputFiles(declarations=(FileEntry(output),), stdout_index=0))
     record = owner.save(RunRecord.new(store=owner, directory=tmp_path, run_id=dated_id("same"),
-                                      files=files, processing_required=True))
+                                      files=files, processing_required=True, detached=True))
     unrelated = other.save(RunRecord.new(store=other, directory=tmp_path, run_id=record.id))
+    unbound = RunRecord.from_dict(record.to_dict())
+    empty = RunManager()
+    for operation in (lambda: empty.attach(unbound), lambda: empty.forget(record.id),
+                      lambda: empty.retry_postprocessing(unbound, lambda outcome: outcome)):
+        with pytest.raises(RuntimeError, match="No run store is configured"):
+            operation()
     with pytest.raises(ValueError, match="store-bound RunRecords"):
-        manager.refresh((RunRecord.from_dict(record.to_dict()),))
-    ended = record.update_native(ExecutionStatus(RunState.RUNNING), backend_id="native").update_native(
-        ExecutionStatus(RunState.FINISHED, return_code=0))
-    completed = manager.collect_files(ended)
+        manager.refresh((unbound,))
+    running = record.update_native(ExecutionStatus(RunState.RUNNING), backend_id="native")
+    owner_manager = RunManager(owner)
+    with monkeypatch.context() as patch:
+        def unexpected(*args, **kwargs):
+            pytest.fail("Attachment must not query the backend")
+
+        patch.setattr("kkrunner.client.backend_execution.status_executions", unexpected)
+        with owner.observation_lock(running):
+            with pytest.raises(ValueError, match="processing"):
+                manager.attach(unrelated, process_result=lambda outcome: outcome)
+            for accessor in (manager, owner_manager):
+                attached = accessor.attach(running)
+                with pytest.raises(RuntimeError, match="A live client owns this run"):
+                    attached.wait()
+        patch.setattr("kkrunner.client.backend_execution.status_executions",
+                      lambda *args: ((0, ExecutionStatus(RunState.RUNNING)),))
+        def fail_observer(**kwargs):
+            raise OSError("observer configuration failed")
+        patch.setattr(attached, "_configure_observation", fail_observer)
+        with pytest.raises(OSError, match="observer configuration failed"):
+            attached.wait()
+    ended = running.update_native(ExecutionStatus(RunState.FINISHED, return_code=0))
+    failed_download = save_snapshot(ended, file_state=RunFileState.FAILED, file_failure_phase=FailurePhase.DOWNLOAD,
+        files=ended.files.with_outputs(selected_outputs(ended.files.outputs)))
+    completed = manager.collect_files(failed_download)
     assert owner.get(record.id) == completed and completed.file_state == RunFileState.READY
     failed = completed.update_files(file_state=RunFileState.FAILED,
         file_failure_phase=FailurePhase.POSTPROCESSING, file_message="parser failed")
     processed, result = manager.retry_postprocessing(failed, lambda outcome: "parsed")
     assert result == "parsed" and processed.file_state == RunFileState.POSTPROCESSED
-    assert RunManager().retrieve_result_files(processed).store is owner
+    assert empty.retrieve_result_files(processed).store is owner
     assert other.get(record.id) == unrelated
-
-

@@ -15,7 +15,9 @@ from kkrunner.client import backend_execution
 from kkrunner.client.file_access import download_result_files, plan_result_downloads
 from kkrunner.files.transport import requires_file_transfer
 from kkrunner.files.queries import ensure_directories
-from kkrunner.files.versions import FileState, directory_state
+from kkrunner.files.fingerprints import FileFingerprint
+from kkrunner.files.paths import directory_entry_path
+from kkrunner.files.versions import FileState, FileVersion, FileVersionCaptureError, directory_state
 from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunFileState
 from kkrunner.runs.conflicts import FileReference, FileReservation, filesystem_namespace
 
@@ -39,11 +41,11 @@ def _historical_files(files, *, include_outputs=True):
     """Select literal restoration requests and their recorded content evidence."""
     captured = files.outputs.captured_at is not None
     restore_captured = captured and include_outputs
-    paths, versions, result_paths, directories = {}, {}, {}, {}
-
+    paths, versions, result_paths, directories = {}, {}, {}, []
+    for entry in files.versioned_entries():
+        versions.setdefault(entry.local_path, entry.version)
     for entry in files.input_members:
         if entry.version is not None:
-            versions.setdefault(entry.local_path, entry.version)
             paths.setdefault(entry.local_path, (entry, False))
     if not captured and not paths:
         paths.update((entry.local_path, (entry, True))
@@ -51,21 +53,18 @@ def _historical_files(files, *, include_outputs=True):
 
     outputs = (entry for entry in files.outputs.entries if entry.local_path is not None)
     if restore_captured:
-        # Keep inputs in their original positions; append outputs in path order.
         outputs = sorted(outputs, key=lambda entry: Path(entry.local_path))
     for entry in outputs:
         path = entry.local_path
         unconfirmed = entry.availability_state in ("pending", "failed")
         if entry.kind == "file":
-            result_paths[path] = result_paths.get(path, False) or (restore_captured and unconfirmed)
-            if entry.version is not None:
-                versions[path] = entry.version
+            result_paths[path] = restore_captured and unconfirmed
             if include_outputs and (not captured or entry.version is not None):
                 paths[path] = entry, not captured
         elif entry.kind == "directory" and restore_captured and (
                 unconfirmed or entry.availability_state == "available"
                 and directory_state(path) is FileState.MISSING):
-            directories[path] = entry
+            directories.append(path)
 
     requests = []
     for path, (entry, declared) in paths.items():
@@ -78,7 +77,6 @@ def _historical_files(files, *, include_outputs=True):
         if missing or (result_paths.get(path) and (version := versions.get(path)) is not None and version.digest is not None):
             requests.append((entry, not missing))
     result_paths.update((entry.local_path, False) for entry in files.outputs.caches if entry.kind == "file")
-    result_paths.update(directories)
     return requests, versions, result_paths, directories
 
 
@@ -123,27 +121,36 @@ def retrieve_result_files(record, *, reserve):
         facts = {"availability": (state, message)}
         updates.update((member.local_path, facts) for member in members if member.local_path in result_paths)
 
+    verification = {path: transfers.pop(path) for path in tuple(transfers) if transfers[path][0] is None}
     reservation = FileReservation(
-        local=(frozenset(FileReference(path) for path, (remote, _, _) in transfers.items() if remote is None),
-               frozenset(FileReference(path) for path, (remote, _, _) in transfers.items() if remote is not None) |
+        local=(frozenset(map(FileReference, verification)),
+               frozenset(map(FileReference, transfers)) |
                frozenset(FileReference(path, directory=True) for path in directories)),
-        target=(frozenset(FileReference(remote) for remote, _, _ in transfers.values() if remote is not None), frozenset()),
+        target=(frozenset(FileReference(remote) for remote, _, _ in transfers.values()), frozenset()),
         namespace=filesystem_namespace(record),
     )
     with reserve(reservation, owner=record.store):
         try:
             # Restore only recorded literal directories; never walk the target.
-            for path, entry in directories.items():
+            for path in directories:
                 try:
                     ensure_directories((path,), root=mapping.local_root)
                 except (OSError, ValueError) as exc:
-                    mark((entry,), "failed", str(exc))
+                    updates[path] = {"availability": ("failed", str(exc))}
                 else:
-                    mark((entry,), "available")
+                    updates[path] = {"availability": ("available", None)}
+            for path, (_, expected, aliases) in verification.items():
+                try:
+                    if directory_entry_path(path) != path or expected is None:
+                        raise FileVersionCaptureError(f"Cannot verify historical file: {path}")
+                    FileVersion.capture(path, expected=FileVersion(None, expected),
+                                        fingerprint=FileFingerprint.from_stat(os.lstat(path)))
+                except (OSError, ValueError) as exc:
+                    mark(aliases, "failed", str(exc))
+                else:
+                    mark(aliases, "available")
             download_result_files(
-                record.execution.target, transfers,
-                source_directory=mapping.remote_root,
-                destination_directory=mapping.local_root,
+                record.execution.target, mapping, transfers,
                 overwrite=False, best_effort=True, digest=False, mark=mark,
             )
         finally:

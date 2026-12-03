@@ -36,26 +36,12 @@ def _save_while_locked(directory, project_id, started, finished):
     finished.set()
 
 
-def test_relative_repository_keeps_projects_and_run_store_in_same_namespace(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    repository = ProjectRepository("projects")
-    project = repository.create("Original")
-    other = tmp_path / "other"
-    other.mkdir()
-    monkeypatch.chdir(other)
-
-    assert repository.project(project.id) == project
-    saved = repository.save(project.modify(name="Updated"))
-    assert ProjectRepository(tmp_path / "projects").project(project.id) == saved
-    assert repository.run_store.directory == tmp_path.resolve() / "projects_runs"
-    assert not (other / "projects").exists()
-
-
-
-def test_repository_validates_parent_and_persists_declared_schema(tmp_path):
+def test_repository_validates_parent_and_persists_declared_schema(tmp_path, monkeypatch):
     from uuid import UUID
 
-    repository = ProjectRepository(tmp_path / "projects")
+    monkeypatch.chdir(tmp_path)
+    repository = ProjectRepository("projects")
+    assert repository.projects() == () and not repository.directory.exists()
     parent = repository.create("Parent", directory=tmp_path / "parent")
     (tmp_path / "child").symlink_to(tmp_path / "physical", target_is_directory=True)
     child = repository.create("Child", parent_id=str(UUID(parent.id)).upper(), directory=tmp_path / "child")
@@ -73,7 +59,14 @@ def test_repository_validates_parent_and_persists_declared_schema(tmp_path):
                                     ({"directory": 123}, TypeError, "directory")):
         with pytest.raises(error, match=message):
             child.modify(**changes)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    assert repository.project(parent.id) == parent
     saved = repository.save(parent.modify(name="Renamed", directory=None))
+    assert ProjectRepository(tmp_path / "projects").project(parent.id) == saved
+    assert repository.run_store.directory == tmp_path.resolve() / "projects_runs"
+    assert not (other / "projects").exists()
     assert set(repository.projects()) == {saved, child}
     records = {path.stem: json.loads(path.read_text()) for path in repository.directory.glob("*.json")}
     assert records == {
@@ -82,62 +75,79 @@ def test_repository_validates_parent_and_persists_declared_schema(tmp_path):
         child.id: {"schema_version": 2, "id": child.id, "generation": 1,
                    "name": "Child", "parent_id": parent.id, "directory": str(tmp_path / "child")},
     }
+    path = repository._json_path(child.id)
+    original = path.read_bytes()
+    for fields in ({"schema_version": 2.0}, {"schema_version": "2"}, {"generation": True}, {"generation": 1.0}):
+        path.write_text(json.dumps(json.loads(original) | fields))
+        invalid = path.read_bytes()
+        with pytest.raises(ProjectRepositoryError):
+            repository.project(child.id)
+        assert path.read_bytes() == invalid
+    path.write_bytes(original)
+    previous = path.stat()
+    assert repository.save(child) == child
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == (previous.st_ino, previous.st_mtime_ns)
+    edited = child.modify(name="Edited", parent_id=None, directory=tmp_path / "work")
+    newer = ProjectRepository(repository.directory).save(edited)
+    assert newer.generation == child.generation + 1
+    assert (newer.name, newer.parent_id, newer.directory) == (edited.name, edited.parent_id, edited.directory)
+    stale = child.modify(name="Stale")
+    with pytest.raises(ProjectConflictError) as error:
+        repository.save(stale)
+    assert error.value.current == newer
+    assert repository.save(edited, overwrite=True) == newer
+    overwritten = repository.save(stale, overwrite=True)
+    assert overwritten.generation == newer.generation + 1
+    assert (overwritten.name, overwritten.parent_id, overwritten.directory) == (stale.name, stale.parent_id, stale.directory)
+    assert set(repository.projects()) == {saved, overwritten}
+    from kkrunner.support.file_locks import FileLock
+
+    def denied(self, *, blocking=True):
+        raise PermissionError("lock denied")
+
+    monkeypatch.setattr(FileLock, "acquire", denied)
+    with pytest.raises(ProjectRepositoryError, match="Cannot lock project repository") as exc:
+        repository.save(overwritten.modify(name="Denied"))
+    assert isinstance(exc.value.__cause__, PermissionError)
+    assert repository.project(overwritten.id) == overwritten
 
 
-def test_repository_lock_serializes_generation_check_and_write(tmp_path):
-    if multiprocessing.get_start_method(allow_none=True) == "spawn":
-        pytest.skip("lock timing test relies on inherited process primitives")
-    repository = ProjectRepository(tmp_path / "projects")
-    project = repository.create("Original")
-    started = multiprocessing.Event()
-    finished = multiprocessing.Event()
-    with repository._hierarchy_lock():
-        process = multiprocessing.Process(
-            target=_save_while_locked, args=(repository.directory, project.id, started, finished)
-        )
-        process.start()
-        assert started.wait(timeout=2)
-        time.sleep(0.1)
-        assert not finished.is_set()
-    process.join(timeout=3)
-    assert process.exitcode == 0
-    assert finished.is_set()
-    assert repository.project(project.id).name == "Worker"
-
-
-def test_empty_repository_listing_does_not_create_directory(tmp_path):
-    directory = tmp_path / "projects"
-    repository = ProjectRepository(directory)
-    assert repository.projects() == ()
-    assert not directory.exists()
-
-
-def test_forest_listing_serializes_with_hierarchy_changes(tmp_path):
+def test_hierarchy_lock_serializes_reader_and_cross_process_writer(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    writer = ProjectRepository(tmp_path / "projects")
-    reader = ProjectRepository(writer.directory)
-    parent = writer.create("Parent")
-    child = writer.create("Child", parent_id=parent.id)
-    started, finished = Event(), Event()
+    repository = ProjectRepository(tmp_path / "projects")
+    parent = repository.create("Parent")
+    child = repository.create("Child", parent_id=parent.id)
+    reader = ProjectRepository(repository.directory)
+    started, finished = multiprocessing.Event(), multiprocessing.Event()
+    reader_started = Event()
+    process = multiprocessing.Process(target=_save_while_locked,
+        args=(repository.directory, parent.id, started, finished))
 
     def read():
-        started.set()
-        try:
-            return reader.projects()
-        finally:
-            finished.set()
+        reader_started.set()
+        return reader.projects()
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with writer._hierarchy_lock():
-            future = pool.submit(read)
-            assert started.wait(2)
-            assert not finished.wait(0.1)
-            # Simulate the metadata publication of a leaf deletion while
-            # holding the same hierarchy lock as delete().
-            writer._json_path(child.id).unlink()
-        assert future.result(timeout=3) == (parent,)
+        try:
+            with repository._hierarchy_lock():
+                process.start()
+                assert started.wait(5)
+                future = pool.submit(read)
+                assert reader_started.wait(2)
+                assert not finished.wait(.1) and not future.done()
+                repository._json_path(child.id).unlink()
+            observed, = future.result(timeout=5)
+            process.join(timeout=5)
+            assert process.exitcode == 0 and finished.is_set()
+        finally:
+            if process.pid is not None and process.is_alive():
+                process.terminate()
+                process.join()
+    updated = repository.project(parent.id)
+    assert updated.name == "Worker" and updated.generation == parent.generation + 1
+    assert observed in (parent, updated)
 
 
 def test_move_validates_parent_chain_and_rejects_cycles(tmp_path):
@@ -156,41 +166,17 @@ def test_move_validates_parent_chain_and_rejects_cycles(tmp_path):
     # Detaching a child does not require checking any other project.
     detached = repository.save(moved.modify(parent_id=None))
     assert detached.parent_id is None
-
-
-def test_project_mutation_reports_hierarchy_lock_failure_without_writing(tmp_path, monkeypatch):
-    from kkrunner.support.file_locks import FileLock
-
-    repository = ProjectRepository(tmp_path / "projects")
-    project = repository.create("Original")
-
-    def denied(self, *, blocking=True):
-        raise PermissionError("lock denied")
-
-    monkeypatch.setattr(FileLock, "acquire", denied)
-    with pytest.raises(ProjectRepositoryError, match="Cannot lock project repository") as exc:
-        repository.save(project.modify(name="Changed"))
-    assert isinstance(exc.value.__cause__, PermissionError)
-    assert repository.project(project.id) == project
-
-
-def test_delete_leaf_does_not_depend_on_unrelated_hierarchy_validity(tmp_path):
-    repository = ProjectRepository(tmp_path / "projects")
-    root = repository.create("Root")
-    parent = repository.create("Parent", parent_id=root.id)
-    leaf = repository.create("Leaf", parent_id=parent.id)
     with pytest.raises(ProjectDeleteError, match="Root"):
         repository.delete(root.id, expected_generation=root.generation)
-    # A broken, unrelated parent link must not prevent a safe leaf deletion.
     _write_project(repository.directory, ROOT_A, parent_id=ROOT_B)
     with pytest.raises(ProjectRepositoryError, match="missing parent"):
         repository.projects()
     with pytest.raises(ProjectDeleteError, match="child"):
-        repository.delete(parent.id, expected_generation=parent.generation)
-    repository.delete(leaf.id, expected_generation=leaf.generation)
+        repository.delete(detached.id, expected_generation=detached.generation)
+    repository.delete(grandchild.id, expected_generation=grandchild.generation)
     with pytest.raises(KeyError):
-        repository.project(leaf.id)
-    assert repository.project(parent.id) == parent
+        repository.project(grandchild.id)
+    assert repository.project(detached.id) == detached
     assert repository.project(ROOT_A).parent_id == ROOT_B
 
 
@@ -212,43 +198,3 @@ def test_hierarchy_validation_is_not_limited_by_python_recursion_depth():
         validate_hierarchy(projects[:-1])
     with pytest.raises(ProjectRepositoryError, match="Duplicate project id"):
         validate_hierarchy((*projects, projects[0]))
-
-
-def test_project_generation_cas_noop_and_explicit_overwrite(tmp_path):
-    directory = tmp_path / "projects"
-    repository = ProjectRepository(directory)
-    parent = repository.create("Parent")
-    original = repository.create("Original")
-    path = repository._json_path(original.id)
-    previous = path.stat()
-    assert repository.save(original) == original
-    assert (path.stat().st_ino, path.stat().st_mtime_ns) == (previous.st_ino, previous.st_mtime_ns)
-    edited = original.modify(name="Renamed", parent_id=parent.id, directory=tmp_path / "work")
-    writer = ProjectRepository(directory)
-    saved = writer.save(edited)
-    assert saved.generation == original.generation + 1
-    assert (saved.name, saved.parent_id, saved.directory) == (edited.name, edited.parent_id, edited.directory)
-    stale = original.modify(name="Stale")
-    with pytest.raises(ProjectConflictError) as error:
-        repository.save(stale)
-    assert error.value.current == saved
-    assert repository.save(edited, overwrite=True) == saved
-    overwritten = repository.save(stale, overwrite=True)
-    assert overwritten.generation == saved.generation + 1
-    assert overwritten.name == "Stale"
-    assert overwritten.parent_id == stale.parent_id and overwritten.directory is None
-    assert set(repository.projects()) == {parent, overwritten}
-
-
-@pytest.mark.parametrize("fields", [
-    {"schema_version": 2.0}, {"schema_version": "2"},
-    {"generation": True}, {"generation": 1.0},
-])
-def test_invalid_project_version_and_generation(tmp_path, fields):
-    repository = ProjectRepository(tmp_path / "projects")
-    _write_project(repository.directory, ROOT_A, **fields)
-    path = repository.directory / f"{ROOT_A}.json"
-    original = path.read_bytes()
-    with pytest.raises(ProjectRepositoryError):
-        repository.project(ROOT_A)
-    assert path.read_bytes() == original

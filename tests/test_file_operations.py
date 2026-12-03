@@ -7,26 +7,10 @@ import pytest
 from kkrunner.files import FileOperations
 
 
-def test_metadata_cache_refresh_invalidation(tmp_path):
+def test_cache_refresh_invalidation_and_recreation(tmp_path, monkeypatch):
     ops = FileOperations()
     path = tmp_path / "file.dat"
     path.write_bytes(b"old")
-    initial = ops.fingerprint(path)
-    path.write_bytes(b"longer")
-    assert ops.fingerprint(path) == initial and ops.is_file(path)
-    refreshed = ops.fingerprint(path, refresh=True)
-    assert refreshed.size == 6 and refreshed != initial
-    path.write_bytes(b"new")
-    ops.invalidate()
-    assert ops.fingerprint(path).size == 3
-    path.unlink()
-    assert not ops.exists(path, refresh=True) and not ops.is_file(path)
-    path.write_bytes(b"restored")
-    assert ops.fingerprint(path).size == 8
-
-
-def test_directory_cache_refresh_missing_and_recreation(tmp_path):
-    ops = FileOperations()
     tree = tmp_path / "results"
     tree.mkdir()
     for name in (".hidden", "a.out"):
@@ -34,6 +18,12 @@ def test_directory_cache_refresh_missing_and_recreation(tmp_path):
     assert ops.exists(tree) and not ops.is_file(tree)
     assert ops.listdir(tree) == (".hidden", "a.out")
     before = ops.fingerprint(tree)
+    initial = ops.fingerprint(path)
+    path.write_bytes(b"longer")
+    assert ops.fingerprint(path) == initial and ops.is_file(path)
+    refreshed = ops.fingerprint(path, refresh=True)
+    assert refreshed.size == 6 and refreshed != initial
+    path.write_bytes(b"new")
     (tree / "b.out").write_text("new")
     os.utime(tree, ns=(before.mtime_ns, before.mtime_ns + 1_000_000_000))
     assert ops.fingerprint(tree) == before
@@ -41,6 +31,25 @@ def test_directory_cache_refresh_missing_and_recreation(tmp_path):
     assert ops.listdir(tree, refresh=True) == (".hidden", "a.out", "b.out")
     assert ops.fingerprint(tree) != before
     assert ops.listdir(tree) == (".hidden", "a.out", "b.out")
+    ops.invalidate()
+    assert ops.fingerprint(path).size == 3
+    stat = os.stat
+
+    def denied(source, *args, **kwargs):
+        if source == path or source == str(path):
+            raise PermissionError("inaccessible")
+        return stat(source, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "stat", denied)
+        with pytest.raises(PermissionError):
+            ops.exists(path, refresh=True)
+        with pytest.raises(PermissionError):
+            ops.fingerprint(path)
+    path.unlink()
+    assert not ops.exists(path) and not ops.is_file(path)
+    path.write_bytes(b"restored")
+    assert ops.fingerprint(path).size == 8
     for child in tree.iterdir():
         child.unlink()
     tree.rmdir()
@@ -52,27 +61,5 @@ def test_directory_cache_refresh_missing_and_recreation(tmp_path):
     tree.mkdir()
     (tree / "new.dat").write_text("new")
     assert ops.listdir(tree) == ("new.dat",) and ops.exists(tree)
-
-
-def test_failed_refresh_does_not_retain_old_metadata(tmp_path, monkeypatch):
-    ops = FileOperations()
-    path = tmp_path / "result"
-    path.write_bytes(b"data")
-    assert ops.exists(path)
-    original = os.stat
-
-    def denied(source, *args, **kwargs):
-        if source == path or source == str(path):
-            raise PermissionError("inaccessible")
-        return original(source, *args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "stat", denied)
-        with pytest.raises(PermissionError):
-            ops.exists(path, refresh=True)
-        with pytest.raises(PermissionError):
-            ops.fingerprint(path)
-    path.unlink()
-    assert not ops.exists(path)
 
 

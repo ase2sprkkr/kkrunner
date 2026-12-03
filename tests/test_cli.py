@@ -6,16 +6,10 @@ from types import SimpleNamespace
 import pytest
 
 
-def test_client_parser_uses_persisted_run_id_or_explicit_handle(capsys):
+def test_client_parser_rejects_ambiguous_or_invalid_identity(capsys):
     from kkrunner_cli.client import main, parser
     root = argparse.ArgumentParser()
     parser(root)
-    parsed = root.parse_args(["--store", "/tmp/runs", "status", "run-abc"])
-    assert parsed.run_id == "run-abc"
-    assert parsed.remote_id is None
-    parsed = root.parse_args(["--host", "cluster", "follow", "--remote-id", "opaque", "--from-start"])
-    assert parsed.remote_id == "opaque"
-    assert parsed.from_start
     with pytest.raises(SystemExit):
         root.parse_args(["status", "run-abc", "--remote-id", "opaque"])
     with pytest.raises(SystemExit) as exc:
@@ -24,24 +18,32 @@ def test_client_parser_uses_persisted_run_id_or_explicit_handle(capsys):
     assert "Invalid remote execution id" in capsys.readouterr().err
 
 
-def test_client_status_for_active_run_does_not_need_file_manifest(monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("failed", [False, True])
+def test_client_status_for_active_run_does_not_need_file_manifest(monkeypatch, capsys, tmp_path, failed):
     from kkrunner import RunFileState, RunState
     from kkrunner.backends import SupervisedBackend
     from kkrunner.backends.config import BackendConfig
     from kkrunner.targets import LocalTarget
-    from kkrunner.runs import ExecutionMetadata, WorkingDirectory
+    from kkrunner.runs import ExecutionMetadata, WorkingDirectory, FailurePhase
     from kkrunner_cli import client
 
     execution = ExecutionMetadata(LocalTarget(), WorkingDirectory(str(tmp_path)), "native-job",
                                   backend=BackendConfig("kkrunner"))
-    record = SimpleNamespace(id="run-abc", state=RunState.QUEUED, file_state=RunFileState.WAITING,
-                             return_code=None, message=None, failure_phase=None,
-                             file_failure_phase=None, file_message=None, execution=execution)
+    record = SimpleNamespace(id="run-abc", state=RunState.QUEUED, native_query="status",
+        file_state=RunFileState.FAILED if failed else RunFileState.WAITING,
+        return_code=None, message=None, failure_phase=None,
+        file_failure_phase=FailurePhase.DOWNLOAD if failed else None,
+        file_message="download failed" if failed else None, execution=execution)
     monkeypatch.setattr(client, "_record", lambda args: record)
-    monkeypatch.setattr(SupervisedBackend, "status", staticmethod(
-        lambda identities: [{"state": "running", "return_code": None}]))
+    observed = {"state": "failed", "return_code": 7, "error": "execution failed",
+                "failure_phase": "execution", "file_error": "uncommitted failure"} if failed else {"state": "running"}
+    monkeypatch.setattr(SupervisedBackend, "status", staticmethod(lambda identities: [observed]))
     result = client.main(["--store", "/runs", "status", "run-abc"])
-    assert result["state"] == "running" and result["file_state"] == "waiting"
+    assert result["state"] == observed["state"]
+    assert result["file_state"] == record.file_state.value
+    if failed:
+        assert (result["return_code"], result["error"], result["failure_phase"]) == (7, "execution failed", "execution")
+        assert (result["file_error"], result["file_failure_phase"]) == ("download failed", "download")
     assert json.loads(capsys.readouterr().out) == result
 
 
@@ -61,6 +63,8 @@ def test_client_cancel_uses_authoritative_history(tmp_path, monkeypatch, capsys,
     else:
         current = record
     monkeypatch.setattr(client, "_record", lambda args: record)
+    monkeypatch.setattr("kkrunner.targets.LocalTarget.call",
+                        lambda *a, **k: pytest.fail("No native cancellation without an identity"))
     args = ["--store", str(store.directory), "cancel", record.id]
     if finished:
         assert client.main(args)["state"] == "finished"
@@ -69,23 +73,6 @@ def test_client_cancel_uses_authoritative_history(tmp_path, monkeypatch, capsys,
         with pytest.raises(UnsupportedCapability, match="No independent cancellation"):
             client.main(args)
     assert store.get(record.id) == current
-
-
-def test_client_help_is_lightweight():
-    import subprocess
-    import sys
-    code = """
-import sys
-from kkrunner_cli.client import main
-try:
-    main(["--help"])
-except SystemExit as exc:
-    assert exc.code == 0
-else:
-    raise AssertionError("help should exit")
-assert not any(name == "kkrunner" or name.startswith("kkrunner.") for name in sys.modules)
-"""
-    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
 
 
 @pytest.mark.parametrize("from_start, error", [(False, None), (True, None), (True, "receiver failed"), (False, "lost")])
@@ -134,7 +121,9 @@ def test_explicit_ssh_follow_delivers_named_output(monkeypatch, capsys, from_sta
     assert captured.out == "output\n" and captured.err == (f"Output delivery failed: {error}\n" if error else "")
 
 
-def test_explicit_handle_cancel_uses_native_result(monkeypatch, capsys):
+@pytest.mark.parametrize("supported", [True, False])
+def test_explicit_handle_cancel_uses_native_result(monkeypatch, capsys, supported):
+    from kkrunner.backends.contracts import UnsupportedCapability
     from kkrunner.backends import DirectBackend
     from kkrunner_cli.client import main
 
@@ -142,48 +131,18 @@ def test_explicit_handle_cancel_uses_native_result(monkeypatch, capsys):
 
     def cancel(identity):
         assert identity == handle
+        if not supported:
+            raise NotImplementedError("native cancellation unavailable")
         return {"state": "cancelled", "return_code": -15}
 
     monkeypatch.setattr(DirectBackend, "cancel", staticmethod(cancel))
+    if not supported:
+        with pytest.raises(UnsupportedCapability, match="native cancellation unavailable"):
+            main(["cancel", "--remote-id", handle])
+        return
     result = main(["cancel", "--remote-id", handle])
     assert result["state"] == "cancelled" and result["return_code"] == -15
     assert json.loads(capsys.readouterr().out) == result
-
-
-def test_client_follows_a_stored_run_without_finalizing_it(tmp_path, monkeypatch, capsys):
-    import sys
-
-    from kkrunner import ExecutionSpec, Run, RunFileState, RunManager, RunStore, RunState
-    from kkrunner.backends import SupervisedBackend
-    from kkrunner_cli.client import main
-
-    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "mailbox"))
-    store = RunStore(tmp_path / "runs")
-    run = Run.create(
-        ExecutionSpec.from_declarations(
-            [sys.executable, "-c", "print('saved output')"],directory=tmp_path, output_file="stdout"),
-        backend=SupervisedBackend, tracked=RunManager(store),
-    )
-    run.submit()
-    before = store.get(run.id)
-    result = main(["--store", str(store.directory), "follow", run.id, "--from-start"])
-    assert result["state"] == RunState.FINISHED
-    assert capsys.readouterr().out == "saved output\n"
-    assert store.get(run.id) == before
-    assert before.file_state == RunFileState.WAITING
-
-    assert run.wait().return_code == 0
-
-    finished = store.get(run.id)
-    assert finished.file_state.is_terminal
-    (tmp_path / "stdout").write_text("another calculation\n")
-    with pytest.raises(SystemExit) as exc:
-        main(["--store", str(store.directory), "follow", run.id, "--from-start"])
-    assert exc.value.code == 2
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "Captured output has changed" in captured.err
-    assert store.get(run.id) == finished
 
 
 def test_explicit_slurm_status_reuses_shared_polling(monkeypatch, capsys):

@@ -1,100 +1,14 @@
 """Backend execution status and recovery remain separate from client file transfer."""
 
-from kkrunner.files import FileMapping
-
 from tests._helpers import named_outputs
-from tests._helpers import execution_configuration
-from kkrunner.client.backend_execution import status_executions, recover_submission
-
-import asyncio
-
 import pytest
-
-from ._helpers import dated_id
 
 from kkrunner import RunFileState
 from kkrunner import RunState
 from kkrunner.targets import SshTarget
 from kkrunner.backends.config import BackendConfig
 from kkrunner.files import FileManifest
-from kkrunner.runs import ExecutionMetadata, FailurePhase, RunRecord, WorkingDirectory
-
-
-def _run(native_id, *, backend="psij", submission_key=None):
-    transport = SshTarget("cluster")
-    return RunRecord(
-        id=dated_id(created_at="2026-10-13T08:00:00+00:00"),
-        state=RunState.RUNNING, file_state=RunFileState.WAITING,
-        created_at="2026-10-13T08:00:00+00:00",
-        updated_at="2026-10-13T08:00:00+00:00",
-        execution=ExecutionMetadata(transport, WorkingDirectory("/local/case", "/work/case"), native_id,
-                                    submission_key=submission_key, backend=BackendConfig(backend)),
-        files=FileManifest(mapping=FileMapping("/local/case", "/work/case")),
-        metadata={"test": {"task": "DOS"}},
-        processing_required=True,
-    )
-
-
-def test_read_only_status_keeps_native_and_file_failures_separate():
-    from dataclasses import replace
-    from kkrunner.execution import ExecutionStatus
-    from kkrunner.runs.observation import record_facts
-
-    record = replace(_run("native"), state=RunState.FAILED, return_code=7,
-        failure_phase=FailurePhase.EXECUTION, message="execution failed",
-        file_state=RunFileState.FAILED, file_failure_phase=FailurePhase.DOWNLOAD,
-        file_message="download failed")
-    observed = ExecutionStatus(RunState.FAILED, return_code=8,
-        failure_phase=FailurePhase.OUTPUT, message="native observation",
-        file_error="uncommitted publication failure")
-    facts = record_facts(record, status=observed)
-    assert (facts["return_code"], facts["error"], facts["failure_phase"]) == (8, "native observation", "output")
-    assert (facts["file_state"], facts["file_error"], facts["file_failure_phase"]) == ("failed", "download failed", "download")
-
-
-@pytest.mark.parametrize("from_start", [False, True])
-def test_read_only_confirmed_follow_needs_no_native_backend(monkeypatch, from_start):
-    from dataclasses import replace
-    from kkrunner.files.manifest import FileEntry
-    from kkrunner.runs.observation import follow_record, record_facts
-
-    record = _run(None, backend="old-backend")
-    record = replace(record, state=RunState.FINISHED, return_code=0, file_state=RunFileState.FINALIZING,
-        files=replace(record.files, outputs=named_outputs(
-            concrete=True, stdout=FileEntry(local_path="/local/case/out", remote_path="/work/case/out"),
-        )))
-    seen = []
-
-    async def follow(target, operation, identity, receive, **options):
-        assert from_start and operation.backend is None and identity is True
-        assert options["stdout_path"] == "/work/case/out" and options["stdout_offset"] == 0
-        receive(b"output", "out", offset=0)
-        return options["decode"]({"output_drained": True})
-
-    monkeypatch.setattr(SshTarget, "follow", follow)
-    facts = follow_record(record, lambda data, kind: seen.append((data, kind)), from_start=from_start)
-    assert facts == dict(record_facts(record), **({"output_drained": True} if from_start else {}))
-    assert seen == ([(b"output", "out")] if from_start else [])
-
-
-@pytest.mark.parametrize("reason", ["terminal", "unsubmitted", "unavailable", "unsupported"])
-def test_status_without_native_observation_uses_saved_facts(monkeypatch, reason):
-    from dataclasses import replace
-    from kkrunner.runs.observation import status_record
-    from kkrunner.targets import target_from_dict
-
-    record = _run(None if reason == "unsubmitted" else "native",
-                  backend="old-backend" if reason == "unsupported" else "psij")
-    if reason == "terminal":
-        record = replace(record, state=RunState.FINISHED, return_code=0)
-    if reason == "unavailable":
-        record = replace(record, execution=replace(record.execution, target=target_from_dict({"kind": "old-transport"})))
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions",
-                        lambda *_: pytest.fail("Saved status must not query a native backend"))
-    facts = status_record(record)
-    assert facts["state"] == record.state.value
-    assert facts["return_code"] == record.return_code
-    assert facts["file_state"] == record.file_state.value
+from kkrunner.runs import RunRecord
 
 
 @pytest.mark.parametrize("streams", ["none", "shared", "uncaptured", "stderr-only", "replace-during-replay", "replace-before-open", "same-content", "metadata-only", "metadata-only-stale"])
@@ -141,8 +55,9 @@ def test_historical_replay_only_uses_captured_named_streams(tmp_path, monkeypatc
             return original(path, **kwargs)
 
         monkeypatch.setattr(observation, "open_regular_file", open_replaced)
-    original = _run("native")
-    record = replace(original, state=RunState.FINISHED, return_code=0,
+    original = RunRecord.new(directory=tmp_path, target=SshTarget("cluster"), remote_directory="/work/case",
+        backend=BackendConfig("psij"), processing_required=True)
+    record = replace(original, execution=original.execution.submitted("native"), state=RunState.FINISHED, return_code=0,
         file_state=RunFileState.READY if streams == "shared" else RunFileState.DONE,
         files=FileManifest(outputs=named_outputs(
             (other_entry,), captured_at="captured", concrete=True,
