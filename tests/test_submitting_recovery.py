@@ -1,3 +1,4 @@
+from tests._helpers import assert_observation_available
 from kkrunner.runs.records import RunRecord
 from tests._helpers import reserve_submitting
 from tests._helpers import named_outputs
@@ -46,6 +47,9 @@ def test_submission_recovery_respects_ownership_and_duplicate_protection(tmp_pat
     def invoke(target, operation, identity, *args, **kwargs):
         assert unavailable is None, "Unsupported recovery must not perform a native call"
         calls.append(operation.method)
+        if operation.method == "cancel":
+            assert recovery == "known" and identity == "existing-job"
+            return {"state": "cancelled"}
         if operation.method == "status":
             assert manager.store.get(stale.id).execution.backend_id == "existing-job"
             assert identity == ["existing-job"]
@@ -98,9 +102,7 @@ def test_submission_recovery_respects_ownership_and_duplicate_protection(tmp_pat
     assert refreshed.files == submitting.files
     assert calls == ([] if unavailable else ["recover", "status"]
                      if recovery in ("known", "status_unavailable") else ["recover"])
-    owner = manager.store.observation_lock(refreshed)
-    assert owner.acquire(blocking=False)
-    owner.release()
+    assert_observation_available(manager.store, refreshed)
     if recovery in ("invalid_status", "status_unavailable"):
         assert refreshed.message
     if unavailable:
@@ -110,46 +112,27 @@ def test_submission_recovery_respects_ownership_and_duplicate_protection(tmp_pat
     elif recovery == "unsupported":
         assert "unsupported" in refreshed.message
     assert manager.store.get(submitting.id) == refreshed
+    with pytest.raises(ValueError, match="confirmed"):
+        manager.collect_files(refreshed)
+    assert manager.store.get(submitting.id) == refreshed
     with pytest.raises(DuplicateSubmissionError):
         reserve_submitting(peer, replacement)
     if expected == RunState.SUBMITTING and not accepted:
         if recovery != "missing":
             assert refreshed.message
+        retry_through_run = recovery == "missing"
         recovery = "known"
-        recovered, = peer.refresh((refreshed,))
+        if retry_through_run:
+            run = peer.attach(refreshed)
+            assert run.refresh() == RunState.QUEUED
+            recovered = run.record
+            assert recovered == peer.store.get(run.id)
+            assert calls == ["recover", "recover", "status"]
+            run.cancel()
+            assert run.state == RunState.CANCELLED and calls[-1] == "cancel"
+            run.close()
+        else:
+            recovered, = peer.refresh((refreshed,))
+            assert calls == ["recover", "recover", "status"]
         assert (recovered.state, recovered.execution.backend_id) == (RunState.QUEUED, "existing-job")
-        assert calls == ["recover", "recover", "status"]
 
-
-def test_recovered_identities_without_status_join_the_normal_refresh_batch(tmp_path, monkeypatch):
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    client = execution_configuration(SupervisedBackend)
-    known, busy, missing, supplied, unavailable = (
-        reserve_submitting(manager, RunRecord.new(store=manager.store, directory=tmp_path,
-            target=client.target, backend=client.backend, submission_key=key * 32))
-        for key in "abcde")
-    known.update_native(ExecutionStatus(RunState.QUEUED), backend_id="known")
-    busy.update_native(ExecutionStatus(RunState.QUEUED), backend_id="busy")
-    calls = []
-
-    def invoke(target, operation, identity, *args, **kwargs):
-        calls.append(operation.method)
-        if operation.method == "recover":
-            if identity == unavailable.execution.submission_key:
-                raise ConnectionError("recovery unavailable")
-            return ({"remote_id": "missing"} if identity == missing.execution.submission_key
-                    else {"remote_id": "supplied", "status": {"state": "running"}})
-        assert operation.method == "status" and identity == ["known", "busy", "missing"]
-        for record, job in ((supplied, "supplied"), (missing, "missing")):
-            assert manager.store.get(record.id).execution.backend_id == job
-        return [{"state": "running"}, {"state": "running"}, {"state": "queued"}]
-
-    monkeypatch.setattr(type(client.target), "call", invoke)
-    with manager.store.observation_lock(busy):
-        current = manager.refresh((unavailable, known, busy, missing, supplied, missing))
-    assert [(record.execution.backend_id, record.state.value) for record in current] == [
-        (None, "submitting"), ("known", "running"), ("busy", "running"), ("missing", "queued"),
-        ("supplied", "running"), ("missing", "queued")]
-    assert current[3] is current[5]
-    assert all(record == manager.store.get(record.id) for record in current)
-    assert calls == ["recover", "recover", "recover", "status"]

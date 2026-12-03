@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 from kkrunner.files.manifest import FileManifest
 from kkrunner.files.paths import is_canonical_path
-from kkrunner.execution import ExecutionStatus, FailurePhase, NO_EXECUTION_FAILURES, RunFileState, RunState, merge_terminal_outcome
+from kkrunner.execution import ExecutionStatus, FailurePhase, RunFileState, RunState, merge_terminal_outcome
 from kkrunner.runs.metadata import freeze_metadata
 from kkrunner.runs.model import ExecutionMetadata, WorkingDirectory
 from kkrunner.support.durability import (
@@ -26,7 +26,7 @@ from kkrunner.support.durability import (
 )
 from kkrunner.support.file_locks import FileLock
 
-_RUN_RECORD_SCHEMA_VERSION = 27
+_RUN_RECORD_SCHEMA_VERSION = 30
 
 
 class ActiveRunDeletionError(RuntimeError):
@@ -180,7 +180,7 @@ class RunRecord:
         return cls(
             id=run_id if run_id is not None else f"{now[:10].replace('-', '')}-{uuid4().hex}",
             state=RunState.NEW,
-            file_state=RunFileState.NEW,
+            file_state=RunFileState.WAITING,
             created_at=now,
             updated_at=now,
             metadata={} if metadata is None else metadata,
@@ -206,36 +206,63 @@ class RunRecord:
         observed = self if before is None else before
 
         def update(latest):
-            changes = _native_changes(observed, latest, status, backend_id=backend_id)
-            if "state" not in changes:
-                # Identity-only or stale replies cannot decide producer publication.
+            changes = {}
+            if backend_id is not None:
+                # Acceptance changes only the identity on the authoritative binding.
+                changes["execution"] = latest.execution.submitted(backend_id)
+            if status is None:
                 return _changed_record(latest, **changes)
-            native = changes["state"]
-            if (latest.state == RunState.NEW and native == RunState.CANCELLED
-                    and latest.file_state == RunFileState.NEW
-                    and latest.execution.backend_id is None and backend_id is None):
+            requested = status.state
+            if not requested.is_terminal and (
+                latest.execution.backend_id != observed.execution.backend_id
+                or latest.state != observed.state
+                or latest.return_code != observed.return_code
+                or latest.failure_phase != observed.failure_phase
+                or latest.message != observed.message
+                or (latest.state not in (RunState.NEW, RunState.SUBMITTING)
+                    and requested in (RunState.NEW, RunState.SUBMITTING))
+            ):
+                return _changed_record(latest, **changes)
+
+            if latest.state.is_terminal:
+                native, code = merge_terminal_outcome(
+                    latest.state, latest.return_code, requested, status.return_code,
+                )
+            else:
+                # A scheduler may legitimately requeue a running calculation.
+                native = requested
+                code = latest.return_code if status.return_code is None else status.return_code
+            changes.update(state=native, return_code=code)
+            if native == requested:
+                refined = (not latest.state.is_terminal or native != latest.state
+                           or (latest.return_code is None and status.return_code is not None))
+                if refined or latest.message is None:
+                    changes["message"] = status.message
+                if native == RunState.CANCELLED:
+                    changes["failure_phase"] = None
+                elif refined:
+                    changes["failure_phase"] = status.failure_phase
+
+            # Only admitted native observations can decide producer publication.
+            if native == RunState.CANCELLED and backend_id is None and latest.can_submit:
                 # No producer or staging owner exists. Settle unused declarations
                 # directly rather than pretending output has been published.
                 changes.update(latest._collection_fields(skip=True))
-            elif latest.file_state in (RunFileState.NEW, RunFileState.WAITING):
+            elif latest.file_state == RunFileState.WAITING:
                 # The producer supplied its final decision, not a file plan.
                 # Discovery and collection retain the same file reservation.
-                if native.is_terminal:
-                    if status.publication_observed or (recover_unobserved and status.output_pending is None):
-                        changes.update(
-                            file_state=RunFileState.FINALIZING,
-                            file_failure_phase=FailurePhase.OUTPUT if status.file_error is not None else None,
-                            file_message=status.file_error,
-                        )
-                    elif status.output_pending is not False:
-                        changes.update(file_state=RunFileState.WAITING,
-                                       file_failure_phase=None, file_message=None)
-                elif (status.file_error is not None or (
+                error = status.file_error
+                if native.is_terminal and (status.publication_observed
+                        or recover_unobserved and status.output_pending is None):
+                    changes["file_state"] = RunFileState.FINALIZING
+                elif status.output_pending is not False:
+                    error = None
+                elif error is None and not (
                     native in (RunState.QUEUED, RunState.RUNNING) and latest.file_failure_phase == FailurePhase.OUTPUT
-                )):
-                    # Only actual producer observations supersede an output diagnostic.
-                    changes.update(file_failure_phase=FailurePhase.OUTPUT if status.file_error is not None else None,
-                                   file_message=status.file_error)
+                ):
+                    return _changed_record(latest, **changes)
+                changes.update(file_failure_phase=FailurePhase.OUTPUT if error is not None else None,
+                               file_message=error)
             return _changed_record(latest, **changes)
 
         return self._update(update)
@@ -253,64 +280,62 @@ class RunRecord:
         ), before=before, backend_id=backend_id)
 
     @property
+    def can_submit(self):
+        return (self.state == RunState.NEW and self.file_state == RunFileState.WAITING
+                and self.execution.backend_id is None)
+
+    @property
     def native_observation_pending(self):
         """Whether native exit or producer publication is still unconfirmed."""
-        return not self.state.is_terminal or self.file_state in (RunFileState.NEW, RunFileState.WAITING)
+        return not self.state.is_terminal or self.file_state == RunFileState.WAITING
 
     @property
     def native_query(self):
         """Select an independent backend operation, if needed and available."""
-        if (not self.native_observation_pending or self.file_state in
-                (RunFileState.PREPROCESSING, RunFileState.READY, RunFileState.POSTPROCESSING)
-                or not self.execution.available):
+        if not self.native_observation_pending or not self.execution.available:
             return None
         if self.execution.backend_id is not None:
             return "status"
         return "recover" if self.is_active and self.state == RunState.SUBMITTING else None
 
-    def collection_phase(self, *, explicit=False):
-        """Return the pending phase, a phase to reopen on explicit retry, or None."""
-        if self.state.is_terminal and (
-            self.file_state.is_finalizing or (
-                self.state == RunState.CANCELLED
-                and self.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
-            )
-        ):
-            return self.file_state
-        if not explicit or self.file_state == RunFileState.DONE or self.files.outputs.captured_at is not None:
-            return None
-        if self.file_state == RunFileState.FAILED:
-            return RunFileState.FINALIZING
-        if not self.state.is_terminal:
-            raise ValueError("File collection requires a confirmed exit")
-        raise ValueError("Backend output has not been confirmed ready for collection")
+    def collection_pending(self):
+        """Whether collection or cancelled processing needs file ownership."""
+        return self.state.is_terminal and (
+            self.file_state.is_finalizing or self.state == RunState.CANCELLED
+            and self.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
+        )
+
+    def collection_preflight(self, error):
+        """Use the native and producer facts of this snapshot before file I/O."""
+        producer_error = self.file_message if self.file_failure_phase == FailurePhase.OUTPUT else None
+        return producer_error, error is None and producer_error is None and self.failure_phase == FailurePhase.LAUNCH
 
     def _collection_fields(self, *, files=None, collection_error=None, skip=False):
         """Classify collection evidence; skip confirms that no producer was started."""
-        producer_error = self.file_message if not skip and self.file_failure_phase == FailurePhase.OUTPUT else None
+        producer_error, no_producer = self.collection_preflight(collection_error)
         files = self.files if files is None else files
-        skip = skip or (producer_error is None and collection_error is None and self.failure_phase in NO_EXECUTION_FAILURES)
+        skip = skip or no_producer
         if skip:
+            producer_error = None
             files = files.with_outputs(files.outputs.publish_results(pending=("skipped", None)))
             collection_error = collection_error if self.state == RunState.NEW else None
+        phase = message = None
         if producer_error is not None:
             phase, message = FailurePhase.OUTPUT, producer_error
         elif collection_error is not None or (failed := files.outputs.first_failed_file):
             from kkrunner.files.transport import requires_file_transfer
 
-            phase = (FailurePhase.PREPROCESSING if skip and collection_error is not None
-                     else FailurePhase.DISCOVERY if not skip and self.files.outputs.declarations is not None
+            phase = (FailurePhase.FILES if skip
+                     else FailurePhase.DISCOVERY if self.files.outputs.declarations is not None
                      else FailurePhase.DOWNLOAD if requires_file_transfer(self.execution.target, shared_filesystem=files.shared_filesystem)
                      else FailurePhase.FILES)
             message = str(collection_error) if collection_error is not None else (failed.availability_message or "File collection failed")
-        elif skip or files.outputs.captured_at is not None:
-            return dict(files=files, file_state=RunFileState.DONE if skip else RunFileState.READY,
-                        file_failure_phase=None, file_message=None)
-        else:
+        elif not skip and files.outputs.captured_at is None:
             raise RuntimeError("Successful file collection did not capture its files")
-        if not skip:
+        if phase is not None and not skip:
             files = files.with_outputs(files.outputs.publish_results(pending=("failed", message)))
-        return dict(files=files, file_state=RunFileState.FAILED, file_failure_phase=phase, file_message=message)
+        state = RunFileState.FAILED if phase is not None else RunFileState.DONE if skip else RunFileState.READY
+        return dict(files=files, file_state=state, file_failure_phase=phase, file_message=message)
 
     def settle_collection(self, **evidence):
         return self._update(lambda latest: latest._with_files(**latest._collection_fields(
@@ -340,49 +365,49 @@ class RunRecord:
     def _with_files(self, *, files=None, file_state=None, file_failure_phase=None,
                     file_message=None):
         """Compute the file transition without publishing it."""
-        changes = {}
-        if file_state == RunFileState.FINALIZING and self.file_state == RunFileState.FAILED:
-            if not self.state.is_terminal or not self.execution.target.available:
-                raise ValueError("File collection requires a confirmed exit and an available target")
+        if file_state == RunFileState.FINALIZING:
+            if self.collection_pending():
+                return self
+            if not self.state.is_terminal:
+                raise ValueError("File collection requires a confirmed exit")
+            if self.file_state != RunFileState.FAILED:
+                raise ValueError("Backend output has not been confirmed ready for collection")
+            if not self.execution.target.available:
+                raise ValueError("File collection requires an available target")
             if self.file_failure_phase == FailurePhase.DISCOVERY:
                 raise ValueError("Result discovery failed; there is no download plan to retry")
             if (self.file_failure_phase != FailurePhase.DOWNLOAD
                     or self.files.outputs.captured_at is not None):
                 raise ValueError("Only failed downloads of ended jobs can be retried")
             files = self.files.with_outputs(self.files.outputs.publish_results(retry_failed=True))
-        if files is not None and self.files.outputs.captured_at is None:
-            if self.store is not None and (files.mapping, files.input_sync, files.output_sync) != (
-                    self.files.mapping, self.files.input_sync, self.files.output_sync):
-                raise ValueError("Reserved filesystem namespace and synchronization policy cannot change")
-            changes["files"] = files
-        if file_state is not None:
-            if file_state == RunFileState.POSTPROCESSING:
-                if not self.processing_required or not self.state.is_terminal:
-                    raise ValueError("Processing requires an ended calculation and a declared processor")
-                if not (self.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
-                        or (self.file_state == RunFileState.FAILED
-                            and self.file_failure_phase == FailurePhase.POSTPROCESSING)):
-                    raise ValueError("Only ready, failed or interrupted postprocessing can be retried")
-                if self.files.outputs.captured_at is None:
-                    raise ValueError("Postprocessing requires captured files")
-            if (file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
-                    and (not self.processing_required or self.state == RunState.CANCELLED)):
-                # Decide cancellation against the latest native facts.
-                file_state = RunFileState.DONE
-            changes.update(file_state=file_state, file_failure_phase=file_failure_phase,
-                           file_message=file_message)
-        return _changed_record(self, **changes)
+        if files is None or self.files.outputs.captured_at is not None:
+            files = self.files
+        elif self.store is not None and (files.mapping, files.input_sync, files.output_sync) != (
+                self.files.mapping, self.files.input_sync, self.files.output_sync):
+            raise ValueError("Reserved filesystem namespace and synchronization policy cannot change")
+        if file_state is None:
+            return _changed_record(self, files=files)
+        if file_state == RunFileState.POSTPROCESSING:
+            if not self.processing_required or not self.state.is_terminal:
+                raise ValueError("Processing requires an ended calculation and a declared processor")
+            if not (self.file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
+                    or (self.file_state == RunFileState.FAILED
+                        and self.file_failure_phase == FailurePhase.POSTPROCESSING)):
+                raise ValueError("Only ready, failed or interrupted postprocessing can be retried")
+            if self.files.outputs.captured_at is None:
+                raise ValueError("Postprocessing requires captured files")
+        if (file_state in (RunFileState.READY, RunFileState.POSTPROCESSING)
+                and (not self.processing_required or self.state == RunState.CANCELLED)):
+            # Decide cancellation against the latest native facts.
+            file_state = RunFileState.DONE
+        return _changed_record(self, files=files, file_state=file_state,
+                               file_failure_phase=file_failure_phase, file_message=file_message)
 
-    def recover_preprocessing(self):
-        """Settle an abandoned preprocessing reservation under file ownership."""
-        return self._update(lambda latest: latest._with_files(**latest._collection_fields(
-            skip=True, collection_error="Client preprocessing was interrupted before submission",
-        )) if latest.file_state == RunFileState.PREPROCESSING else latest)
-
-    def publish_restored_files(self, updates):
-        """Publish restored availability without replacing captured identities."""
-        if not updates:
+    def publish_restored_files(self, availability):
+        """Publish only restored availability; captured identities remain immutable."""
+        if not availability:
             return self
+        updates = {path: {"availability": facts} for path, facts in availability.items()}
         return self._update(lambda latest: _changed_record(
             latest, files=latest.files.with_outputs(latest.files.outputs.publish_results(updates)),
         ))
@@ -445,47 +470,6 @@ def _changed_record(record, **changes):
     if (state := changes.get("file_state")) is not None and state.is_terminal != record.file_state.is_terminal:
         changes["finished_at"] = now if state.is_terminal else None
     return replace(record, updated_at=now, **changes)
-
-
-def _native_changes(record, latest, status, *, backend_id=None):
-    """Merge a possibly stale observation, independently of file ownership."""
-    changes = {}
-    if backend_id is not None:
-        # Acceptance changes only the identity on the authoritative binding.
-        changes["execution"] = latest.execution.submitted(backend_id)
-    if status is None:
-        return changes
-    requested = status.state
-    if not requested.is_terminal and (
-        latest.execution.backend_id != record.execution.backend_id
-        or latest.state != record.state
-        or latest.return_code != record.return_code
-        or latest.failure_phase != record.failure_phase
-        or latest.message != record.message
-        or (latest.state not in (RunState.NEW, RunState.SUBMITTING)
-            and requested in (RunState.NEW, RunState.SUBMITTING))
-    ):
-        return changes
-
-    if latest.state.is_terminal:
-        native, code = merge_terminal_outcome(
-            latest.state, latest.return_code, requested, status.return_code,
-        )
-    else:
-        # A scheduler may legitimately requeue a running calculation.
-        native = requested
-        code = latest.return_code if status.return_code is None else status.return_code
-    changes.update(state=native, return_code=code)
-    if native == requested:
-        refined = (not latest.state.is_terminal or native != latest.state
-                   or (latest.return_code is None and status.return_code is not None))
-        if refined or latest.message is None:
-            changes["message"] = status.message
-        if refined:
-            changes["failure_phase"] = status.failure_phase
-        if native == RunState.CANCELLED:
-            changes["failure_phase"] = None
-    return changes
 
 
 def validate_record_identity(current, reference):

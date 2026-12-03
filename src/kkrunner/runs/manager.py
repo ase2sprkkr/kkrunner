@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack, nullcontext
-from dataclasses import replace
 from threading import Lock
 
 from kkrunner.files.paths import file_references, is_canonical_path
@@ -16,7 +15,7 @@ from kkrunner.runs import files as run_files, observation as run_observation
 from kkrunner.runs.processing import (
     ProcessingPending, complete_processing,
 )
-from kkrunner.runs.records import CorruptRunRecord, RunRecord, _now
+from kkrunner.runs.records import CorruptRunRecord, RunRecord, _changed_record
 from kkrunner.runs.stores import file_ownership, resolve_record, store_for
 
 # Internal, process-wide reservations are not application run history.
@@ -151,7 +150,7 @@ class RunManager:
         if record.store is not None and record.store.lock_key != self.store.lock_key:
             raise ValueError("Cannot reserve a record owned by another store")
 
-        if record.state != RunState.NEW or record.file_state != RunFileState.NEW:
+        if not record.can_submit:
             raise ValueError("Only a new run can be reserved; use attach()")
         with self._reservation_transaction() as check:
             # Project deletion and reassignment use the same submission lock.
@@ -162,8 +161,7 @@ class RunManager:
                     raise ValueError("A tracked run must belong to an existing project")
                 project_id = self.project_repository.project(project_id).id
             return self.store.save(
-                replace(record, file_state=RunFileState.PREPROCESSING, updated_at=_now(),
-                        project_id=project_id),
+                _changed_record(record, file_state=RunFileState.PREPROCESSING, project_id=project_id),
                 check=lambda: check(record),
             )
 
@@ -206,11 +204,10 @@ class RunManager:
         with ExitStack() as ownership:
             store, _ = ownership.enter_context(file_ownership(run, self.store))
             current = resolve_record(run, store)
-            phase = current.collection_phase(explicit=True)
-            if phase is None:
-                return current
-            if phase != current.file_state:
-                current = self._claim_file_phase(current, phase)
+            if not current.collection_pending():
+                if current.file_state == RunFileState.DONE or current.files.outputs.captured_at is not None:
+                    return current
+                current = self._claim_file_phase(current, RunFileState.FINALIZING)
             current = run_observation.finish_observed_files(current, ownership, retrieve_ended=True)
             if current.file_state.is_finalizing:
                 raise ValueError("File collection requires an available target")

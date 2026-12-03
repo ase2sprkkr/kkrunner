@@ -5,6 +5,7 @@ from subprocess import SubprocessError
 
 from kkrunner.backends.contracts import UnsupportedCapability
 from kkrunner.client import backend_execution
+from kkrunner.client.output import output_options
 from kkrunner.execution import ExecutionStatus, RunFileState, RunState
 from kkrunner.runs import files as run_files
 from kkrunner.runs.processing import finish_files
@@ -79,9 +80,8 @@ def follow_record(record, on_output, *, from_start=False):
         delivery = {}
         if from_start and record.file_state.is_finalizing:
             backend_execution.complete_output(
-                execution.target, delivery, on_output, state=record.state, failure_phase=record.failure_phase,
-                output_pending=False, follow_options=dict(stdout_path=stdout, stderr_path=stderr,
-                    stdout_offset=0 if stdout is not None else None, stderr_offset=0 if stderr is not None else None),
+                execution.target, record, delivery, on_output, output_pending=False,
+                follow_options=output_options(stdout, stderr, from_start=True),
             )
         return dict(record_facts(record), **delivery)
     if execution.backend_id is None:
@@ -96,10 +96,11 @@ def follow_record(record, on_output, *, from_start=False):
 def apply_file_observation(record, *, status=None, before=None, collect=False,
                             retrieve_ended=False):
     """Merge facts and settle a stored record under its file reservation."""
-    if status is not None and (not status.state.is_terminal or status.output_pending is True):
+    # Only an unobserved terminal publication needs the ownership decision.
+    if status is not None and (status.output_pending is not None or not record.native_observation_pending):
         record = record.update_native(status, before=before)
         status = None
-    if status is None and not record.collection_phase():
+    if status is None and not record.collection_pending():
         return record
     with ExitStack() as ownership:
         owned = None
@@ -111,7 +112,7 @@ def apply_file_observation(record, *, status=None, before=None, collect=False,
                 record = record.update_native(status, before=before, recover_unobserved=owned is not None)
             elif owned is not None:
                 record = resolve_record(record, store)
-        if owned is not None and record.collection_phase():
+        if owned is not None and record.collection_pending():
             return finish_observed_files(
                 record, ownership, collect=collect, retrieve_ended=retrieve_ended,
             )
@@ -155,18 +156,21 @@ def _refresh_owned(record, *, retrieve_ended):
     with ExitStack() as ownership:
         try:
             store, owned = ownership.enter_context(file_ownership(record, required=False))
-            latest = record.recover_preprocessing() if owned is not None else resolve_record(record, store)
+            latest = resolve_record(record, store)
+            if owned is not None and latest.file_state == RunFileState.PREPROCESSING:
+                latest = latest.settle_collection(skip=True,
+                    collection_error="Client preprocessing was interrupted before submission")
         except FileNotFoundError:
             if record.file_state == RunFileState.PREPROCESSING:
                 return None, None
             raise
 
         # A stale completion request does not become a native status query.
-        query = None if record.collection_phase() else latest.native_query
+        query = None if record.collection_pending() else latest.native_query
         if owned is not None:
             if query == "recover":
                 latest, query = _recover_submission_owned(latest)
-            if latest.collection_phase():
+            if latest.collection_pending():
                 return finish_observed_files(latest, ownership, retrieve_ended=retrieve_ended), None
         return latest, query
 
@@ -190,7 +194,7 @@ def refresh_records(records, *, already_read=False, retrieve_ended=False):
         while True:
             query = record.native_query
             if (record.file_state == RunFileState.PREPROCESSING
-                    or record.collection_phase() or query == "recover"):
+                    or record.collection_pending() or query == "recover"):
                 record, query = _refresh_owned(record, retrieve_ended=retrieve_ended)
                 break
             if query or fresh:

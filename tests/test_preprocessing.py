@@ -1,7 +1,7 @@
 """Client preprocessing owns its reservation before generating input files."""
 
 from kkrunner.runs.records import RunRecord
-from tests._helpers import reserve_submitting
+from tests._helpers import reserve_submitting, forbidden, released_call
 from tests._helpers import execution_configuration, configured_run
 
 import kkrunner.client.file_session as file_session_module
@@ -19,70 +19,86 @@ from kkrunner.runs.base import FailurePhase
 from kkrunner.files import FileManifest
 
 
-@pytest.mark.parametrize("stage", ["callback", "staging", "cancelled", "before_save", "after_save", "cancel_save"])
+@pytest.mark.parametrize("stage", ["callback", "staging", "flush", "cancelled", "before_save", "after_save", "error_save", "cancel_save", "cancel_error_save", "remote_close", "remote_cancel"])
 def test_failed_preparation_never_submits_and_releases_confirmed_reservation(tmp_path, monkeypatch, stage):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
     import asyncio
 
-    store = RunStore(tmp_path / "runs")
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from kkrunner import MemoryRunStore
+    from kkrunner.targets import SshTarget
+    from kkrunner.files import FileMapping
+
+    remote = stage.startswith("remote_")
+    store = MemoryRunStore() if remote else RunStore(tmp_path / "runs")
     manager = RunManager(store)
-    spec = ExecutionSpec.from_declarations(("true",), directory=tmp_path, output_file="out",
-                                           input_files=(FileSpec("generated.inp", write=True),))
+    output = SimpleNamespace(name=str(tmp_path / "out"), flush=Mock(), close=Mock()) if remote or stage == "flush" else "out"
+    spec = ExecutionSpec.from_declarations(("true",), directory=tmp_path, output_file=output,
+        error_file=output if stage == "flush" else None, input_files=(FileSpec("generated.inp", write=True),),
+        mapping=FileMapping(tmp_path, "/remote") if remote else None)
     error = {"callback": ValueError, "after_save": KeyboardInterrupt,
-             "cancel_save": asyncio.CancelledError}.get(stage, OSError)("preparation interrupted")
+             "error_save": RuntimeError, "cancel_save": asyncio.CancelledError}.get(stage, OSError)("preparation interrupted")
     entered, release = Event(), Event()
 
     def fail(*args, **kwargs):
         raise error
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("Failed preparation reached native execution")
+    unexpected = forbidden("Failed preparation reached native execution")
 
     save = store.save
     def interrupted(record, **kwargs):
         if stage == "before_save":
             raise error
         saved = save(record, **kwargs)
-        if stage == "after_save":
+        if stage in ("after_save", "error_save"):
             raise error
         entered.set()
         assert release.wait(5)
+        if stage == "cancel_error_save":
+            raise error
         return saved
 
     saving = stage.endswith("save")
-    cancelled = stage in ("cancelled", "cancel_save")
-    run = configured_run(execution_configuration("kkrunner"), spec, tracked=manager,
-        preprocess=unexpected if saving else fail if stage == "callback" else None)
-    if stage == "before_save":
-        unused = configured_run(execution_configuration("kkrunner"), spec, tracked=manager, preprocess=unexpected)
-        unused.close()
-        assert unused._preprocess is None
-    monkeypatch.setattr(file_session_module, "prepare_submission", unexpected if saving else fail)
-    monkeypatch.setattr(run, "_submit_native", unexpected)
+    cancelled = stage in ("cancelled", "remote_cancel") or stage.startswith("cancel_")
+    run = configured_run(execution_configuration("direct" if stage == "flush" else "kkrunner",
+        target=SshTarget("cluster") if remote else None), spec, tracked=manager,
+        detached=True if remote else None, preprocess=unexpected if saving else fail if stage == "callback" else None)
+    if remote:
+        output.close.side_effect = run.cancel if cancelled else error
+        monkeypatch.setattr(file_session_module, "prepare_submission",
+            lambda record, **kwargs: ({"directory": record.execution.directory.target}, record.files))
+    else:
+        monkeypatch.setattr(file_session_module, "_flush_declared_handles" if stage == "flush" else "prepare_submission",
+                            unexpected if saving else fail)
+    monkeypatch.setattr(run, "_send_submission", unexpected)
     if saving:
         monkeypatch.setattr(store, "save", interrupted)
     if stage == "cancelled":
         monkeypatch.setattr("kkrunner.runs.run._close_distinct", lambda _: manager.attach(run.id).cancel())
-    if stage == "cancel_save":
+    if stage.startswith("cancel_"):
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(run.run)
-            try:
+            with released_call(pool, release.set, run.run) as pending:
                 assert entered.wait(5)
                 run.cancel()
                 assert not pending.done()
-            finally:
-                release.set()
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError) as caught:
                 pending.result(timeout=5)
+            if stage == "cancel_error_save":
+                assert caught.value.__cause__ is error
     else:
-        with pytest.raises(type(error)) as caught:
-            run.run()
-        assert caught.value is error
+        with pytest.raises(asyncio.CancelledError if stage == "remote_cancel" else type(error)) as caught:
+            if remote:
+                run.submit(validate_inputs=unexpected)
+            else:
+                run.run()
+        if stage != "remote_cancel":
+            assert caught.value is error
     record = run.record
     assert (record.state, record.file_state) == ((RunState.CANCELLED, RunFileState.DONE)
                                                 if cancelled else (RunState.NEW, RunFileState.FAILED))
-    assert record.file_failure_phase == (None if cancelled else FailurePhase.PREPROCESSING)
+    assert record.file_failure_phase == (None if cancelled else FailurePhase.FILES)
     assert record.file_message == (None if cancelled else str(error))
     assert record.execution.backend_id is None and record.files.outputs.captured_at is None
     assert record.failure_phase is None and record.message is None
@@ -93,69 +109,32 @@ def test_failed_preparation_never_submits_and_releases_confirmed_reservation(tmp
         assert record.store is store and store.get(record.id) == record
         assert record.files.outputs.stdout.availability_state == "skipped"
     assert not store.runs(active=True)
-    assert not manager.conflicts(RunRecord.new(directory=tmp_path, files=spec.files))
+    assert not manager.conflicts(RunRecord.new(directory=record.execution.directory, target=record.execution.target,
+                                               files=record.files if remote else spec.files))
+    if remote or stage == "flush":
+        run.close()
+        run.close()
+        output.close.assert_called_once_with()
     assert run._preprocess is None
     with store.observation_lock(record):
         pass
 
 
-@pytest.mark.parametrize("memory, cancelled", [(False, False), (True, False), (False, True)])
-def test_orphan_preprocessing_is_recovered_without_backend_query(tmp_path, monkeypatch, memory, cancelled):
-    from kkrunner import MemoryRunStore
-    manager = RunManager(MemoryRunStore() if memory else RunStore(tmp_path / "runs"))
-    foreign = RunManager(MemoryRunStore())
-    files = FileManifest.from_declarations(directory=tmp_path, output_file="out")
-    record = RunRecord.new(store=manager.store, directory=tmp_path, files=files)
-    unrelated = foreign.store.save(RunRecord.new(store=foreign.store, directory=tmp_path, run_id=record.id))
-    proposed = RunRecord.new(store=manager.store, directory=tmp_path, files=files)
-    output = tmp_path / "out"
-    output.write_text("preexisting")
-    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions",
-                        lambda *_: pytest.fail("No producer was launched"))
-    with manager.store.observation_lock(record):
-        snapshot = reserved = manager.reserve(record)
-        if cancelled:
-            reserved = reserved.update_native(ExecutionStatus(RunState.CANCELLED))
-        assert foreign.refresh((reserved,)) == (reserved,)
-        with pytest.raises(DuplicateSubmissionError):
-            reserve_submitting(manager, proposed)
-        with pytest.raises(RuntimeError, match="live client"):
-            manager.collect_files(reserved)
-    if cancelled:
-        from kkrunner import ProcessingPending
-
-        with pytest.raises(ProcessingPending, match="requires refresh"):
-            manager.attach(reserved).wait()
-        assert manager.store.get(record.id) == reserved
-    recovered, = manager.refresh((snapshot,))
-    assert recovered.state == (RunState.CANCELLED if cancelled else RunState.NEW)
-    assert recovered.file_state == (RunFileState.DONE if cancelled else RunFileState.FAILED)
-    assert recovered.file_failure_phase == (None if cancelled else FailurePhase.PREPROCESSING)
-    assert recovered.execution.backend_id is None
-    assert recovered.files.outputs.stdout.availability_state == "skipped"
-    assert recovered.files.outputs.captured_at is None
-    assert output.read_text() == "preexisting"
-    assert not recovered.is_active
-    if cancelled:
-        assert manager.attach(recovered).wait().state == RunState.CANCELLED
-    else:
-        with pytest.raises(RuntimeError, match="preprocessing was interrupted"):
-            manager.attach(recovered).wait()
-    assert manager.store.get(record.id) == recovered
-    assert foreign.store.get(unrelated.id) == unrelated
-    reserve_submitting(manager, proposed)
-
-
-@pytest.mark.parametrize("mode", ["disk", "memory", "unbound", "project"])
-def test_scoped_preprocessing_is_temporary_conflict_checked_and_never_observable(tmp_path, monkeypatch, mode):
-    from kkrunner import MemoryRunStore
+@pytest.mark.parametrize("mode, cancelled", [
+    ("disk", False), ("memory", False), ("unbound", False),
+    ("project", False), ("memory-owner", False), ("disk", True),
+])
+def test_preprocessing_recovery_and_scoped_reservations(tmp_path, monkeypatch, mode, cancelled):
+    from kkrunner import MemoryRunStore, ProcessingPending
     from kkrunner.files import availability
     from kkrunner.projects import ProjectRepository
     from kkrunner.runs.conflicts import FileReservation
 
     disk, memory = RunStore(tmp_path / "runs"), MemoryRunStore()
-    tracked = RunManager(disk)
+    owner = memory if mode == "memory-owner" else disk
+    tracked = RunManager(owner)
     save = {
+        "memory-owner": lambda: RunManager(disk, conflict_stores=(memory,)),
         "disk": lambda: RunManager(disk, conflict_stores=(RunStore(disk.directory),)),
         "memory": lambda: RunManager(memory, conflict_stores=(disk,)),
         "unbound": lambda: RunManager(conflict_stores=(disk,)),
@@ -172,29 +151,66 @@ def test_scoped_preprocessing_is_temporary_conflict_checked_and_never_observable
     reader = RunRecord.new(store=other.store, directory=local, files=FileManifest.from_declarations(
         directory=local, input_file="input[1]"))
     scope_plan = replace(plan, input_declarations=(*plan.inputs, FileEntry(remote_path="/work/remote", write=True)))
-    abandoned = tracked.reserve(RunRecord.new(directory=tmp_path, files=plan))
-    assert save.conflicts(reader) == (abandoned,)
-    with pytest.raises(DuplicateSubmissionError):
-        with save.preprocessing_reservation(scope_plan, local_root=local):
-            pytest.fail("Conflicting preprocessing must not enter")
-    assert disk.get(abandoned.id) == abandoned
-    settled, = tracked.refresh((abandoned,))
-    assert settled.file_state == RunFileState.FAILED
+    record = RunRecord.new(store=owner, directory=local, files=plan)
+    foreign = RunManager(MemoryRunStore())
+    unrelated = foreign.store.save(RunRecord.new(directory=local, run_id=record.id))
+    proposed = RunRecord.new(directory=local, files=plan)
+    output = local / "stdout[1].log"
+    output.write_text("preexisting")
+    monkeypatch.setattr("kkrunner.client.backend_execution.status_executions",
+                        lambda *_: pytest.fail("No producer was launched"))
+    with owner.observation_lock(record):
+        snapshot = abandoned = tracked.reserve(record)
+        if cancelled:
+            abandoned = abandoned.update_native(ExecutionStatus(RunState.CANCELLED))
+        assert foreign.refresh((abandoned,)) == (abandoned,)
+        assert save.conflicts(reader) == (abandoned,)
+        with pytest.raises(DuplicateSubmissionError):
+            reserve_submitting(tracked, proposed)
+        with pytest.raises(DuplicateSubmissionError):
+            with save.preprocessing_reservation(scope_plan, local_root=local):
+                pytest.fail("Conflicting preprocessing must not enter")
+        with pytest.raises(RuntimeError, match="live client"):
+            tracked.collect_files(abandoned)
+    assert owner.get(record.id) == abandoned
+    if cancelled:
+        with pytest.raises(ProcessingPending, match="requires refresh"):
+            tracked.attach(abandoned).wait()
+        assert owner.get(record.id) == abandoned
+    settled, = tracked.refresh((snapshot,))
+    assert (settled.state, settled.file_state, settled.file_failure_phase) == (
+        (RunState.CANCELLED, RunFileState.DONE, None) if cancelled else
+        (RunState.NEW, RunFileState.FAILED, FailurePhase.FILES))
+    assert settled.execution.backend_id is None and not settled.is_active
+    assert settled.files.outputs.stdout.availability_state == "skipped"
+    assert settled.files.outputs.captured_at is None and output.read_text() == "preexisting"
+    if cancelled:
+        assert tracked.attach(settled).wait().state == RunState.CANCELLED
+    else:
+        with pytest.raises(RuntimeError, match="preprocessing was interrupted"):
+            tracked.attach(settled).wait()
+    assert not tracked.conflicts(proposed)
+
+    def assert_history():
+        assert owner.runs() == (settled,)
+        assert not (disk if owner is memory else memory).runs() and not other.store.runs()
+        assert foreign.store.get(unrelated.id) == unrelated
     monkeypatch.setattr(availability, "sync_file_data",
                         lambda *a: pytest.fail("Reservation synchronized files"))
-    for fails in (False, True):
+    for fails in ((False, True) if mode == "disk" and not cancelled else (False,)):
         from contextlib import nullcontext
         with pytest.raises(ValueError, match="bad input") if fails else nullcontext():
             with save.preprocessing_reservation(scope_plan, local_root=local):
                 scope, = other.conflicts(reader)
                 assert isinstance(scope, FileReservation)
-                for path, expected in ((local / "read.inp", True), (local / "stdout[1].log", True),
-                        (local / "future.out", False), (local / "future.cache", False),
-                        (local / "one.aux", True), (tmp_path / "project1/one.aux", False)):
-                    candidate = RunRecord.new(directory=local, files=FileManifest.from_declarations(
-                        directory=local, output_file=path))
-                    assert bool(other.conflicts(candidate)) is expected
-                assert disk.runs() == (settled,) and not memory.runs() and not other.store.runs()
+                if not fails:
+                    for path, expected in ((local / "read.inp", True), (local / "stdout[1].log", True),
+                            (local / "future.out", False), (local / "future.cache", False),
+                            (local / "one.aux", True), (tmp_path / "project1/one.aux", False)):
+                        candidate = RunRecord.new(directory=local, files=FileManifest.from_declarations(
+                            directory=local, output_file=path))
+                        assert bool(other.conflicts(candidate)) is expected
+                assert_history()
                 assert save.file_reference_records() == (settled,)
                 if save.store is not None:
                     assert save.refresh() == ()
@@ -209,8 +225,8 @@ def test_scoped_preprocessing_is_temporary_conflict_checked_and_never_observable
                     raise ValueError("bad input")
         assert not other.conflicts(reader)
     assert (local / "input[1]").read_text() == "input[1]"
-    assert disk.runs() == (settled,) and not memory.runs()
-    if mode in ("disk", "memory"):
+    assert_history()
+    if mode in ("disk", "memory", "memory-owner"):
         from contextlib import contextmanager
         original = save.store.submission_lock
 
@@ -226,5 +242,5 @@ def test_scoped_preprocessing_is_temporary_conflict_checked_and_never_observable
                 with save.preprocessing_reservation(scope_plan, local_root=local):
                     pytest.fail("Activation did not complete")
         assert not other.conflicts(reader)
-        assert disk.runs() == (settled,) and not memory.runs()
+        assert_history()
     reserve_submitting(other, reader)

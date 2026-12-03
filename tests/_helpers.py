@@ -2,6 +2,7 @@
 
 import asyncio
 from functools import wraps
+from contextlib import contextmanager
 
 
 def async_test(test):
@@ -35,20 +36,6 @@ def configured_run(config, spec, **options):
 def configured_command(config, argv, **options):
     from kkrunner import run
     return run(argv, backend=config.backend, target=config.target, **options)
-
-
-def native_call_run(backend, target, *, spec=None, submission_key=None, backend_id=None, detached=False):
-    """Use a real Run for native operation tests without staging any files."""
-    from dataclasses import replace
-    from kkrunner import Run, RunState, RunFileState
-    from kkrunner.runs.records import RunRecord
-
-    record = RunRecord.new(directory=".", target=target, backend=backend,
-                           submission_key=submission_key, detached=detached)
-    if backend_id is not None:
-        record = replace(record, execution=record.execution.submitted(backend_id),
-                         state=RunState.RUNNING, file_state=RunFileState.WAITING)
-    return Run(record=record, spec=spec)
 
 
 def live_cancel(function):
@@ -94,7 +81,7 @@ def mapped_file_session(client, spec):
 
     run = configured_run(client, spec)
     directory, files = map_submission(client.target, run.record.files, run.record.execution.directory,
-                                      spec.mapping, run._submission_root)
+                                      spec.mapping)
     session = file_fixture(client.target, files)
     session.record = replace(run.record, files=files, execution=replace(run.record.execution, directory=directory))
     return directory, session
@@ -138,7 +125,7 @@ def native_run(operations=None, files=None, *, client=None, record=None, initial
 
 def inject_native_operations(run, operations):
     """Replace only the native I/O operations provided by a test double."""
-    for name, method in (("submit", "_submit_native"), ("cancel", "_cancel_native"), ("close", "_close_call")):
+    for name, method in (("submit", "_send_submission"), ("cancel", "_request_cancel")):
         if hasattr(operations, name):
             def invoke(*args, _name=name, **kwargs):
                 return getattr(operations, _name)(*args, **kwargs)
@@ -161,7 +148,7 @@ def inject_native_operations(run, operations):
 
 
 def prepare_native_submission(job, request):
-    """Stage a native-only test; _execute_native() commits the actual submission boundary."""
+    """Stage a native-only test; _execute() commits the actual submission boundary."""
     from kkrunner import RunFileState
 
     job._record = job.record.update_files(file_state=RunFileState.PREPROCESSING)
@@ -189,20 +176,26 @@ def local_execution_request(spec):
     return project_request(spec, directory, files, selected=plan)
 
 
-def save_snapshot(record, **fields):
-    """Prepare a saved test fixture without exercising calculation orchestration."""
+def save_snapshot(record, *, backend_id=None, store=None, **fields):
+    """Prepare or update a saved fixture at the required lifecycle checkpoint."""
     from dataclasses import replace
     from datetime import datetime, timezone
 
+    if backend_id is not None:
+        fields["execution"] = record.execution.submitted(backend_id)
     now = datetime.now(timezone.utc).isoformat()
     if "file_state" in fields and fields["file_state"].is_terminal:
         fields.setdefault("finished_at", now)
+    if store is not None:
+        return store.save(replace(record, updated_at=now, **fields))
     return record.store._update(record, lambda current: replace(current, updated_at=now, **fields))
 
 
-def drive_native(job, *, request=None, submit_only=False):
-    """Synchronous test driver for one native operation, not a second Run API."""
-    job._execute_native(request=request, submit_only=submit_only)
+def drive_native(job, *, request=None, submit_only=False, on_submitted=None):
+    """Isolate native observation from application file finalization."""
+    _, error = job._execute(request=request, submit_only=submit_only, on_submitted=on_submitted)
+    if error is not None:
+        raise error
     return job.record
 
 
@@ -380,3 +373,34 @@ async def async_wait_until(predicate, timeout=5, *, interval=.01):
             await asyncio.sleep(interval)
         return result
     return await asyncio.wait_for(poll(), timeout)
+
+
+async def retire_task(task):
+    """Cancel and drain an unfinished scenario task during cleanup."""
+    if not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def assert_observation_available(store, record):
+    owner = store.observation_lock(record)
+    assert owner.acquire(blocking=False)
+    owner.release()
+
+
+def forbidden(message):
+    """Fail immediately if an operation outside the tested lifecycle is reached."""
+    import pytest
+    def fail(*args, **kwargs):
+        pytest.fail(message)
+    return fail
+
+
+@contextmanager
+def released_call(pool, release, function, *args, **kwargs):
+    """Always release a blocked operation before the executor joins it."""
+    future = pool.submit(function, *args, **kwargs)
+    try:
+        yield future
+    finally:
+        release()

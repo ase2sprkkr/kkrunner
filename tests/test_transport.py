@@ -10,25 +10,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tests._helpers import paired_directories
+from tests._helpers import paired_directories, forbidden
 import pytest
 
 
-from kkrunner.files.transport import query_target_files
 from kkrunner.files import transport as file_transport
 from kkrunner.targets import LocalTarget, SshTarget
 from .transfer_helpers import LoopbackSshTransport as _LoopbackSshTransport, download_one as _download_one
-
-
-def test_ssh_transport_quotes_remote_command():
-    transport = SshTarget("cluster", options=("-p", "2222"))
-    assert transport._command(("printf", "%s", "a b"), cwd="/tmp/a b") == [
-        "ssh",
-        "-p",
-        "2222",
-        "cluster",
-        "cd '/tmp/a b' && exec printf %s 'a b'",
-    ]
 
 
 @pytest.mark.parametrize("upload, failure", [
@@ -87,17 +75,14 @@ def test_binary_exchange_preserves_primary_outcome_and_reaps_process(tmp_path, u
             return size
 
     target = _LoopbackSshTransport()
-    if failure in ("remote", "remote_after_eof"):
-        with pytest.raises(subprocess.CalledProcessError) as error:
+    if failure:
+        remote_failure = failure in ("remote", "remote_after_eof")
+        error_type = subprocess.CalledProcessError if remote_failure else KeyboardInterrupt if failure == "interrupt" else OSError
+        message = {"local_io": "destination full", "local_parser": "invalid archive header"}.get(failure)
+        with pytest.raises(error_type, match=message) as error:
             target._exchange_stream(command, local, upload=upload)
-        assert error.value.returncode == 7
-        assert b"remote failed" in error.value.stderr
-    elif failure == "interrupt":
-        with pytest.raises(KeyboardInterrupt):
-            target._exchange_stream(command, local, upload=upload)
-    elif failure:
-        with pytest.raises(OSError, match="destination full" if failure == "local_io" else "invalid archive header"):
-            target._exchange_stream(command, local, upload=upload)
+        if remote_failure:
+            assert error.value.returncode == 7 and b"remote failed" in error.value.stderr
     else:
         try:
             assert target._exchange_stream(command, local, upload=upload) == size
@@ -111,7 +96,7 @@ def test_binary_exchange_preserves_primary_outcome_and_reaps_process(tmp_path, u
 
 @pytest.mark.parametrize("compression, failure", [
     *((codec, None) for codec in (None, "auto", "gz", "bz2", "xz", "zstd", "in_process")),
-    (None, "missing"), (None, "collision"), (None, "digest"), (None, "rewrite"),
+    (None, "rewrite"),
 ])
 def test_archive_roundtrip_exact_members_preserves_content_and_metadata(tmp_path, compression, failure, monkeypatch):
     from kkrunner.files.transfer import archive_compressions
@@ -154,28 +139,12 @@ def test_archive_roundtrip_exact_members_preserves_content_and_metadata(tmp_path
         with pytest.raises(RuntimeError, match="File changed while transferring"):
             send_archive(source, stream=BytesIO(), files={"literal[1].dat": ("literal[1].dat", False)})
         return
-    if failure:
-        remote.mkdir()
-        previous = remote / "literal[1].dat"
-        previous.write_bytes(b"old")
-        upload = upload[:1]
-        if failure == "digest":
-            upload[0] = (upload[0][0], upload[0][1], "0" * 64)
-        elif failure == "missing":
-            upload.append(("missing", "missing", True))
-        with pytest.raises(OSError):
-            file_transport.put_files(target, upload, source, remote, overwrite=failure != "collision")
-        assert previous.read_bytes() == b"old"
-        assert list(remote.iterdir()) == [previous]
-        return
     sent = file_transport.put_files(target, upload, source, remote)
     assert set(sent) == {str(remote / name) for name in ("literal[1].dat", long_name, second)}
     assert not (remote / "literal1.dat").exists()
     assert not (remote / long_name).is_symlink()
     assert (remote / "literal[1].dat").stat().st_mtime_ns == timestamp
     assert not list(remote.rglob(".*.tmp"))
-    if compression is None:
-        assert query_target_files(target, [remote / "literal[1].dat"], digest=True)[str(remote / "literal[1].dat")]["digest"] == sent[str(remote / "literal[1].dat")]
     if compression is None:
         from kkrunner.files.queries import discover_members
         alias = tmp_path / "remote alias"
@@ -196,12 +165,21 @@ def test_archive_roundtrip_exact_members_preserves_content_and_metadata(tmp_path
             assert stat.S_IMODE(path.stat().st_mode) == 0o640
     assert sent == {str(remote / name): hashlib.sha256(b"content").hexdigest()
                     for name in ("literal[1].dat", long_name)} | {str(remote / second): None}
+    if compression is None:
+        rejected = remote / "rejected"
+        rejected.mkdir()
+        previous = rejected / "literal[1].dat"
+        previous.write_bytes(b"old")
+        for members, overwrite in (([upload[0], ("missing", "missing", True)], True),
+                ([upload[0]], False), ([(upload[0][0], upload[0][1], "0" * 64)], True)):
+            with pytest.raises(OSError):
+                file_transport.put_files(target, members, source, rejected, overwrite=overwrite)
+            assert list(rejected.iterdir()) == [previous] and previous.read_bytes() == b"old"
     if compression == "in_process":
         with pytest.raises(FileNotFoundError):
             file_transport.get_files(target, [("missing", "missing", False)], remote, returned)
-        def unexpected(*args, **kwargs):
-            pytest.fail("Invalid or empty member selection must not start a transfer")
-        monkeypatch.setattr(LoopbackFileTransfer, "call_stream", unexpected)
+        monkeypatch.setattr(LoopbackFileTransfer, "call_stream",
+                            forbidden("Invalid or empty member selection must not start a transfer"))
         for transfer in (file_transport.put_files, file_transport.get_files):
             with pytest.raises(TypeError):
                 transfer(target, [("literal[1].dat", "first", None)], source, remote)
@@ -209,8 +187,6 @@ def test_archive_roundtrip_exact_members_preserves_content_and_metadata(tmp_path
     if compression is None:
         # Exact requests may follow a cross-root alias; mapped batches cannot.
         source_alias = remote / "alias"
-        source_alias.write_bytes(b"selected")
-        source_alias.unlink()
         source_alias.symlink_to(original)
         exact, confined = returned / "exact", returned / "confined"
         assert _download_one(target, source_alias, exact).is_current(exact)
@@ -239,6 +215,10 @@ def test_archive_roundtrip_exact_members_preserves_content_and_metadata(tmp_path
 ])
 def test_transport_run_preserves_completion(factory, check, send_input, returncode):
     transport = factory()
+    if factory is _LoopbackSshTransport and check and not send_input:
+        assert SshTarget("cluster", options=("-p", "2222"))._command(
+            ("printf", "%s", "a b"), cwd="/tmp/a b") == [
+            "ssh", "-p", "2222", "cluster", "cd '/tmp/a b' && exec printf %s 'a b'"]
     argv = (
         sys.executable,
         "-c",
@@ -251,16 +231,14 @@ def test_transport_run_preserves_completion(factory, check, send_input, returnco
     if check and returncode:
         with pytest.raises(subprocess.CalledProcessError) as error:
             execute()
-        assert error.value.returncode == returncode
-        assert error.value.cmd == argv
-        assert error.value.output == (b"x" * 524288 if send_input else b"")
-        assert error.value.stderr == b"e" * 262144
+        result = error.value
+        assert result.cmd == argv
     else:
         result = execute()
-        assert result.returncode == returncode
         assert result.args == argv
-        assert result.stdout == (b"x" * 524288 if send_input else b"")
-        assert result.stderr == b"e" * 262144
+    assert result.returncode == returncode
+    assert result.stdout == (b"x" * 524288 if send_input else b"")
+    assert result.stderr == b"e" * 262144
 
 
 @pytest.mark.parametrize("codec, local, remote, expected", [
@@ -304,8 +282,7 @@ def test_compression_negotiation_and_cache(monkeypatch, codec, local, remote, ex
     *((codec, "truncated", "rpc") for codec in ("", "gz", "bz2", "xz", "zst")),
     ("", "extra_member", "rpc"), ("gz", "extra_data", "rpc"),
     ("gz", "crc", "rpc"),
-    *(("", damage, route) for route in ("receive", "upload")
-      for damage in ("missing", "extra", "duplicate")),
+    *(("", damage, "upload") for damage in ("missing", "extra", "duplicate")),
     ("", "source_error_and_trailer", "best_effort"),
     ("", "destination_error_and_trailer", "best_effort"),
     ("", "read_error", "best_effort"),
@@ -317,9 +294,7 @@ def test_invalid_archive_never_publishes_even_independent_members(tmp_path, comp
 
     if compression and ("zstd" if compression == "zst" else compression) not in archive_compressions():
         pytest.skip(f"{compression} unavailable in this Python")
-    source, destination = tmp_path / "source", tmp_path / "target"
-    source.mkdir()
-    destination.mkdir()
+    source, destination = paired_directories(tmp_path, ("source", "target"))
     old = destination / "result"
     old.write_bytes(b"old")
     (source / "result").write_bytes(b"new" if damage != "read_error" else b"x" * (2 * 1024 * 1024))

@@ -89,6 +89,7 @@ def test_reference_overlaps_preserves_literal_and_expanded_path_semantics(
     (False, None, "/work", True), (True, "~/work", "/work", False),
     (False, "/work", "~/work", True), (True, "/work/../work", "/work", True),
     (False, "/work", "/scratch/../work", False),
+    (False, "/work", "/work//job", False), (True, "/work", "noncanonical-local", False),
 ])
 def test_remote_file_namespace_is_validated_at_history_and_reservation_boundaries(
     tmp_path, memory, directory, root, with_files,
@@ -105,7 +106,8 @@ def test_remote_file_namespace_is_validated_at_history_and_reservation_boundarie
         files=FileManifest(
             outputs=named_outputs(stdout=FileEntry(
                 tmp_path / "result", "/work/result" if root else None) if with_files else None),
-            mapping=FileMapping(tmp_path, root) if root else None),
+            mapping=(FileMapping(tmp_path / ".." / tmp_path.name, "/work") if root == "noncanonical-local"
+                     else FileMapping(tmp_path, root) if root else None)),
     )
     for operation in (manager.conflicts, manager.reserve, store.save):
         with pytest.raises(ValueError, match="committed file mapping and working directory"):
@@ -323,7 +325,7 @@ def test_literal_mapping_root_alias_has_same_exclusion_and_reservation_semantics
     from kkrunner.files import FileMapping
     from kkrunner.files.availability import output_exclusion
     from kkrunner.files.snapshots import check_destination
-    from kkrunner.runs.conflicts import referenced_paths
+    from kkrunner.targets import SshTarget
 
     actual = tmp_path / "project[1]"
     actual.mkdir()
@@ -352,3 +354,18 @@ def test_literal_mapping_root_alias_has_same_exclusion_and_reservation_semantics
                 check_destination(files, source, path)
         else:
             assert check_destination(files, source, path) == path
+
+    # Independent of the local alias spelling; exercise the remote root matrix only once.
+    if mapping_root != "alias":
+        return
+    for shared in (False, True):
+        mapping = FileMapping(actual, "/work[1]", filesystem_id="fs", shared_filesystem=shared)
+        owner = RunRecord.new(directory=actual, remote_directory="/work[1]", target=SshTarget("cluster"),
+            files=FileManifest(mapping=mapping, outputs=OutputFiles(declarations=(
+                FileEntry(actual / "*.dat", "/work[1]/*.dat", kind="pattern"),))))
+        for remote_root, expected in (("/work[1]", True), ("/work1", False)):
+            writer = RunRecord.new(directory=actual, remote_directory="/work[1]", target=SshTarget("peer"),
+                files=FileManifest(mapping=mapping, outputs=OutputFiles(declarations=(
+                    FileEntry(remote_path=remote_root + "/new.dat"),))))
+            assert submission_conflicts(owner, writer) is expected
+            assert submission_conflicts(writer, owner) is expected

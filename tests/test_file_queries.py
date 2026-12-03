@@ -28,43 +28,83 @@ def _matching_paths(target, sources, root):
     return tuple(sorted({path for group in groups for path, _ in group}))
 
 
-@pytest.mark.parametrize("change", ["resize", "replace", "disappear"])
-def test_file_observation_never_publishes_mixed_contents(tmp_path, monkeypatch, change):
-    from kkrunner.files.versions import FileVersion, FileVersionCaptureError
+@pytest.mark.parametrize("operation", ["resize", "replace", "disappear", "redirect", "fifo"])
+def test_file_observation_rejects_changed_or_substituted_source(tmp_path, monkeypatch, operation):
+    from dataclasses import replace
+    from io import BytesIO
+    from kkrunner.files.versions import FileState, FileVersion, FileVersionCaptureError
+    from kkrunner.files.snapshots import stream_snapshot
+    from kkrunner.files.transfer import send_archive
 
-    path = tmp_path / "input.dat"
-    original = queries.open_regular_file
-    calls = []
-
-    def changed_during_hash(source, **kwargs):
-        opened = original(source, **kwargs)
-        calls.append(str(source))
-        if len(calls) == 1:
-            if change == "resize":
-                path.write_bytes(b"new contents")
-            elif change == "replace":
-                info = path.stat()
-                replacement = tmp_path / "replacement"
-                replacement.write_bytes(b"new")
-                os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
-                replacement.replace(path)
-            else:
-                path.unlink()
-        return opened
-
+    path, other = tmp_path / "source", tmp_path / "other"
     path.write_bytes(b"old")
-    monkeypatch.setattr(queries, "open_regular_file", changed_during_hash)
+    captured = FileVersion.capture(path, strict=True)
+    mutation = operation in ("resize", "replace", "disappear")
+    fifo = operation == "fifo"
+    calls = []
+    if fifo and not hasattr(os, "mkfifo"):
+        pytest.skip("requires POSIX FIFOs")
+    if mutation:
+        original = queries.open_regular_file
+
+        def changed_during_hash(source, **kwargs):
+            opened = original(source, **kwargs)
+            calls.append(str(source))
+            if len(calls) == 1:
+                if operation == "resize":
+                    path.write_bytes(b"new contents")
+                elif operation == "replace":
+                    info = path.stat()
+                    other.write_bytes(b"new")
+                    os.utime(other, ns=(info.st_atime_ns, info.st_mtime_ns))
+                    other.replace(path)
+                else:
+                    path.unlink()
+            return opened
+
+        monkeypatch.setattr(queries, "open_regular_file", changed_during_hash)
+    else:
+        other.write_bytes(b"new")
+        original_open = os.open
+
+        def substituted(name, flags, *args, **kwargs):
+            if os.fsdecode(name) == str(path):
+                if fifo:
+                    assert flags & os.O_NONBLOCK
+                    path.unlink()
+                    os.mkfifo(path)
+                else:
+                    name = other
+            return original_open(name, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", substituted)
+    if operation == "redirect":
+        with pytest.raises(FileVersionCaptureError, match="stable contents"):
+            FileVersion.capture(path, strict=True)
+        assert not FileVersion.capture(path).available
+        assert replace(captured, fingerprint=None).state(path) is FileState.OVERWRITTEN
+        with pytest.raises(OSError) as exc:
+            queries.file_digest(path)
+        assert exc.value.errno == errno.EAGAIN
     reply = queries.query_files([str(path)], digest=True)[str(path)]
     assert "digest" not in reply
-    if change == "disappear":
+    if operation == "disappear":
         assert reply["status"] == "missing"
     else:
         assert reply["status"] == "error"
-        with pytest.raises(OSError, match="changed while observing") as error:
+        with pytest.raises(OSError, match="changed while observing" if mutation else None) as error:
             queries.checked_files({str(path): reply})
-        assert error.value.errno == errno.EAGAIN
-
-    if change == "resize":
+        assert error.value.errno == (errno.EINVAL if fifo else errno.EAGAIN)
+    if fifo:
+        item = queries.query_files([path], digest=True)[str(path)]
+        assert stat.S_ISFIFO(item["fingerprint"][2]) and "digest" not in item
+        for observe in (lambda: send_archive(tmp_path, stream=BytesIO(), files={"source": "source"}),
+                        lambda: stream_snapshot(path, stream=BytesIO())):
+            path.unlink()
+            path.write_bytes(b"old")
+            with pytest.raises(ValueError, match="not a regular file"):
+                observe()
+    if operation == "resize":
         path.write_bytes(b"old")
         calls.clear()
         expected = FileVersion.capture(path, digest=False)
@@ -76,57 +116,6 @@ def test_file_observation_never_publishes_mixed_contents(tmp_path, monkeypatch, 
         captured = FileVersion.capture(path, strict=True)
         assert calls == [str(path)] * 2
         assert captured.digest == queries.file_digest(path) and captured.is_current(path)
-
-
-@pytest.mark.parametrize("operation", ["redirect", "query", "archive", "snapshot"])
-def test_open_regular_file_rejects_substitution(tmp_path, monkeypatch, operation):
-    from dataclasses import replace
-    from io import BytesIO
-    from kkrunner.files.versions import FileState, FileVersion, FileVersionCaptureError
-    from kkrunner.files.snapshots import stream_snapshot
-    from kkrunner.files.transfer import send_archive
-
-    fifo = operation != "redirect"
-    if fifo and not hasattr(os, "mkfifo"):
-        pytest.skip("requires POSIX FIFOs")
-    path, other = tmp_path / "source", tmp_path / "other"
-    path.write_bytes(b"old")
-    other.write_bytes(b"new")
-    captured = FileVersion.capture(path, strict=True)
-    original_open = os.open
-
-    def substituted(name, flags, *args, **kwargs):
-        if os.fsdecode(name) == str(path):
-            if fifo:
-                assert flags & os.O_NONBLOCK
-                path.unlink()
-                os.mkfifo(path)
-            else:
-                name = other
-        return original_open(name, flags, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", substituted)
-    if not fifo:
-        with pytest.raises(FileVersionCaptureError, match="stable contents"):
-            FileVersion.capture(path, strict=True)
-        assert not FileVersion.capture(path).available
-        assert replace(captured, fingerprint=None).state(path) is FileState.OVERWRITTEN
-        with pytest.raises(OSError) as exc:
-            queries.file_digest(path)
-        assert exc.value.errno == errno.EAGAIN
-    if operation in ("redirect", "query"):
-        reply = queries.query_files([str(path)], digest=True)[str(path)]
-        assert reply["status"] == "error" and "digest" not in reply
-        assert reply["error"]["errno"] == (errno.EINVAL if fifo else errno.EAGAIN)
-        if fifo:
-            item = queries.query_files([path], digest=True)[str(path)]
-            assert stat.S_ISFIFO(item["fingerprint"][2]) and "digest" not in item
-    elif operation == "archive":
-        with pytest.raises(ValueError, match="not a regular file"):
-            send_archive(tmp_path, stream=BytesIO(), files={"source": "source"})
-    else:
-        with pytest.raises(ValueError, match="not a regular file"):
-            stream_snapshot(path, stream=BytesIO())
 
 
 @pytest.mark.parametrize("factory", [LocalTarget, lambda: _LoopbackSshTransport(isolated=True)])
@@ -146,23 +135,21 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory, m
         ("TAU[1]/empty", "tree"), ("absent", "tree"),
         ("TAU[1]", "tree"), ("TAU[1]/a.dat", "file"), ("TAU[1]/empty", "directory"),
         ("TAU[1]/a.dat", "directory"), ("./TAU*/**/*.dat", "pattern"),
+        (str(root / "*.dat"), "pattern"), (str(root / glob.escape("literal[1].dat")), "pattern"),
+        ("**/.*.dat", "pattern"), ("**/.hidden/*.dat", "pattern"),
     ]
     target = factory()
     operation = Operation.standalone(queries.discover_members)
     reply, evidence = target.call(operation, requests, root=str(root), digest={str(tree / "a.dat"): 4, str(tree / ".hidden.dat"): 4})
     groups = [list(map(tuple, members)) for members in reply]
+    member, empty = [(str(tree / "a.dat"), "file")], [(str(tree / "empty"), "directory")]
+    whole_tree = [(str(tree), "directory"), (str(tree / ".hidden.dat"), "file"), *member, *empty]
     assert groups == [
+        [(str(root / "literal[1].dat"), "file")], [(str(root / "literal1.dat"), "file")],
+        whole_tree, member, empty, [], whole_tree, member, empty, [], member,
+        [(str(root / name), "file") for name in ("literal1.dat", "literal[1].dat")],
         [(str(root / "literal[1].dat"), "file")],
-        [(str(root / "literal1.dat"), "file")],
-        [(str(tree), "directory"), (str(tree / ".hidden.dat"), "file"),
-         (str(tree / "a.dat"), "file"), (str(tree / "empty"), "directory")],
-        [(str(tree / "a.dat"), "file")],
-        [(str(tree / "empty"), "directory")],
-        [],
-        [(str(tree), "directory"), (str(tree / ".hidden.dat"), "file"),
-         (str(tree / "a.dat"), "file"), (str(tree / "empty"), "directory")],
-        [(str(tree / "a.dat"), "file")], [(str(tree / "empty"), "directory")], [],
-        [(str(tree / "a.dat"), "file")],
+        [(str(tree / ".hidden.dat"), "file")], [(str(root / ".hidden/other.dat"), "file")],
     ]
     assert set(evidence) == {path for group in groups for path, _ in group}
     assert tuple(evidence[str(tree / "a.dat")]["fingerprint"]) == queries.stat_identity((tree / "a.dat").stat())
@@ -191,7 +178,8 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory, m
             assert walk.call_args_list == [call(root, metadata=False)]
             assert not {os.fspath(c.args[0]) for c in stat_calls.call_args_list} & {
                 str(tree / ".hidden.dat"), str(tree / "a.dat")}
-            selected = dict(zip(paths, observed, strict=True))
+            assert len(paths) == len(observed)
+            selected = dict(zip(paths, observed))
             assert selected[tree] == groups[2] and selected[empty] == groups[4] and not selected[missing]
             assert set(selected[root]) == set(groups[2]) | {
                 (str(root), "directory"), (str(root / ".hidden"), "directory"),
@@ -200,11 +188,6 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory, m
     other.mkdir()
     outside = other / "outside.dat"
     outside.write_bytes(b"secret")
-    assert _matching_paths(target, str(root / "*.dat"), root) == tuple(sorted(
-        str(root / name) for name in ("literal[1].dat", "literal1.dat")))
-    assert _matching_paths(target, str(root / glob.escape("literal[1].dat")), root) == (str(root / "literal[1].dat"),)
-    assert _matching_paths(target, "**/.*.dat", root) == (str(tree / ".hidden.dat"),)
-    assert _matching_paths(target, "**/.hidden/*.dat", root) == (str(root / ".hidden" / "other.dat"),)
     paths = [tree / name for name in ("a.dat", "a b.dat", "tab\tline\nquote'\".dat",
                                         "-option.dat", "žluťoučký.dat", "[literal]*.dat")]
     for path in paths[1:]:
@@ -234,21 +217,19 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory, m
         typed = [(str(root / name), kind) for kind in kinds
                  for name in ("literal[1].dat", "TAU[1]", "file-link", "dir-link", "missing-link")]
         observed, metadata = target.call(operation, typed, digest={})
-        for (path, kind), members in zip(typed, observed, strict=True):
+        assert len(typed) == len(observed)
+        for (path, kind), members in zip(typed, observed):
             name = os.path.basename(path)
             present = (kind == "file" and name in ("literal[1].dat", "file-link")
                        or kind == "directory" and name == "TAU[1]")
             assert list(map(tuple, members)) == ([(path, kind)] if present else [])
         assert tuple(metadata[str(root / "file-link")]["fingerprint"]) == queries.stat_identity((tree / "a.dat").stat())
-    requested = [root / "file-link", root / "absent", paths[0], tree, root / "missing-link"]
-    entries = query_target_files(target, iter((*requested, requested[0])), digest=True)
-    assert list(entries) == list(map(str, requested))
-    linked, missing, regular, directory, dangling = entries.values()
-    assert missing == dangling == {"status": "missing"}
+    linked, directory, dangling = query_target_files(
+        target, [root / "file-link", tree, root / "missing-link"], digest=True).values()
+    assert dangling == selected[absent]
     assert stat.S_ISDIR(directory["fingerprint"].mode) and "digest" not in directory
-    assert isinstance(regular["fingerprint"], FileFingerprint)
-    assert regular["fingerprint"] == FileFingerprint.from_stat(paths[0].stat())
-    assert linked["digest"] == regular["digest"] == selected[a]["digest"]
+    assert selected[a]["fingerprint"] == FileFingerprint.from_stat(paths[0].stat())
+    assert linked == selected[a]
     assert query_target_files(target, []) == {}
     if factory is LocalTarget:
         denied = str(root / "denied")
@@ -270,8 +251,6 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory, m
                 queries.checked_files(results)
             assert error.value.errno == error_number
             assert results[str(paths[-1])]["digest"] == selected[a]["digest"]
-
-    if factory is LocalTarget:
         from kkrunner.files.manifest import FileEntry
         from kkrunner.files.paths import discovered_paths
 
@@ -302,10 +281,12 @@ def test_mixed_discovery_keeps_literal_names_and_membership(tmp_path, factory, m
         with pytest.raises(NotADirectoryError):
             queries.discover_members([(str(tree / "a.dat/child"), "tree"), (str(tree), "tree")])
         alias = tree / "alias"
-        alias.symlink_to(tree / "a.dat")
-        with pytest.raises(ValueError, match="Invalid directory member"):
-            queries.discover_members([(str(tree), "tree")])
-        alias.unlink()
+        for create in (lambda: alias.symlink_to(tree / "a.dat"),
+                       *((lambda: os.mkfifo(alias),) if hasattr(os, "mkfifo") else ())):
+            create()
+            with pytest.raises(ValueError, match="Invalid directory member"):
+                queries.discover_members([(str(tree), "tree")])
+            alias.unlink()
         walk = queries.directory_entries(tree, metadata=False)
         assert any(path == str(tree / "empty") and kind == "directory" for path, kind, _ in walk)
         moved = (tree / "empty").rename(tmp_path / "moved-empty")

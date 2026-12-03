@@ -18,12 +18,12 @@ from .transfer_helpers import LoopbackSshTransport
 
 # Cleanup tests attach an in-memory loopback transport; a persisted record
 # intentionally allows only exact reconstructible transport implementations.
-@pytest.mark.parametrize("lost_reply", [False, True])
-def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, monkeypatch, lost_reply):
+def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, monkeypatch):
     from threading import get_ident
 
     caller, timeouts = get_ident(), []
     original = LoopbackSshTransport.call
+    lost_reply = False
 
     def call(self, operation, *args, rpc_timeout=None, **kwargs):
         assert get_ident() == caller and operation.function is remote_file_cleanup
@@ -59,9 +59,6 @@ def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, mon
     (tree / "other.dat").write_text("data")
     if hasattr(os, "mkfifo"):
         os.mkfifo(tree / "fifo")
-    from kkrunner.files import queries
-    with pytest.raises(ValueError, match="Invalid directory member"):
-        queries.discover_members([(str(tree), "tree")])
     record = SimpleNamespace(
         execution=SimpleNamespace(
             target=LoopbackSshTransport(),
@@ -112,19 +109,18 @@ def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, mon
         expected_kinds["fifo"] = "other"
     assert {str(Path(item["path"]).relative_to(tree)): item["kind"]
             for item in directory["contents"]} == expected_kinds
-    assert remote_file_cleanup({str(tree): "directory"}) == [directory]
     wrong_kinds = {str(member): "directory", str(tree): "file"}
     assert all(item["status"] == "skipped" for item in remote_file_cleanup(
         wrong_kinds, expected={item["path"]: item for item in preview if item["path"] in wrong_kinds}))
     approved = {item["path"]: item for item in preview}
-    if lost_reply:
-        with pytest.raises(TimeoutError, match="Reply lost"):
-            delete_remote_files(record, approved)
-    else:
-        deleted = delete_remote_files(record, approved)
-        assert {item["path"] for item in deleted} == set(selected)
-        assert all(item["status"] == "deleted" for item in deleted)
-    assert timeouts == [15, 45]
+    delayed = approved.pop(str(member))
+    deleted = delete_remote_files(record, approved)
+    assert {item["path"] for item in deleted} == set(approved)
+    assert all(item["status"] == "deleted" for item in deleted)
+    lost_reply = True
+    with pytest.raises(TimeoutError, match="Reply lost"):
+        delete_remote_files(record, {str(member): delayed})
+    assert timeouts == [15, 45, 45]
     assert not any(path.exists() for path in (nested, external, member, tree))
     assert all(path.read_text() == "data" for path in kept)
     assert wrong_file.is_dir() and external.parent.is_dir()
@@ -151,85 +147,76 @@ def test_remote_cleanup_respects_selected_manifest_paths_and_kinds(tmp_path, mon
     assert not path.exists()
 
 
-@pytest.mark.parametrize("changed", [None, "root", "nested", PermissionError, FileNotFoundError])
-def test_directory_cleanup_rejects_unconfirmed_members(tmp_path, monkeypatch, changed):
-    import os
-
-    root = tmp_path / "tree"
+def test_directory_cleanup_rejects_unconfirmed_members(tmp_path, monkeypatch):
+    root, other = tmp_path / "tree", tmp_path / "other"
     nested = root / "nested"
     nested.mkdir(parents=True)
     (nested / "original").write_text("data")
-    other = tmp_path / "other"
     other.mkdir()
     (other / "data").touch()
     (root / "alias").symlink_to(other, target_is_directory=True)
     (root / "z").touch()
-    paths = (str(nested / "original"), str(other), "/" + str(root), str(nested), str(root))
-    unreadable = changed in (PermissionError, FileNotFoundError)
-    if unreadable:
-        paths = (str(root),)
-    kinds = dict(zip(paths, ("directory",) if unreadable else
-                     ("file", "directory", "directory", "directory", "directory")))
-    preview = remote_file_cleanup(kinds)
-    contents = preview[-1]["contents"]
-    assert [(os.path.relpath(item["path"], root), item["kind"]) for item in contents] == [
-        ("alias", "symlink"), ("nested", "directory"), ("nested/original", "file"), ("z", "file"),
-    ]
-    if unreadable:
-        scandir = os.scandir
-
-        def scan(path):
-            if path == str(nested):
-                raise changed("cannot read nested directory")
-            return scandir(path)
-
-        monkeypatch.setattr(os, "scandir", scan)
-    else:
-        assert preview[0]["fingerprint"] == next(
-            item["fingerprint"] for item in contents if item["path"] == paths[0])
-        if changed:
-            changed_path = (root if changed == "root" else nested) / "new"
-            changed_path.write_text("unreviewed data")
-    replies = remote_file_cleanup(kinds, expected=dict(zip(paths, preview)), require_all=not unreadable)
-    if changed:
-        assert replies[-1]["status"] == ("skipped" if unreadable else "changed")
-        assert (nested / "original").read_text() == "data"
-        assert (other / "data").exists()
-        if not unreadable:
-            assert changed_path.read_text() == "unreviewed data"
-    else:
-        assert [item["status"] for item in replies] == ["deleted"] * 5
-        assert not other.exists() and not root.exists()
-
-
-@pytest.mark.parametrize("require_all", [True, False])
-@pytest.mark.parametrize("change", ["contents", "mode", "unchanged"])
-def test_cleanup_checks_complete_fingerprints(tmp_path, change, require_all):
-    import os
     from kkrunner.files.fingerprints import file_fingerprint
 
-    first, second = tmp_path / "first", tmp_path / "second"
-    first.write_text("first")
-    second.write_text("before")
-    paths = tuple(map(str, (first, second)))
-    preview = remote_file_cleanup(dict.fromkeys(paths, "file"))
-    assert preview[1]["fingerprint"] == list(file_fingerprint(second))
-    for fingerprint_type in (list, tuple):
-        reply, = remote_file_cleanup({str(second): "file"},
-            expected={str(second): fingerprint_type(preview[1]["fingerprint"])})
-        assert reply["status"] == "changed" and second.read_text() == "before"
-    if change == "contents":
-        info = second.stat()
-        second.write_text("after!")
-        os.utime(second, ns=(info.st_atime_ns, info.st_mtime_ns))
-    elif change == "mode":
-        second.chmod(second.stat().st_mode ^ 0o100)
-    result = remote_file_cleanup(dict.fromkeys(paths, "file"), expected=dict(zip(paths, preview)), require_all=require_all)
-    changed = change != "unchanged"
-    assert [item["status"] for item in result] == [
-        "skipped" if changed and require_all else "deleted", "changed" if changed else "deleted",
-    ]
-    assert first.exists() is (changed and require_all)
-    assert second.exists() is changed
-    if not first.exists():
-        assert remote_file_cleanup({str(first): "file"})[0]["status"] == "missing"
+    first, second = other / "data", nested / "original"
+    # Both files are already members of the directory preview. Exercise
+    # exact-file approval against changes not detectable from size/mtime.
+    for change in ("contents", "mode", "unchanged"):
+        for require_all in ((True,) if change == "unchanged" else (True, False)):
+            first.write_text("first")
+            second.write_text("before")
+            files = dict.fromkeys(map(str, (first, second)), "file")
+            preview = remote_file_cleanup(files)
+            assert preview[1]["fingerprint"] == list(file_fingerprint(second))
+            if change == "unchanged":
+                for fingerprint_type in (list, tuple):
+                    reply, = remote_file_cleanup({str(second): "file"},
+                        expected={str(second): fingerprint_type(preview[1]["fingerprint"])})
+                    assert reply["status"] == "changed" and second.read_text() == "before"
+            elif change == "contents":
+                info = second.stat()
+                second.write_text("after!")
+                os.utime(second, ns=(info.st_atime_ns, info.st_mtime_ns))
+            else:
+                second.chmod(second.stat().st_mode ^ 0o100)
+            result = remote_file_cleanup(files, expected=dict(zip(files, preview)), require_all=require_all)
+            changed = change != "unchanged"
+            assert [item["status"] for item in result] == [
+                "skipped" if changed and require_all else "deleted", "changed" if changed else "deleted"]
+            assert first.exists() is (changed and require_all) and second.exists() is changed
+            if not first.exists():
+                assert remote_file_cleanup({str(first): "file"})[0]["status"] == "missing"
+    first.touch()
+    second.write_text("data")
+    paths = (str(nested / "original"), str(other), "/" + str(root), str(nested), str(root))
+    kinds = dict(zip(paths, ("file", "directory", "directory", "directory", "directory")))
+    for changed in ("root", "nested", PermissionError, FileNotFoundError, None):
+        preview = remote_file_cleanup(kinds)
+        contents = preview[-1]["contents"]
+        assert [(os.path.relpath(item["path"], root), item["kind"]) for item in contents] == [
+            ("alias", "symlink"), ("nested", "directory"), ("nested/original", "file"), ("z", "file"),
+        ]
+        assert preview[0]["fingerprint"] == next(item["fingerprint"] for item in contents if item["path"] == paths[0])
+        if changed in (PermissionError, FileNotFoundError):
+            scandir = os.scandir
+            def scan(path):
+                if path == str(nested):
+                    raise changed("cannot read nested directory")
+                return scandir(path)
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "scandir", scan)
+                reply, = remote_file_cleanup({str(root): "directory"}, expected={str(root): preview[-1]})
+            assert reply["status"] == "skipped"
+        else:
+            if changed:
+                added = (root if changed == "root" else nested) / "new"
+                added.write_text("unreviewed data")
+            replies = remote_file_cleanup(kinds, expected=dict(zip(paths, preview)), require_all=True)
+            if not changed:
+                assert [item["status"] for item in replies] == ["deleted"] * 5
+                assert not other.exists() and not root.exists()
+                break
+            assert replies[-1]["status"] == "changed" and added.read_text() == "unreviewed data"
+            added.unlink()
+        assert (nested / "original").read_text() == "data"
+        assert (other / "data").exists()

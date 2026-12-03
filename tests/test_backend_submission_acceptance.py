@@ -9,10 +9,10 @@ from kkrunner.backends.contracts import ObservationUnavailable, SubmissionNotSta
 @pytest.mark.parametrize("facts, certainty", [
     ({"state": "running", "remote_id": "accepted"}, "accepted"),
     *[({"state": "failed", "remote_id": "accepted", "failure_phase": phase}, "accepted")
-      for phase in ("execution", "launch", "submission")],
-    ({"state": "failed", "failure_phase": "submission", "error": "rejected"}, "rejected"),
-    *[({"state": "failed", "failure_phase": phase}, "rejected") for phase in ("submission", "launch")],
-    *[({"state": "failed", "failure_phase": phase}, "unknown") for phase in ("execution", "output")],
+      for phase in ("execution", "launch")],
+    ({"state": "failed", "failure_phase": "launch", "error": "rejected"}, "rejected"),
+    ({"state": "failed", "failure_phase": "launch"}, "rejected"),
+    ({"state": "failed", "failure_phase": "execution"}, "unknown"),
     ({"state": "failed"}, "unknown"), ({"state": "unknown"}, "unknown"),
     *[({"state": "failed", "failure_phase": "launch", "remote_id": invalid}, "unknown")
       for invalid in (True, 42, "", [])],
@@ -20,7 +20,7 @@ from kkrunner.backends.contracts import ObservationUnavailable, SubmissionNotSta
     *((reply | {"remote_id": "accepted"}, (ValueError, None)) for reply in (
         {},
         *({"state": state} for state in ("preprocessing", "collecting", "postprocessing", "submitting", "lost")),
-        *({"state": "failed", "failure_phase": phase} for phase in ("preprocessing", "files", "download", "postprocessing")),
+        *({"state": "failed", "failure_phase": phase} for phase in ("submission", "preprocessing", "files", "output", "discovery", "download", "postprocessing")),
         {"state": "running", "output_pending": True},
     )),
     *(({"state": "finished", "remote_id": "accepted", name: value}, (TypeError, name)) for name, value in (
@@ -40,22 +40,21 @@ def test_submission_confirmation_preserves_identity_and_certainty(facts, certain
     if certainty == "accepted":
         identity, status = confirm_submission(facts)
         assert identity == "accepted" and status == decode_job_status(facts)
-    elif certainty == "rejected":
-        with warnings.catch_warnings(), pytest.raises(SubmissionNotStarted) as exc:
-            warnings.simplefilter("error", MpiNotFoundWarning)
-            confirm_submission(facts)
+        return
+    rejected = certainty == "rejected"
+    with warnings.catch_warnings(), pytest.raises(SubmissionNotStarted if rejected else ObservationUnavailable) as exc:
+        warnings.simplefilter("error", MpiNotFoundWarning)
+        confirm_submission(facts)
+    if rejected:
         assert exc.value.status == decode_job_status(facts)
         assert str(exc.value) == facts.get("error", "Backend rejected submission")
-    else:
-        with warnings.catch_warnings(), pytest.raises(ObservationUnavailable) as exc:
-            warnings.simplefilter("error", MpiNotFoundWarning)
-            confirm_submission(facts)
-        malformed = isinstance(certainty, tuple)
-        assert exc.value.backend_id == ("accepted" if malformed or certainty == "warning" else None)
-        if malformed:
-            error, message = certainty
-            assert isinstance(exc.value.__cause__, error)
-            if message:
-                assert message in str(exc.value.__cause__)
-        elif certainty == "warning":
-            assert isinstance(exc.value.__cause__, MpiNotFoundWarning)
+        return
+    malformed = isinstance(certainty, tuple)
+    assert exc.value.backend_id == ("accepted" if malformed or certainty == "warning" else None)
+    if malformed:
+        error, message = certainty
+        assert isinstance(exc.value.__cause__, error)
+        if message:
+            assert message in str(exc.value.__cause__)
+    elif certainty == "warning":
+        assert isinstance(exc.value.__cause__, MpiNotFoundWarning)

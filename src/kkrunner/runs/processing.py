@@ -4,7 +4,7 @@ Live and historical callers own their resources and storage boundaries.
 """
 
 
-from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunFileState, RunState
+from kkrunner.execution import FailurePhase, RunFileState, RunState
 from kkrunner.files.transport import requires_file_transfer
 from kkrunner.runs.records import RunRecord
 
@@ -46,31 +46,30 @@ def read_captured_files(files, read, *, primary_only=False):
         if stdout is None or stdout.local_path is None or stdout.version is None:
             raise CapturedResultUnavailable("output result file is unavailable")
 
-    def verify():
-        if primary_only:
-            state = stdout.version.state(stdout.local_path)
-        else:
-            if (failed := outputs.first_failed_file):
-                raise OSError(failed.availability_message or "Output files unavailable")
-            state = outputs.state
-        if state is not FileState.CURRENT:
-            raise ValueError(f"Postprocessing requires unchanged captured files ({state.value})")
+    def verify(*, after_read=False):
+        try:
+            if primary_only:
+                state = stdout.version.state(stdout.local_path)
+            else:
+                if (failed := outputs.first_failed_file):
+                    raise OSError(failed.availability_message or "Output files unavailable")
+                state = outputs.state
+            if state is not FileState.CURRENT:
+                raise ValueError(f"Postprocessing requires unchanged captured files ({state.value})")
+        except (OSError, ValueError) as exc:
+            if after_read:
+                raise CapturedResultUnavailable(
+                    "historical output disappeared or changed during parsing" if primary_only
+                    else "Historical files changed during postprocessing"
+                ) from exc
+            if primary_only:
+                raise CapturedResultUnavailable(f"historical output is unavailable: {exc}") from exc
+            raise
 
-    try:
-        verify()
-    except (OSError, ValueError) as exc:
-        if primary_only:
-            raise CapturedResultUnavailable(f"historical output is unavailable: {exc}") from exc
-        raise
+    verify()
     input_file = current_input_file(files)
     result = read(input_file)
-    try:
-        verify()
-    except (OSError, ValueError) as exc:
-        raise CapturedResultUnavailable(
-            "historical output disappeared or changed during parsing" if primary_only
-            else "Historical files changed during postprocessing"
-        ) from exc
+    verify(after_read=True)
     if (primary_only or input_file is not None) and current_input_file(files) != input_file:
         raise CapturedResultUnavailable(
             "historical input changed during parsing" if primary_only
@@ -83,7 +82,7 @@ def read_captured_result(record, process_result, *, primary_only=False):
     """Apply the execution contract, then read the same captured file model."""
     from kkrunner.runs.base import ExecutionOutcome
 
-    if not record.state.is_terminal or record.failure_phase in NO_EXECUTION_FAILURES:
+    if not record.state.is_terminal or record.failure_phase == FailurePhase.LAUNCH:
         raise CapturedResultUnavailable("Captured output is unavailable: no authoritative file snapshot")
 
     return read_captured_files(
@@ -101,13 +100,13 @@ def complete_processing(record, process_result, *, publish=None):
     if record.file_state == RunFileState.DONE:
         # The claim settled a cancelled calculation without starting processing.
         return record, captured_outcome(record)
+    publish = publish or record.update_files
     try:
         result = read_captured_result(record, process_result)
     except Exception as exc:
-        (publish or record.update_files)(file_state=RunFileState.FAILED,
-                                        file_failure_phase=FailurePhase.POSTPROCESSING, file_message=str(exc))
+        publish(file_state=RunFileState.FAILED, file_failure_phase=FailurePhase.POSTPROCESSING, file_message=str(exc))
         raise
-    return (publish or record.update_files)(file_state=RunFileState.POSTPROCESSED), result
+    return publish(file_state=RunFileState.POSTPROCESSED), result
 
 
 def finish_files(record, *, commit=None, close_error=None, collect=True, retrieve_ended=True):
@@ -125,14 +124,13 @@ def finish_files(record, *, commit=None, close_error=None, collect=True, retriev
     if not record.file_state.is_finalizing:
         # A late cancellation of an already captured result is the only
         # remaining completion work outside discovery and collection.
-        if close_error is None and record.collection_phase():
+        if close_error is None and record.collection_pending():
             record = commit(RunRecord.update_files, file_state=RunFileState.DONE)
         return record, close_error if record.is_active else None
 
     error, observed = close_error, None
     files, target = record.files, record.execution.target
-    producer_error = record.file_message if record.file_failure_phase == FailurePhase.OUTPUT else None
-    skip = error is None and producer_error is None and record.failure_phase in NO_EXECUTION_FAILURES
+    producer_error, skip = record.collection_preflight(error)
     if (error is None and producer_error is None and not skip
             and files.outputs.captured_at is None and not files.outputs.first_failed_file):
         if not collect or not target.available or (
@@ -143,11 +141,9 @@ def finish_files(record, *, commit=None, close_error=None, collect=True, retriev
         try:
             validate_collection(target, files)
             if discovering:
-                stream_decision = None
-                if record.failure_phase in (FailurePhase.FILES, FailurePhase.OUTPUT):
-                    stream_decision = "failed", record.message or "Output publication failed"
-                elif record.state == RunState.FAILED and record.failure_phase != FailurePhase.EXECUTION:
-                    stream_decision = "skipped", None
+                stream_decision = (("skipped", None)
+                                   if record.state == RunState.FAILED and record.failure_phase != FailurePhase.EXECUTION
+                                   else None)
                 files, error, observed = discover_results(
                     target, files, require_outputs=record.state == RunState.FINISHED and record.return_code == 0,
                     local_stream_decision=stream_decision,
@@ -158,7 +154,7 @@ def finish_files(record, *, commit=None, close_error=None, collect=True, retriev
             record = commit(RunRecord.update_files, files=files)
             files = record.files
 
-        skip = error is None and record.failure_phase in NO_EXECUTION_FAILURES
+        _, skip = record.collection_preflight(error)
         if error is None and not skip:
             files, error = collect_results(
                 target, files, sync=record.durable,

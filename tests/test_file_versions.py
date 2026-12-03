@@ -10,43 +10,6 @@ import pytest
 from kkrunner.files.versions import FileState, FileVersion
 
 
-def test_file_version_identity_and_metadata_only_capture(tmp_path):
-    path = tmp_path / "result.dat"
-    path.write_bytes(b"contents")
-
-    version = FileVersion.capture(path, digest=False)
-
-    assert version.digest is None
-    assert version.available is False
-    content_version = FileVersion.capture(path)
-    assert version.fingerprint == content_version.fingerprint
-    assert len({version, content_version, FileVersion.capture(path, digest=False)}) == 2
-    assert FileVersion.capture(path, expected=version, digest=False, strict=True) == version
-    assert FileVersion.capture(path, expected=version).matches(version) is False
-    assert version.matches(content_version) and not content_version.matches(version)
-    assert not FileVersion(None).matches(FileVersion(None))
-    info = path.stat()
-    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
-    refreshed = FileVersion.capture(path, expected=content_version)
-    assert refreshed == content_version and refreshed.fingerprint != content_version.fingerprint
-
-    replacement = tmp_path / "replacement"
-    replacement.write_bytes(b"contents")
-    os.replace(replacement, path)
-    assert content_version.state(path) is FileState.CURRENT
-
-    prior = path.stat()
-    path.write_bytes(b"modified")
-    os.utime(path, ns=(prior.st_atime_ns, prior.st_mtime_ns))
-    from dataclasses import replace
-    from kkrunner.files.versions import FileVersionCaptureError
-    with pytest.raises(FileVersionCaptureError, match="File identity changed"):
-        FileVersion.capture(path, expected=content_version)
-    assert replace(content_version, fingerprint=None).state(path) is FileState.OVERWRITTEN
-    path.unlink()
-    assert content_version.state(path) is FileState.MISSING
-
-
 @pytest.mark.parametrize("operation, stage, error, expected", [
     ("state", "before", FileNotFoundError, FileState.MISSING),
     ("state", "digest", PermissionError, FileState.UNAVAILABLE),
@@ -115,6 +78,15 @@ def test_final_capture_verifies_published_version_and_retires_cache_baselines(tm
     path = tmp_path / "output.dat"
     path.write_bytes(b"published")
     version = None if change == "new-receipt" else FileVersion.capture(path, digest=digest)
+    if change == "unchanged" and not digest:
+        content = FileVersion.capture(path)
+        assert version.digest is None and not version.available
+        assert version.fingerprint == content.fingerprint
+        assert len({version, content, FileVersion.capture(path, digest=False)}) == 2
+        assert FileVersion.capture(path, expected=version, digest=False, strict=True) == version
+        assert not FileVersion.capture(path, expected=version).matches(version)
+        assert version.matches(content) and not content.matches(version)
+        assert not FileVersion(None).matches(FileVersion(None))
     cache = FileEntry(tmp_path / "cache.dat", "/remote/cache.dat", availability_state="available")
     caches = (cache, FileEntry(remote_path="/remote/old-cache.dat"),
               FileEntry(tmp_path / "tree", "/remote/tree", kind="directory", availability_state="skipped"))
@@ -185,10 +157,25 @@ def test_final_capture_verifies_published_version_and_retires_cache_baselines(tm
             (entry.local_path, entry.remote_path) for entry in files.namespace_entries()]
     assert files.outputs.stdout.version is version and files.outputs.captured_at is None
     assert files.outputs.cache_baselines == baselines
+    if change == "metadata" and digest:
+        from dataclasses import replace
+
+        assert refreshed.fingerprint != version.fingerprint and refreshed == version
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"published")
+        replacement.replace(path)
+        assert version.state(path) is FileState.CURRENT
+        prior = path.stat()
+        path.write_bytes(b"rewritten")
+        os.utime(path, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+        with pytest.raises(FileVersionCaptureError, match="File identity changed"):
+            FileVersion.capture(path, expected=version)
+        assert replace(version, fingerprint=None).state(path) is FileState.OVERWRITTEN
+        path.unlink()
+        assert version.state(path) is FileState.MISSING
 
 
-@pytest.mark.parametrize("sync", [False, True])
-def test_final_capture_synchronizes_materialized_directory_members(tmp_path, monkeypatch, sync):
+def test_final_capture_synchronizes_materialized_directory_members(tmp_path, monkeypatch):
     from kkrunner.files import FileEntry, FileManifest
     from kkrunner.files.availability import snapshot_result_files
     from kkrunner.files import queries
@@ -207,20 +194,19 @@ def test_final_capture_synchronizes_materialized_directory_members(tmp_path, mon
                     for path, kind in ((tree, "directory"), (empty, "directory"),
                                        (data, "directory"), (member, "file"), (second, "file")))
     files = FileManifest(outputs=OutputFiles(declarations=None,members=entries))
-    if not sync:
-        from kkrunner.files.versions import FileVersionCaptureError
+    from kkrunner.files.versions import FileVersionCaptureError
 
-        version = FileVersion.capture(member)
-        for fields in ({"local_path": tree, "kind": "directory"}, {"remote_path": "/remote/input"}):
-            with pytest.raises(ValueError, match="concrete local file"):
-                FileEntry(version=version, **fields)
-        with monkeypatch.context() as patch:
-            patch.setattr(queries, "open_regular_file", lambda *a, **k: pytest.fail("Directory content is not a file version"))
-            for digest in (False, True):
-                with pytest.raises(FileVersionCaptureError, match="Expected file"):
-                    FileVersion.capture(tree, digest=digest, strict=True)
-                observed = FileVersion.capture(tree, digest=digest)
-                assert not observed.available and observed.state(tree) is FileState.OVERWRITTEN
+    version = FileVersion.capture(member)
+    for fields in ({"local_path": tree, "kind": "directory"}, {"remote_path": "/remote/input"}):
+        with pytest.raises(ValueError, match="concrete local file"):
+            FileEntry(version=version, **fields)
+    with monkeypatch.context() as patch:
+        patch.setattr(queries, "open_regular_file", lambda *a, **k: pytest.fail("Directory content is not a file version"))
+        for digest in (False, True):
+            with pytest.raises(FileVersionCaptureError, match="Expected file"):
+                FileVersion.capture(tree, digest=digest, strict=True)
+            observed = FileVersion.capture(tree, digest=digest)
+            assert not observed.available and observed.state(tree) is FileState.OVERWRITTEN
     synced = []
     names = {path.stat().st_ino: str(path) for path in (member, second)}
     monkeypatch.setattr(os, "fsync", lambda fd: synced.append(("file", names[os.fstat(fd).st_ino])))
@@ -230,24 +216,22 @@ def test_final_capture_synchronizes_materialized_directory_members(tmp_path, mon
     monkeypatch.setattr(durability, "fsync_directory",
                         lambda path: synced.append(("directory", path)))
 
-    captured = snapshot_result_files(files, sync=sync)
-    assert [str(call.args[0]) for call in open_file.call_args_list] == list(map(str, (member, second)))
-    assert captured.outputs.captured_at is not None
-    if sync:
-        assert synced == [("file", str(member)), ("file", str(second)), ("directory", str(data)),
-                          ("directory", str(empty)), ("directory", str(tree)),
-                          ("directory", str(tmp_path))]
-        def fail(directory):
-            raise OSError("directory sync failed")
-        monkeypatch.setattr(durability, "fsync_directory", fail)
+    for sync in (False, True):
+        captured = snapshot_result_files(files, sync=sync)
+        assert [str(call.args[0]) for call in open_file.call_args_list] == list(map(str, (member, second)))
+        assert captured.outputs.captured_at is not None
+        assert synced == ([("file", str(member)), ("file", str(second)), ("directory", str(data)),
+                           ("directory", str(empty)), ("directory", str(tree)),
+                           ("directory", str(tmp_path))] if sync else [])
+        open_file.reset_mock()
+    with monkeypatch.context() as patch:
+        patch.setattr(durability, "fsync_directory", Mock(side_effect=OSError("directory sync failed")))
         with pytest.raises(OSError, match="directory sync failed"):
             snapshot_result_files(files, sync=True)
-    else:
-        assert not synced
-        empty.rmdir()
-        with pytest.raises(OSError):
-            snapshot_result_files(files, sync=False)
-        empty.mkdir()
-        member.unlink()
-        with pytest.raises(OSError):
-            snapshot_result_files(files, sync=False)
+    empty.rmdir()
+    with pytest.raises(OSError):
+        snapshot_result_files(files, sync=False)
+    empty.mkdir()
+    member.unlink()
+    with pytest.raises(OSError):
+        snapshot_result_files(files, sync=False)

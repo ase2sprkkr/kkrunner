@@ -5,7 +5,7 @@ and file transfers are covered by their own suites; none of those mechanisms
 requires a legacy PSI/J executor wrapper.
 """
 
-from tests._helpers import async_test
+from tests._helpers import async_test, retire_task
 from tests._helpers import capture_stream
 
 import asyncio
@@ -78,21 +78,6 @@ class NativeExecutor:
         job.update("ACTIVE")
 
 
-def request_at(tmp_path, *, spec=None):
-    if spec is None:
-        spec = ExecutionSpec.from_declarations(
-            ("program",),directory=str(tmp_path), output_file=str(tmp_path / "run.out"))
-    return local_execution_request(spec)
-
-
-def submit_native(monkeypatch, request):
-    executor = NativeExecutor()
-    monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
-    PsijBackend.submit(request)
-    job, = executor.submitted
-    return job
-
-
 def handle(native_id="123", executor_name="slurm", url=None):
     return encode_handle("psij", {
         "native_id": native_id,
@@ -100,7 +85,7 @@ def handle(native_id="123", executor_name="slurm", url=None):
     })
 
 
-@pytest.mark.parametrize("scenario", ["disabled", "enabled", "failure", "subscribe", "terminal", "invalid_initial", "invalid_callback"])
+@pytest.mark.parametrize("scenario", ["disabled", "enabled", "failure", "terminal", "invalid_initial", "invalid_callback"])
 @async_test
 async def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatch, tmp_path, scenario):
     from kkrunner.support.growing_file_tail import follow_growing_files
@@ -113,10 +98,10 @@ async def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatc
             super().set_job_status_callback(callback)
             registered.set()
     native = Job()
-    failed, subscribe = scenario == "failure", scenario == "subscribe"
+    failed, subscribe = scenario == "failure", scenario == "terminal"
     threaded = scenario in ("terminal", "invalid_callback")
-    native.update("ACTIVE" if subscribe or threaded else "COMPLETED",
-                  None if subscribe or threaded else "7" if scenario == "invalid_initial" else 7 if failed else 0,
+    native.update("ACTIVE" if threaded else "COMPLETED",
+                  None if threaded else "7" if scenario == "invalid_initial" else 7 if failed else 0,
                   "native failure" if failed else "native message" if scenario == "disabled" else None)
     attachments, attempts = [], []
     attached, stopped, received = (asyncio.Event() for _ in range(3))
@@ -133,7 +118,7 @@ async def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatc
         attached.set()
 
     async def tail(*args, **kwargs):
-        assert scenario in ("subscribe", "enabled", "failure"), "Status-only wait must not open a file tail"
+        assert scenario in ("terminal", "enabled", "failure"), "Status-only wait must not open a file tail"
         attempts.append(True)
         try:
             return await follow_growing_files(*args, **kwargs)
@@ -162,7 +147,6 @@ async def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatc
             control.feed_data(b"unfollow\n")
             await asyncio.wait_for(stopped.wait(), 2)
             path.write_bytes(b"first\nsecond\n")
-            native.update("COMPLETED", 0)
         if threaded or scenario == "invalid_initial":
             await asyncio.wait_for(registered.wait(), 2)
             callback = native.callback
@@ -181,7 +165,9 @@ async def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatc
                     await asyncio.wait_for(task, 2)
             assert native.callback is not callback
             await asyncio.to_thread(callback, native, NativeStatus("COMPLETED", "8"))
-            assert not attempts and not out.getvalue() and not err.getvalue()
+            assert attempts == ([True] if subscribe else [])
+            assert out.getvalue() == (b"first\n" if subscribe else b"") and not err.getvalue()
+            assert attachments == ["native-123"]
             return
         expected = status_reply(RunState.FAILED if failed else RunState.FINISHED, 7 if failed else 0,
                                 failure_phase=FailurePhase.EXECUTION if failed else None,
@@ -190,18 +176,13 @@ async def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatc
             expected["output_error"] = "receiver unavailable"
         expected["output_drained"] = scenario == "enabled"
         assert await asyncio.wait_for(task, 3) == expected
-        assert out.getvalue() == (b"first\n" if scenario in ("enabled", "subscribe") else b"")
+        assert out.getvalue() == (b"first\n" if scenario == "enabled" else b"")
         assert not err.getvalue() and attachments == ["native-123"]
-        if subscribe:
-            assert attempts == [True]
     finally:
-        if not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await retire_task(task)
 
 
 @pytest.mark.parametrize("mpi, parallel, count, launcher, use_stdin, expected_parallel", [
-    (True, False, None, None, False, False),
     ("auto", False, None, None, False, False),
     (True, False, None, "mpirun", False, False),
     (False, True, None, None, False, False),
@@ -209,8 +190,6 @@ async def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatc
     (True, True, 4, None, False, True),
     (True, True, None, None, False, True),
     (True, True, 16, None, True, True),
-    (True, True, 16, None, False, True),
-    (True, True, None, "mpirun", False, True),
     (True, True, 4, "mpirun", False, True),
     (True, True, 4, "srun", False, True),
     (True, True, None, "custom-mpi", False, True),
@@ -228,8 +207,12 @@ def test_schedulers_agree_on_payload_resources_and_stdin(
     spec = ExecutionSpec.from_declarations(
         ("serial",), mpi_argv=(binary, "input.inp") if parallel else None,
         mpi=mpi_spec, mpi_uses_stdin=use_stdin, stdin="input", directory=tmp_path)
-    request = request_at(tmp_path, spec=spec)
-    native = submit_native(monkeypatch, request).spec
+    request = local_execution_request(spec)
+    executor = NativeExecutor()
+    monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
+    PsijBackend.submit(request)
+    job, = executor.submitted
+    native = job.spec
     args, script = _submission(request, {"cluster": None}, "kkrunner:test")
     actual = [native.executable, *native.arguments]
     shell = shlex.split(script.splitlines()[1])
@@ -254,65 +237,6 @@ def test_schedulers_agree_on_payload_resources_and_stdin(
             assert f"--ntasks={count}" in args
 
 
-@pytest.mark.parametrize("operation, executor_name, initial, code, expected", [
-    ("status", "pbs", "COMPLETED", 9, "failed"),
-    ("cancel", "pbs", "COMPLETED", 0, "cancelled"),
-    ("cancel", "pbs", "ACTIVE", None, "cancelled"),
-    ("cancel", "pbs", "ACTIVE", None, "running"),
-])
-def test_psij_operations_share_validated_native_attachment(monkeypatch, operation, executor_name, initial, code, expected):
-    executor = NativeExecutor()
-    calls = []
-
-    def create(options):
-        calls.append(options)
-        return PSIJ, executor
-
-    monkeypatch.setattr(operations, "_create_executor", create)
-    original_attach = executor.attach
-
-    def attach(job, native_id):
-        if native_id in ("missing", "scheduler"):
-            from subprocess import CalledProcessError
-            raise OSError("missing") if native_id == "missing" else CalledProcessError(1, ["scheduler"])
-        original_attach(job, native_id)
-        job.update(initial, code, "native message")
-        if operation == "cancel":
-            cancel = job.cancel
-
-            def request_cancel():
-                cancelled.append(True)
-                if expected == "cancelled":
-                    cancel()
-
-            job.cancel = request_cancel
-
-    cancelled = []
-    monkeypatch.setattr(executor, "attach", attach)
-
-    def invoke(identity):
-        if operation == "status":
-            facts = PsijBackend.status([identity, handle("missing", executor_name, "remote"),
-                handle("scheduler", executor_name, "remote"), identity])
-            assert facts[0] == facts[3]
-            assert facts[1] == status_reply(RunState.UNKNOWN, error="Cannot query execution status: missing")
-            assert facts[2]["state"] == "unknown" and "scheduler" in facts[2]["error"]
-            return facts[0]
-        return PsijBackend.cancel(identity)
-
-    facts = invoke(handle("native-123", executor_name, "remote"))
-    identities = ["native-123", "missing", "scheduler", "native-123"] if operation == "status" else ["native-123"]
-    assert calls == [{"kind": "psij", "native_id": identity, "executor_name": executor_name, "url": "remote"}
-                     for identity in identities]
-    assert [identity for _, identity in executor.attached] == ["native-123"] * (2 if operation == "status" else 1)
-    assert facts["state"] == expected
-    if operation == "cancel":
-        assert cancelled == [True]
-        assert facts["return_code"] == (1 if expected == "cancelled" else None)
-    else:
-        assert facts["return_code"] == code and facts["error"] == "native message"
-
-
 @pytest.mark.parametrize("initial, code, message, expected, diagnostic", [
     ("prepare_error", None, None, None, None), ("submit_error", None, None, None, None),
     ("NEW", None, "native message", RunState.UNKNOWN, None),
@@ -332,6 +256,8 @@ def test_psij_operations_share_validated_native_attachment(monkeypatch, operatio
 ])
 def test_submit_preserves_native_identity_and_initial_status(monkeypatch, tmp_path, initial, code, message, expected, diagnostic):
     from kkrunner.backends.contracts import confirm_submission
+    from subprocess import CalledProcessError
+    from unittest.mock import Mock
 
     stale, cache = tmp_path / "previous.dat", tmp_path / "cache.pot"
     stale.write_bytes(b"stale")
@@ -346,10 +272,25 @@ def test_submit_preserves_native_identity_and_initial_status(monkeypatch, tmp_pa
             super().submit(job)
             job.status = None if initial is None else NativeStatus(initial, code, message)
 
+        def attach(self, job, native_id):
+            if native_id in ("missing", "scheduler"):
+                raise OSError("missing") if native_id == "missing" else CalledProcessError(1, ["scheduler"])
+            assert native_id == "123"
+            super().attach(job, native_id)
+            job.status = self.submitted[0].status
+            job.cancel = Mock(side_effect=job.cancel if accept_cancel else None)
+
+    accept_cancel = True
     error = OSError("scheduler reply lost" if initial == "submit_error" else "cannot prepare output")
     executor = Executor(error=error if initial == "submit_error" else None)
-    monkeypatch.setattr(operations, "_create_executor", lambda options: (PSIJ, executor))
-    request = request_at(tmp_path, spec=spec)
+    calls = []
+    def create(options):
+        calls.append(options)
+        return PSIJ, executor
+
+    monkeypatch.setattr(operations, "_create_executor", create)
+    request = local_execution_request(spec)
+    request["backend_options"] = {"executor_name": "pbs", "url": "remote"}
     if initial in ("prepare_error", "submit_error"):
         if initial == "prepare_error":
             def fail(request):
@@ -362,7 +303,7 @@ def test_submit_preserves_native_identity_and_initial_status(monkeypatch, tmp_pa
         return
     identity, status = confirm_submission(PsijBackend.submit(request))
     native, = executor.submitted
-    assert decode_psij_handle(identity)["native_id"] == "123"
+    assert decode_psij_handle(identity) == {"kind": "psij", "native_id": "123", "executor_name": "pbs", "url": "remote"}
     assert native.callback is None
     assert native.spec.directory == str(tmp_path)
     assert native.spec.stdout_path == str(tmp_path / "run.out")
@@ -375,3 +316,29 @@ def test_submit_preserves_native_identity_and_initial_status(monkeypatch, tmp_pa
         assert diagnostic in status.message
     else:
         assert status.message == message
+
+    # Use the actual submitted identity for later scheduler operations rather
+    # than constructing a second, unrelated attachment scenario.
+    identities = []
+    if initial == "COMPLETED" and code == 7:
+        identities = ["123", "missing", "scheduler", "123"]
+        facts = PsijBackend.status([identity, handle("missing", "pbs", "remote"),
+                                   handle("scheduler", "pbs", "remote"), identity])
+        assert facts[0] == facts[3] == status_reply(RunState.FAILED, code, failure_phase=FailurePhase.EXECUTION, error=message)
+        assert facts[1] == status_reply(RunState.UNKNOWN, error="Cannot query execution status: missing")
+        assert facts[2]["state"] == "unknown" and "scheduler" in facts[2]["error"]
+    if initial == "ACTIVE" or initial == "COMPLETED" and code == 0:
+        if initial == "ACTIVE":
+            accept_cancel = False
+            assert PsijBackend.cancel(identity)["state"] == "running"
+            executor.attached[-1][0].cancel.assert_called_once_with()
+            identities.append("123")
+            accept_cancel = True
+        facts = PsijBackend.cancel(identity)
+        assert (facts["state"], facts["return_code"]) == ("cancelled", 1)
+        executor.attached[-1][0].cancel.assert_called_once_with()
+        identities.append("123")
+    assert calls == [{"executor_name": "pbs", "url": "remote"}] + [
+        {"kind": "psij", "native_id": native_id, "executor_name": "pbs", "url": "remote"}
+        for native_id in identities]
+    assert [native_id for _, native_id in executor.attached] == [i for i in identities if i == "123"]

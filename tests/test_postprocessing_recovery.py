@@ -1,43 +1,33 @@
 """Durable completion and retry ownership without application result readers."""
-from kkrunner.files import FileEntry, FileManifest, FileVersion
-from kkrunner import MemoryRunStore
-from tests._helpers import named_outputs
-
-from kkrunner.runs.records import RunRecord
-from tests._helpers import reserve_submitting
-from tests._helpers import execution_configuration, configured_run
-
-from kkrunner.files import OutputFiles
-from threading import Event
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
-import asyncio
 import pytest
 
-from ._helpers import save_snapshot
-
-from tests._helpers import capture_output_fixture
-from kkrunner import RunFileState
-from kkrunner.execution import ExecutionStatus
-from kkrunner import RunState, RunStore
-from kkrunner.runs import FailurePhase
-
-from kkrunner import ExecutionSpec
+from kkrunner import ExecutionSpec, MemoryRunStore, RunFileState, RunState, RunStore
+from kkrunner.execution import ExecutionStatus, FailurePhase
+from kkrunner.files import FileEntry, FileManifest, FileVersion, OutputFiles
 from kkrunner.runs.manager import RunManager
+from kkrunner.runs.records import RunRecord
+from ._helpers import capture_output_fixture, configured_run, execution_configuration, named_outputs, reserve_submitting, save_snapshot, released_call
 
 @pytest.mark.parametrize("role, route, when", [
     ("input", "retry", "before"), ("input", "attached", "during"), ("input", "retry", "during"),
     ("file", "live", "during"), ("file", "retry", "before"),
     ("directory", "retry", "before"), ("directory", "retry", "during"),
     ("file", "attached", "native"), ("file", "retry", "native"),
+    ("file", "inspect", "unchanged"), ("file", "inspect", "before"),
+    ("input", "inspect", "during"), ("input", "inspect", "restored"),
 ])
 def test_processing_respects_captured_input_and_output_identity(tmp_path, role, route, when):
     from kkrunner.files import FileState
     from kkrunner.runs.run import Run
+    from kkrunner.runs.processing import CapturedResultUnavailable, read_captured_result, read_captured_files
 
     manager = RunManager(RunStore(tmp_path / "runs"))
     source, output = tmp_path / "original.inp", tmp_path / "result.out"
     input_change = role == "input"
+    inspecting = route == "inspect"
     path = source if input_change else output
     seen, delivered = [], []
     native = when == "native"
@@ -61,14 +51,19 @@ def test_processing_respects_captured_input_and_output_identity(tmp_path, role, 
             assert (outcome.state, outcome.return_code) == (RunState.FINISHED, None)
             claimed.update_native(ExecutionStatus(late_state, return_code=7, message="late native diagnostic"))
             return outcome
-        if input_change:
-            assert outcome.input_file == (str(source) if when == "during" else None)
+        if inspecting:
+            assert outcome.files is record.files and outcome.error_file is None
+            assert input_change or when != "before", "Changed capture reached inspector"
+        if input_change or inspecting:
+            assert outcome.input_file == (None if input_change and when in ("before", "restored") else str(source))
             assert outcome.output_file == str(output)
         else:
             assert when == "during", "Changed capture reached processor"
         if when == "during":
             change()
-        return output.read_bytes() if input_change else outcome
+        elif when == "restored":
+            source.write_text("original input")
+        return output.read_bytes() if input_change or inspecting else outcome
 
     if route == "live":
         spec = ExecutionSpec.from_declarations(("sh", "-c", "echo original"), directory=tmp_path, output_file=output)
@@ -80,18 +75,28 @@ def test_processing_respects_captured_input_and_output_identity(tmp_path, role, 
             outputs = OutputFiles(declarations=(FileEntry(output, kind="tree"),))
         else:
             output.write_bytes(b"captured result")
-            outputs = named_outputs(stdout=FileEntry(output))
-        if input_change:
+            extras = (tmp_path / "aux.dat", tmp_path / "run.err") if inspecting else ()
+            for extra in extras:
+                extra.write_text("auxiliary")
+            outputs = named_outputs((FileEntry(extras[0]),) if extras else (),
+                stdout=FileEntry(output), stderr=FileEntry(extras[1]) if extras else None)
+        if input_change or inspecting:
             source.write_bytes(b"original input")
         files = capture_output_fixture(FileManifest(outputs=outputs, **(
             dict(input_declarations=None, input_path=str(source),
-                 input_members=(FileEntry(source, version=FileVersion.capture(source)),)) if input_change else {})))
+                 input_members=(FileEntry(source, version=FileVersion.capture(source)),)) if input_change or inspecting else {})))
         assert files.outputs.state is FileState.CURRENT
-        record = manager.store.save(RunRecord.new(directory=tmp_path, files=files, processing_required=True))
-        record = save_snapshot(record, state=RunState.FINISHED, return_code=None if native else 0, file_state=RunFileState.READY,
-                               **(dict(execution=record.execution.submitted("existing-backend")) if input_change else {}))
+        record = save_snapshot(RunRecord.new(directory=tmp_path, files=files, processing_required=not inspecting),
+            store=manager.store, state=RunState.FINISHED, return_code=None if native else 0,
+            file_state=RunFileState.DONE if inspecting else RunFileState.READY,
+            backend_id="existing-backend" if input_change or inspecting else None)
         run_id = record.id
-        if route == "retry":
+        if inspecting:
+            extras[0].unlink()
+            if when == "restored":
+                source.unlink()
+            attempt = lambda: read_captured_result(record, parse, primary_only=True)
+        elif route == "retry":
             if input_change:
                 record = record.update_files(file_state=RunFileState.FAILED,
                     file_failure_phase=FailurePhase.POSTPROCESSING, file_message="earlier failure")
@@ -105,6 +110,24 @@ def test_processing_respects_captured_input_and_output_identity(tmp_path, role, 
 
     if when == "before":
         change()
+    if inspecting:
+        if when == "unchanged":
+            assert attempt() == b"captured result"
+            imported = FileManifest(outputs=named_outputs(stdout=record.files.outputs.stdout,
+                concrete=True, captured_at="imported"))
+            assert read_captured_files(imported, lambda _: output.read_bytes(), primary_only=True) == b"captured result"
+            def overwrite(input_file):
+                assert input_file is None
+                output.write_text("replacement")
+                return "parsed"
+            with pytest.raises(CapturedResultUnavailable, match="changed during parsing"):
+                read_captured_files(imported, overwrite, primary_only=True)
+        else:
+            with pytest.raises(CapturedResultUnavailable):
+                attempt()
+        assert len(seen) == int(when != "before")
+        assert manager.store.get(run_id) == record
+        return
     successful = native or input_change and when == "before"
     if native:
         result = attempt()
@@ -146,17 +169,10 @@ def test_historical_retry_owns_only_selected_files_and_preserves_native_outcome(
     output = tmp_path / "result.out"
     output.write_text("saved result")
     manifest = FileManifest(outputs=OutputFiles(declarations=(FileEntry(str(output)),), stdout_index=0))
-    record = disk.save(RunRecord.new(store=disk, directory=tmp_path, files=manifest,
-        project_id=first.id, processing_required=True))
-    failed = save_snapshot(
-        record,
-        state=RunState.FINISHED,
-        return_code=0,
-        file_state=RunFileState.FAILED,
-        file_failure_phase=FailurePhase.POSTPROCESSING, file_message="original parser error",
-        execution=record.execution.submitted("original"),
-        files=capture_output_fixture(record.files),
-    )
+    failed = record = save_snapshot(RunRecord.new(directory=tmp_path, files=capture_output_fixture(manifest),
+        project_id=first.id, processing_required=True), store=disk, state=RunState.FINISHED,
+        return_code=0, file_state=RunFileState.FAILED, file_failure_phase=FailurePhase.POSTPROCESSING,
+        file_message="original parser error", backend_id="original")
     with pytest.raises(TypeError, match="callable result processor"):
         manager.retry_postprocessing(failed, 42)
     assert disk.get(record.id) == failed and not disk.runs(active=True)
@@ -206,7 +222,7 @@ def test_historical_retry_owns_only_selected_files_and_preserves_native_outcome(
         with pytest.raises(KeyError):
             projects.project(first.id)
         with pytest.raises(RuntimeError, match="live client"):
-            manager.forget(current, force=True)
+            manager.forget(current)
         with pytest.raises(RuntimeError, match="Another client owns postprocessing"):
             manager.retry_postprocessing(failed.id, lambda _: pytest.fail("Competing processor"))
         assert current.update_native(ExecutionStatus(RunState.FINISHED, return_code=0)) == current
@@ -215,13 +231,10 @@ def test_historical_retry_owns_only_selected_files_and_preserves_native_outcome(
         raise ValueError("parser error")
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        future = pool.submit(manager.retry_postprocessing, failed.id, process)
-        try:
+        with released_call(pool, release.set, manager.retry_postprocessing, failed.id, process) as future:
             assert validating.wait(5)
             assert disk.get(record.id).file_state == RunFileState.POSTPROCESSING
             pool.submit(reserve_other).result(timeout=3)
-        finally:
-            release.set()
         with pytest.raises(ValueError, match="parser error"):
             future.result(timeout=5)
     latest = disk.get(record.id)
@@ -284,57 +297,3 @@ def test_interrupted_claim_preserves_captured_result_on_live_run_and_retry(tmp_p
     completed, result = manager.retry_postprocessing(saved, recover)
     assert result == 0 and completed.file_state == RunFileState.POSTPROCESSED
     assert completed.project_id == second.id
-
-
-@pytest.mark.parametrize("change", ["none", "before", "input", "restored_input", "imported"])
-def test_inspect_captured_primary_without_publishing(tmp_path, change):
-    from kkrunner.runs.processing import CapturedResultUnavailable, read_captured_result, read_captured_files
-
-    manager = RunManager(RunStore(tmp_path / "runs"))
-    source, output, auxiliary, stderr = (tmp_path / name for name in ("run.inp", "run.out", "aux.dat", "run.err"))
-    for path in (source, output, auxiliary, stderr):
-        path.write_text("original")
-    if change == "imported":
-        files = FileManifest(outputs=named_outputs(stdout=FileEntry(output, version=FileVersion.capture(output)),
-            concrete=True, captured_at="imported"))
-        assert read_captured_files(files, lambda _: output.read_text(), primary_only=True) == "original"
-        def read(input_file):
-            assert input_file is None
-            output.write_text("replacement")
-            return "original"
-        with pytest.raises(CapturedResultUnavailable, match="changed during parsing"):
-            read_captured_files(files, read, primary_only=True)
-        return
-    files = FileManifest(input_declarations=None,
-        input_path=str(source),
-        input_members=(FileEntry(source, version=FileVersion.capture(source)),),
-        outputs=named_outputs((FileEntry(auxiliary),), stdout=FileEntry(output), stderr=FileEntry(stderr)))
-    record = manager.store.save(manager.new_record(directory=tmp_path, files=files))
-    record = save_snapshot(record, state=RunState.FINISHED, file_state=RunFileState.DONE,
-                           return_code=0, files=capture_output_fixture(files),
-                           execution=record.execution.submitted("native"))
-    auxiliary.unlink()
-    if change == "restored_input":
-        source.unlink()
-    calls = []
-
-    def parse(outcome):
-        calls.append(outcome)
-        assert outcome.files is record.files
-        assert outcome.error_file is None
-        assert outcome.input_file == (None if change == "restored_input" else str(source))
-        if change == "input":
-            source.unlink()
-        elif change == "restored_input":
-            source.write_text("original")
-        return "parsed"
-
-    if change == "before":
-        output.unlink()
-    if change == "none":
-        assert read_captured_result(record, parse, primary_only=True) == "parsed"
-    else:
-        with pytest.raises(CapturedResultUnavailable):
-            read_captured_result(record, parse, primary_only=True)
-    assert len(calls) == (0 if change == "before" else 1)
-    assert manager.store.get(record.id) == record

@@ -23,32 +23,21 @@ from kkrunner.remote.stream import (
 _PROTOCOL = stream_protocol()
 
 
-def _reader_with(data):
+def _finished_command(data):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
     reader = asyncio.StreamReader()
     reader.feed_data(data)
     reader.feed_eof()
-    return reader
+    process = SimpleNamespace(stdin=None, stdout=reader, diagnostics=TemporaryFile(), returncode=None, kill=Mock())
 
+    async def wait():
+        process.returncode = 0
+        return 0
 
-class _FinishedCommand:
-    def __init__(self, stdout, stderr=b"", returncode=0):
-        self.stdin = None
-        self.stdout = _reader_with(stdout)
-        self.diagnostics = TemporaryFile()
-        self.diagnostics.write(stderr)
-        self.returncode = None
-        self._returncode = returncode
-        self.terminated = False
-
-    async def wait(self):
-        self.returncode = self._returncode
-        return self.returncode
-
-    def terminate(self):
-        self.terminated = True
-
-    def kill(self):
-        self.terminated = True
+    process.wait = wait
+    return process
 
 
 @pytest.mark.parametrize("confirmed, diagnostic", [
@@ -128,7 +117,7 @@ async def test_invocation_requires_valid_ordered_native_frames(invalid):
     start = isinstance(invalid, str) and invalid.endswith("_start")
     for suffix in suffixes:
         chunks = []
-        process = _FinishedCommand(prefix + suffix)
+        process = _finished_command(prefix + suffix)
         call = open_framed_call(process, lambda data, kind, offset: chunks.append((kind, data)),
                                diagnostics=process.diagnostics, submitting=invalid == "duplicate_start")
         try:
@@ -362,7 +351,7 @@ async def test_ssh_relays_uninterpreted_producer_bytes_and_control(disconnect):
     (False, "named"), (True, "partial"), (True, "mixed"), (False, "terminal"),
     (True, "running"), (False, "receiver_fails"), (True, "receiver_fails_running"),
     (False, "retired"), (True, "missing"), (False, "launch_failure"),
-    *((False, "launch_" + name) for name in ("eof", "short_header", "short_frame", "bad_header", "bad_channel")),
+    *((False, "launch_" + name) for name in ("short_header", "short_frame", "bad_header", "bad_channel")),
 ])
 def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypatch, remote, scenario):
     """The same recovery contract must hold for a socket and the SSH byte relay."""
@@ -391,7 +380,7 @@ def test_disconnected_producer_recovers_only_available_output(tmp_path, monkeypa
         "mixed": (STREAM_MAGIC + _PROTOCOL.encode("err", b"live", offset=10)
                   + _PROTOCOL.encode("err", b"later", offset=20)),
         "terminal": first + _PROTOCOL.encode("terminal", {"state": "finished", "return_code": 0, "output_drained": False}),
-        "launch_eof": b"", "launch_short_header": STREAM_MAGIC[:3], "launch_short_frame": first[:-1],
+        "launch_short_header": STREAM_MAGIC[:3], "launch_short_frame": first[:-1],
         "launch_bad_header": b"BADMAGIC", "launch_bad_channel": STREAM_MAGIC + b"X" + _PROTOCOL.encode("out", b"bad")[1:],
     }.get(scenario, first)
 

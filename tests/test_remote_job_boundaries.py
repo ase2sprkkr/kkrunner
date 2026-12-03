@@ -11,7 +11,7 @@ from kkrunner import Run
 from kkrunner.targets import LocalTarget
 from dataclasses import replace
 from kkrunner.targets.calls import Call
-from tests._helpers import native_call_run
+from tests._helpers import released_call
 from kkrunner.backends.contracts import decode_reply
 from kkrunner.remote.stream import StreamProtocolError
 from tests._helpers import execution_configuration
@@ -59,7 +59,7 @@ def test_observation_failure_preserves_deferred_caller_interrupt(error_type, ter
 
     async def follow(*args, **kwargs):
         if terminal and deferred:
-            job._record_native(native_status)
+            job._publish_status(native_status)
         raise error
 
     def wait_for_native(*args, **kwargs):
@@ -186,9 +186,9 @@ def test_delayed_native_observation_cannot_replace_newer_evidence(tmp_path, monk
 
     entered, release = Event(), Event()
     manager = RunManager(RunStore(tmp_path / "runs"))
-    record = manager.store.save(RunRecord.new(directory=tmp_path, detached=True))
-    record = record.update_native(ExecutionStatus(RunState.QUEUED), backend_id="existing")
-    record = record.update_files(file_state=RunFileState.WAITING)
+    record = manager.store.save(RunRecord.new(directory=tmp_path, detached=True)
+        .update_native(ExecutionStatus(RunState.QUEUED), backend_id="existing")
+        .update_files(file_state=RunFileState.WAITING))
     terminal = ExecutionStatus(RunState.FAILED, return_code=7)
 
     def status(backend_id):
@@ -209,50 +209,54 @@ def test_delayed_native_observation_cannot_replace_newer_evidence(tmp_path, monk
     run = _fake_run(monkeypatch, SimpleNamespace(status=status, _observe=observe),
                     record=record, manager=manager)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(run.wait if late_follow else run.refresh)
-        try:
+        with released_call(pool, release.set, run.wait if late_follow else run.refresh) as future:
             assert entered.wait(5)
             if late_follow:
                 run.refresh()
             else:
                 assert run.wait().return_code == 7
-        finally:
-            release.set()
         future.result(timeout=5)
     assert (run.state, run.record.return_code, run.backend_id) == (RunState.FAILED, 7, "existing")
     assert manager.store.get(run.id) == run.record
 
 
 @pytest.mark.parametrize("observation_failure, confirmed", [
-    (False, False), (False, True), (True, False), (True, True), ("lost", False),
+    (False, False), (False, True), (True, False), (True, True), ("lost", False), ("attached", True), ("instant", True),
 ])
 def test_run_publishes_exit_received_during_owned_call_retirement(observation_failure, confirmed, monkeypatch, caplog):
     from kkrunner.backends.contracts import ObservationUnavailable
 
     entered = Event()
     retired = []
+    attached = observation_failure == "attached"
 
     class Target(TransportTarget):
         async def open_call(self, operation, request, on_output, **options):
+            released = asyncio.Event()
+
             async def invoke(emit):
+                if observation_failure == "instant":
+                    await emit("terminal", {"state": "failed", "return_code": 7, "remote_id": "job", "output_error": "delivery failed"})
+                    entered.set()
+                    return
                 await emit("started", {"state": "running", "remote_id": "job"})
                 entered.set()
                 if observation_failure == "lost":
                     await emit("out", b"output", offset=0)
                     raise ObservationUnavailable("disconnected")
                 try:
-                    await asyncio.Future()
+                    await (asyncio.wait_for(released.wait(), 5) if attached else asyncio.Future())
                 except asyncio.CancelledError:
                     retired.append(run.state)
-                    if confirmed:
-                        await emit("terminal", {"state": "failed", "return_code": 7, "output_error": "delivery failed"})
-                    else:
+                    if not confirmed:
                         raise
+                await emit("terminal", {"state": "failed", "return_code": 7, "output_error": "delivery failed"})
 
             async def send(command):
                 if command == b"follow":
                     raise RuntimeError("observation control disconnected")
                 assert command == b"unfollow"
+                released.set()
 
             def receive(*_):
                 raise OSError("delivery failed")
@@ -260,8 +264,10 @@ def test_run_publishes_exit_received_during_owned_call_retirement(observation_fa
             return Call(invoke, send, output=options["output"], on_output=receive)
 
     lost = observation_failure == "lost"
-    run = native_call_run(BackendConfig("kkrunner" if lost else "direct"), Target(), detached=True)
-    if lost:
+    from kkrunner.runs import RunRecord
+    run = Run(record=RunRecord.new(directory=".", backend=BackendConfig("kkrunner" if lost else "direct"),
+                                   target=Target(), detached=not attached))
+    if lost or attached:
         run.add_output_listener(lambda *_: None)
 
     def status(*_):
@@ -269,22 +275,21 @@ def test_run_publishes_exit_received_during_owned_call_retirement(observation_fa
         return [(0, ExecutionStatus(RunState.FAILED, 7))]
     query = Mock(side_effect=status)
     monkeypatch.setattr("kkrunner.client.backend_execution.status_executions", query)
-    publish = Mock(wraps=run._record_native)
-    monkeypatch.setattr(run, "_record_native", publish)
+    publish = Mock(wraps=run._publish_status)
+    monkeypatch.setattr(run, "_publish_status", publish)
     request = prepare_native_submission(run, {"directory": "."})
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(drive_native, run, request=request)
+        future = pool.submit(drive_native, run, request=request,
+                             on_submitted=(lambda run: run.stop_observation()) if attached else None)
         try:
             assert entered.wait(5)
             if observation_failure is True:
                 run.add_output_listener(lambda *_: None)
-            elif not observation_failure:
-                run.stop_observation()
         finally:
             if not observation_failure:
                 run.stop_observation()
         result = future.result(timeout=5)
-    assert retired == ([] if lost else [RunState.RUNNING])
+    assert retired == ([] if lost or attached or observation_failure == "instant" else [RunState.RUNNING])
     assert (result.state, result.return_code) == ((RunState.FAILED, 7) if confirmed or lost else (RunState.UNKNOWN, None))
     assert query.call_count == int(lost)
     assert sum(c.args[0].state.is_terminal for c in publish.call_args_list) == int(confirmed or lost)

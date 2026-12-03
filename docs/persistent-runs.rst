@@ -127,11 +127,14 @@ Lifecycle and recovery decisions
 
 The native ``state`` and the client ``file_state`` are independent. Native
 execution progresses from ``new`` through submission and running to
-``finished``, ``failed`` or ``cancelled``. The file lifecycle progresses
-through ``preprocessing``, ``waiting``, ``finalizing`` and ``ready``;
+``finished``, ``failed`` or ``cancelled``. Native ``launch`` failure means that the calculation never started;
+the backend identity independently records whether submission was accepted.
+The file lifecycle starts in ``waiting``, enters ``preprocessing`` during
+preparation, then waits for producer publication before ``finalizing`` and ``ready``;
 processing ends in ``postprocessed`` (with a processor) or ``done``
 (without one). File preparation, transfer or processing failures set
-``file_state`` to ``failed`` without changing the native outcome. A run
+``file_state`` to ``failed`` without changing the native outcome.
+A failed preparation has native state ``new`` and file failure phase ``files``. A run
 remains active for reservation purposes until its file lifecycle is terminal.
 The processor receives the native outcome, including unsuccessful exits.
 ``failed`` and ``cancelled`` are terminal. ``unknown`` means observation is
@@ -163,9 +166,11 @@ Malformed records still raise ``CorruptRunRecord`` by default; an explicit
 ``on_error`` handler may report and skip them in history viewers.
 
 * ``run.stop_observation()`` detaches this observer without cancelling execution.
-* ``run.cancel()`` waits for backend cancellation and publishes the reply in
-  the requesting thread. It returns the native status (or ``None`` if there
-  is no reply), and raises cancellation errors directly. Call it from a
+* ``run.cancel()`` cancels locally until ``begin_submission()`` commits.
+  After that boundary it waits for an accepted backend identity if necessary,
+  requests backend cancellation and publishes the reply in the requesting thread.
+  It returns the native status (or ``None`` if there is no reply), and raises
+  cancellation errors directly. Call it from a
   worker thread when the UI or an application event loop must remain responsive.
   Do not call it synchronously from a shared client-loop output callback.
   ``manager.cancel(id)`` records the native reply without downloading result

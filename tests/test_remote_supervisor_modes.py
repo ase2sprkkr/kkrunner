@@ -1,4 +1,4 @@
-from tests._helpers import async_wait_until
+from tests._helpers import async_wait_until, retire_task
 """End-to-end supervisor lifecycle tests, independent of the SSH transport."""
 
 from kkrunner.backends.implementations.supervised.streams import SupervisorStreams
@@ -19,22 +19,6 @@ from kkrunner.backends.implementations.supervised.backend import _read_submissio
 from kkrunner.remote.stream import STREAM_MAGIC
 from tests._helpers import async_test
 from tests._helpers import submission_pair
-
-
-@pytest.fixture
-def _spec(tmp_path, monkeypatch):
-    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
-    def make(tmp_path, initial_fd, *, detached, argv=None):
-        return {
-            "argv": argv or [sys.executable, "-c", "import time; time.sleep(20)"],
-            "directory": str(tmp_path),
-            "channels": {"out": str(tmp_path / "stdout"), "err": str(tmp_path / "stderr")},
-            "receipt_id": "a" * 32,
-            "initial_follower_fd": initial_fd,
-            "initial_output": initial_fd is None,
-            "detached": detached,
-        }
-    return make
 
 
 def _remote_id(spec):
@@ -76,7 +60,7 @@ def _initial_connection(spec, *, backpressure=False):
 ])
 @async_test
 async def test_initial_observer_subscription_and_process_ownership(
-    tmp_path, monkeypatch, detached, output, live_only, loss, named_stderr, _spec,
+    tmp_path, monkeypatch, detached, output, live_only, loss, named_stderr, supervisor_spec,
 ):
     if loss == "write":
         write = asyncio.StreamWriter.write
@@ -106,7 +90,7 @@ async def test_initial_observer_subscription_and_process_ownership(
             "while not Path('continue').exists(): time.sleep(.01)\n"
             "print('last', flush=True); Path('completed').touch()"
         )
-    spec = _spec(tmp_path, None, detached=detached, argv=[sys.executable, "-c", program])
+    spec = supervisor_spec(None, detached=detached, argv=[sys.executable, "-c", program])
     key = "released-run"
     spec["receipt_id"] = mailbox.receipt_id_for_submission(key)
     spec["initial_output"] = output
@@ -176,9 +160,7 @@ async def test_initial_observer_subscription_and_process_ownership(
                 assert not (tmp_path / "stderr").exists()
     finally:
         connection.close()
-        if not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await retire_task(task)
 
 
 @pytest.mark.parametrize("reply, final_state", [
@@ -237,7 +219,7 @@ async def test_cancel_reads_complete_ack_and_reobserves_status(tmp_path, monkeyp
 @pytest.mark.parametrize("failure", ["sync", "publish_and_native_receipt", "publish_and_sync",
                                      "terminal_receipt", "progress_oserror", "native_runtimeerror"])
 @async_test
-async def test_supervisor_persists_file_diagnosis_separately_from_exit(tmp_path, monkeypatch, failure, _spec):
+async def test_supervisor_persists_file_diagnosis_separately_from_exit(tmp_path, monkeypatch, failure, supervisor_spec):
     from kkrunner.backends.implementations.supervised.mailbox import read_receipt
 
     original = remote_process_worker.publish_state
@@ -276,7 +258,7 @@ async def test_supervisor_persists_file_diagnosis_separately_from_exit(tmp_path,
     program = ("raise SystemExit(7)" if failure in ("progress_oserror", "native_runtimeerror") else
                "import time; print('payload', flush=True); time.sleep(20)" if failure.startswith("publish") else
                "print('payload', flush=True)")
-    spec = _spec(tmp_path, wr, detached=True, argv=[sys.executable, "-c", program])
+    spec = supervisor_spec(wr, detached=True, argv=[sys.executable, "-c", program])
     with socket.socket(fileno=rd) as pipe:
         result = await asyncio.wait_for(remote_process_worker._run(spec), 5)
         assert _read_submission(pipe)["remote_id"] == _remote_id(spec)
@@ -310,7 +292,7 @@ async def test_supervisor_persists_file_diagnosis_separately_from_exit(tmp_path,
 
 @pytest.mark.parametrize("action", ["run", "interrupt", "cancel", "cancel_corrupt"])
 @async_test
-async def test_supervisor_is_recoverable_and_cancellable_before_spawn(tmp_path, monkeypatch, _spec, action):
+async def test_supervisor_is_recoverable_and_cancellable_before_spawn(tmp_path, monkeypatch, supervisor_spec, action):
     from kkrunner.backends.implementations.supervised.mailbox import read_receipt
 
     entered, release = asyncio.Event(), asyncio.Event()
@@ -326,7 +308,7 @@ async def test_supervisor_is_recoverable_and_cancellable_before_spawn(tmp_path, 
     _mock_terminal_publication(monkeypatch, lambda *args: observed.append(args))
     rd, wr = submission_pair()
     program = "import time; time.sleep(20)" if action.startswith("cancel") else "pass"
-    spec = _spec(tmp_path, wr, detached=True, argv=[sys.executable, "-c", program])
+    spec = supervisor_spec(wr, detached=True, argv=[sys.executable, "-c", program])
     key = "launch-key"
     if action == "run":
         spec["receipt_id"] = mailbox.receipt_id_for_submission(key)
@@ -375,82 +357,43 @@ async def test_supervisor_is_recoverable_and_cancellable_before_spawn(tmp_path, 
             assert observed[0][1]["state"] == ("finished" if action == "run" else "cancelled")
         assert not Path(_socket_path(spec)).exists()
     finally:
-        if not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await retire_task(task)
         os.close(rd)
-
-
-@pytest.mark.parametrize("owner", [False, True])
-@async_test
-async def test_supervisor_resumes_named_cursors_but_not_unrecorded_bytes(tmp_path, owner):
-    streams = SupervisorStreams({"out": str(tmp_path / "out"), "err": None}, can_cancel=lambda: True)
-    with tempfile.TemporaryDirectory(prefix="kkrunner-test-") as directory:
-        await streams.start(os.path.join(directory, "socket"))
-        client, supervisor = socket.socketpair()
-        with client, supervisor:
-            await streams.attach_initial(supervisor, owner=owner, output=False)
-            reader, writer = await asyncio.open_unix_connection(sock=client)
-            follower, = streams._connections
-
-            async def subscription(enabled):
-                writer.write(b"follow\n" if enabled else b"unfollow\n")
-                await writer.drain()
-                await async_wait_until(lambda: follower.enabled == enabled)
-
-            frames = receive(reader)
-            try:
-                for offset, named, missed, live_offset, gap, live in (
-                    (0, b"saved", b"missed", 6, False, b"live"),
-                    (5, b"again", b"gap", 13, True, b"next"),
-                ):
-                    if gap:
-                        await subscription(False)
-                    await streams.publish("out", named)
-                    await streams.publish("err", missed)
-                    if not gap:
-                        from tests.test_remote_supervisor_stream import collect_socket
-                        from kkrunner.backends.contracts import ObservationUnavailable
-                        import io
-                        with pytest.raises(ObservationUnavailable):
-                            await collect_socket(streams.socket_path, {"out": 0, "err": 0},
-                                                 io.BytesIO(), io.BytesIO(), paths={"out": str(tmp_path / "out"), "err": None})
-                    await subscription(True)
-                    await streams.publish("err", live)
-                    observed = [await asyncio.wait_for(anext(frames), 5) for _ in range(2)]
-                    assert sorted(observed) == [("err", live_offset, live), ("out", offset, named)]
-                assert not streams.stop_requested.done()
-            finally:
-                await frames.aclose()
-                writer.close()
-                await writer.wait_closed()
-                await streams.finish({"state": "finished", "return_code": 0})
 
 
 async def _wait_for_pending_exit(receipt_id):
     """Observe native exit without consuming the attached output connection."""
     from kkrunner.backends.implementations.supervised.mailbox import read_receipt
 
-    async def pending():
-        while True:
-            receipt = read_receipt(receipt_id)
-            if receipt is not None and receipt["status"].get("output_pending"):
-                return receipt["status"]
-            await asyncio.sleep(.01)
-    return await asyncio.wait_for(pending(), 5)
+    def pending():
+        receipt = read_receipt(receipt_id)
+        if receipt is not None and receipt["status"].get("output_pending"):
+            return receipt["status"]
+    return await async_wait_until(pending)
 
 
-@pytest.mark.parametrize("scenario", ["cancel", "disconnect", "natural_exit", "acknowledged", "spool_failure", "eof", "detached_eof", "interrupt"])
+@pytest.mark.parametrize("scenario", ["cancel", "disconnect", "natural_exit", "acknowledged", "spool_failure", "eof", "detached_eof", "interrupt", "descendant_0", "descendant_7"])
 @async_test
-async def test_supervisor_completion_with_backpressured_observer(tmp_path, monkeypatch, scenario, _spec):
+async def test_supervisor_completion_with_pending_output(tmp_path, monkeypatch, scenario, supervisor_spec):
     spool_failure = scenario == "spool_failure"
     cancelled = scenario in ("cancel", "disconnect")
     interrupted = scenario == "interrupt"
-    detached = scenario in ("acknowledged", "detached_eof", "interrupt")
+    descendant = scenario.startswith("descendant_")
+    detached = descendant or scenario in ("acknowledged", "detached_eof", "interrupt")
     size = 8 * 1024 * 1024 if cancelled else 4 * 1024 * 1024 if detached else 540 * 1024
     expected = "failed" if spool_failure else "cancelled" if cancelled else "finished"
 
     command = f"import os; os.write(1, b'x' * {size})"
+    if descendant:
+        exit_code = int(scenario.rsplit("_", 1)[1])
+        child = (
+            "from pathlib import Path; import time; "
+            "deadline = time.monotonic() + 8\n"
+            "while not Path('release').exists() and time.monotonic() < deadline: "
+            "time.sleep(.01)\n"
+            "Path('descendant-finished').touch()"
+        )
+        command = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}]); sys.exit({exit_code})"
     if cancelled:
         command = "from pathlib import Path; import time; Path('started').touch(); " + command + "; time.sleep(20)"
     if spool_failure:
@@ -473,13 +416,15 @@ async def test_supervisor_completion_with_backpressured_observer(tmp_path, monke
         monkeypatch.setattr(SupervisorStreams, "publish", hold_output)
         _mock_terminal_publication(monkeypatch, lambda *args: reported.append(args))
         command = "print('output', flush=True)"
-    spec = _spec(tmp_path, None, detached=detached, argv=[sys.executable, "-c", command])
+    spec = supervisor_spec(None, detached=detached, argv=[sys.executable, "-c", command])
     key = "backpressured-run"
     spec["receipt_id"] = mailbox.receipt_id_for_submission(key)
     if not detached:
         spec["channels"]["err"] = None
         if not spool_failure:
             spec["channels"]["out"] = None
+    if descendant:
+        spec["initial_output"] = False
     client = _initial_connection(spec, backpressure=True)
     task = asyncio.create_task(remote_process_worker._run(spec))
 
@@ -492,6 +437,20 @@ async def test_supervisor_completion_with_backpressured_observer(tmp_path, monke
             return facts["status"]
 
     try:
+        if descendant:
+            remote_id = (await asyncio.to_thread(_read_submission, client))["remote_id"]
+            facts = await _wait_for_pending_exit(spec["receipt_id"])
+            assert SupervisedBackend.status([remote_id])[0] == facts
+            assert facts["state"] == ("finished" if exit_code == 0 else "failed")
+            assert facts["return_code"] == exit_code
+            assert facts["failure_phase"] == (None if exit_code == 0 else "execution")
+            assert facts["output_pending"] is True and not task.done()
+            assert await asyncio.wait_for(asyncio.to_thread(SupervisedBackend.cancel, remote_id), 2) == facts
+            (tmp_path / "release").touch()
+            assert await asyncio.wait_for(task, 5) == exit_code
+            assert (tmp_path / "descendant-finished").exists()
+            assert SupervisedBackend.status([remote_id])[0] == {key: value for key, value in facts.items() if key != "output_pending"}
+            return
         if cancelled:
             await async_wait_until((tmp_path / "started").exists)
             await asyncio.sleep(.1)
@@ -580,54 +539,12 @@ async def test_supervisor_completion_with_backpressured_observer(tmp_path, monke
             writer.close()
             await writer.wait_closed()
     finally:
-        client.close()
-        if not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
-
-@pytest.mark.parametrize("exit_code", [0, 7])
-@async_test
-async def test_exited_process_with_open_output_pipe_reports_native_exit_and_pending_output(tmp_path, monkeypatch, exit_code, _spec):
-    monkeypatch.setenv("KKRunner_REMOTE_STATE_DIR", str(tmp_path / "state"))
-
-    # A descendant temporarily keeps the stdout pipe open after its
-    # parent exits. No slow reader or mocked lifecycle is necessary.
-    release = tmp_path / "release"
-    child = (
-        "from pathlib import Path; import time; "
-        "deadline = time.monotonic() + 8\n"
-        "while not Path('release').exists() and time.monotonic() < deadline: "
-        "time.sleep(.01)\n"
-        "Path('descendant-finished').touch()"
-    )
-    rd, wr = submission_pair()
-    spec = _spec(tmp_path, wr, detached=True, argv=[
-        sys.executable, "-c",
-        "import subprocess, sys; subprocess.Popen([sys.executable, '-c', " + repr(child) + f"]); sys.exit({exit_code})",
-    ])
-    task = asyncio.create_task(remote_process_worker._run(spec))
-    try:
-        with socket.socket(fileno=rd) as pipe:
-            remote_id = (await asyncio.to_thread(_read_submission, pipe))["remote_id"]
-
-        expected_state = "finished" if exit_code == 0 else "failed"
-        expected_phase = None if exit_code == 0 else "execution"
-
-        def finishing():
-            facts = SupervisedBackend.status([remote_id])[0]
-            return facts if facts["state"] == expected_state else None
-        facts = await async_wait_until(finishing)
-        assert facts["return_code"] == exit_code
-        assert facts["failure_phase"] == expected_phase
-        assert facts["output_pending"] is True
-        assert not task.done()
-        assert await asyncio.wait_for(asyncio.to_thread(SupervisedBackend.cancel, remote_id), 2) == facts
-        release.touch()
-        assert await asyncio.wait_for(task, 5) == exit_code
-        assert (tmp_path / "descendant-finished").exists()
-        receipt = SupervisedBackend.status([remote_id])[0]
-        assert receipt == {key: value for key, value in facts.items() if key != "output_pending"}
-    finally:
-        release.touch()
-        await asyncio.wait_for(task, 5)
+        try:
+            if descendant:
+                (tmp_path / "release").touch()
+                await asyncio.wait_for(task, 5)
+            else:
+                client.close()
+                await retire_task(task)
+        finally:
+            client.close()

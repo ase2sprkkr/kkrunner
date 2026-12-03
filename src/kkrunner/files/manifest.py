@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import chain
 from pathlib import Path, PurePosixPath
@@ -107,15 +107,15 @@ class FileMapping:
         if self.filesystem_id is not None and (not isinstance(self.filesystem_id, str) or not self.filesystem_id):
             raise ValueError("filesystem_id must be a nonempty string or None")
 
-    def resolve(self, target, local_root):
-        """Construct the committed mapping from configuration and a frozen root."""
+    def resolve(self, target):
+        """Resolve the target root, retaining the already frozen local root."""
         root = self.remote_root or "~"
         if not posixpath.isabs(root) and root != "~" and not root.startswith("~/"):
             root = "~/" + root
         root = target.resolve_path(root)
         if not posixpath.isabs(root):
             raise ValueError(f"Resolved remote root must be absolute: {root}")
-        return replace(self, local_root=local_root, remote_root=root)
+        return replace(self, remote_root=root)
 
     def check_local_root(self):
         """Reject a changed physical root before filesystem operations."""
@@ -154,12 +154,12 @@ class OutputFiles:
     members: tuple[FileEntry, ...] = ()
     uncollected: tuple[FileEntry, ...] = ()
     # Named members occupy a stable prefix; expansion and publication preserve it.
-    stdout_index: Optional[int] = field(default=None, kw_only=True)
-    stderr_index: Optional[int] = field(default=None, kw_only=True)
-    failed_declarations: tuple[FileEntry, ...] = field(default=(), kw_only=True)
+    stdout_index: Optional[int] = None
+    stderr_index: Optional[int] = None
+    failed_declarations: tuple[FileEntry, ...] = ()
     # Pre-launch target evidence used only for cache synchronization.
-    cache_baselines: tuple[tuple[str, FileFingerprint], ...] = field(default=(), kw_only=True)
-    captured_at: Optional[str] = field(default=None, kw_only=True)
+    cache_baselines: tuple[tuple[str, FileFingerprint], ...] = ()
+    captured_at: Optional[str] = None
 
     @property
     def entries(self):
@@ -352,7 +352,9 @@ class FileManifest:
             if isinstance(value, FileSpec):
                 if (literal or stream) and value.kind == "pattern":
                     raise ValueError("A named file role cannot use a pattern declaration")
-                kind = "file" if stream else "tree" if value.kind == "directory" else value.kind
+                if stream and value.kind == "directory":
+                    raise ValueError("A stream must declare a file, not a directory")
+                kind = "tree" if value.kind == "directory" else value.kind
                 return FileEntry(local_path=path, optional=value.optional and not stream,
                                  kind=kind, write=value.write)
             from io import IOBase
@@ -367,7 +369,7 @@ class FileManifest:
         for role, value in chain((("primary", input_file),),
                                  (("input", value) for value in input_files),
                                  (("stdin", stdin),)):
-            entry = declared_entry(value, required=role != "stdin", literal=role != "input")
+            entry = declared_entry(value, required=role != "stdin", literal=role != "input", stream=role == "stdin")
             if entry is None:
                 continue
             if role == "primary" and entry.optional:

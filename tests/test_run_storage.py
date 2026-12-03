@@ -8,7 +8,7 @@ import pytest
 
 from ._helpers import dated_id
 
-from kkrunner import RunFileState, RunManager, RunState, RunStore, ExecutionSpec
+from kkrunner import RunFileState, RunManager, RunState, RunStore
 from kkrunner.files import FileManifest
 from kkrunner.runs import CorruptRunRecord
 from kkrunner.runs import records as records_module
@@ -17,7 +17,7 @@ from kkrunner.runs import records as records_module
 def _record(store, directory, name, state, created):
     record = RunRecord.new(store=store,
         directory=directory,
-        files=ExecutionSpec.from_declarations(argv=("unused",),directory=directory, output_file=name + ".out").files,
+        files=FileManifest.from_declarations(directory=directory, output_file=name + ".out"),
     )
     return replace(record, state=state, file_state=RunFileState.DONE if state.is_terminal else RunFileState.WAITING,
                    id=dated_id(name, created), created_at=created, updated_at=created)
@@ -106,24 +106,6 @@ def test_lifecycle_moves_single_record_and_preserves_history_order(tmp_path, mon
     assert store.runs(active=True) == (resumed,) and store.runs(active=False) == (newer,)
 
 
-def _named_record(manager, tmp_path, run_id):
-    record = RunRecord.new(store=manager.store,
-        directory=tmp_path / run_id,
-        run_id=dated_id(run_id),
-        metadata={"ase2sprkkr": {"task": "DOS"}},
-    )
-    manager.store.save(record)
-    return record
-
-
-def _corrupt_state(store, record):
-    path = store._path(record)
-    data = json.loads(path.read_text())
-    data["state"] = "invalid-state"
-    path.write_text(json.dumps(data))
-    return path
-
-
 @pytest.mark.parametrize("damage, newest, active", [
     ("invalid", False, None), ("duplicate", False, None), ("different", True, False),
 ])
@@ -148,10 +130,13 @@ def test_corrupt_history_requires_explicit_recovery(tmp_path, damage, newest, ac
         assert _records(store) == {path}
         path.unlink()
         path.parent.rmdir()
-    good = _named_record(manager, tmp_path, "good")
-    bad = _named_record(manager, tmp_path, "bad")
+    good, bad = (store.save(RunRecord.new(store=store, directory=tmp_path / name, run_id=dated_id(name),
+                        metadata={"ase2sprkkr": {"task": "DOS"}})) for name in ("good", "bad"))
     if damage == "invalid":
-        path = _corrupt_state(store, bad)
+        path = store._path(bad)
+        data = json.loads(path.read_text())
+        data["state"] = "invalid-state"
+        path.write_text(json.dumps(data))
         damaged_paths = (path,)
         match = None
     else:
@@ -231,10 +216,9 @@ def test_unavailable_native_configuration_preserves_history_and_reservations(tmp
     output = tmp_path / "out"
     output.write_text("result")
     files = FileManifest(outputs=OutputFiles(declarations=(FileEntry(output),), stdout_index=0))
-    record = manager.store.save(RunRecord.new(store=manager.store, directory=tmp_path, files=files))
-    record = save_snapshot(record, state=state,
-        file_state=RunFileState.DONE if state.is_terminal else RunFileState.WAITING,
-        execution=record.execution.submitted("old-id"))
+    record = save_snapshot(RunRecord.new(directory=tmp_path, files=files),
+        store=manager.store, state=state, backend_id="old-id",
+        file_state=RunFileState.DONE if state.is_terminal else RunFileState.WAITING)
     path = manager.store._path(record)
     data = json.loads(path.read_text())
     settings = ({"name": "old-backend", "options": [["old-option", "value"]]} if component == "backend"

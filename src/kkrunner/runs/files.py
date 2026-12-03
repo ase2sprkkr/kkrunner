@@ -18,7 +18,7 @@ from kkrunner.files.queries import ensure_directories
 from kkrunner.files.fingerprints import FileFingerprint
 from kkrunner.files.paths import directory_entry_path
 from kkrunner.files.versions import FileState, FileVersion, FileVersionCaptureError, directory_state
-from kkrunner.execution import FailurePhase, NO_EXECUTION_FAILURES, RunFileState
+from kkrunner.execution import FailurePhase, RunFileState
 from kkrunner.runs.conflicts import FileReference, FileReservation, filesystem_namespace
 
 
@@ -91,7 +91,7 @@ def retrieve_result_files(record, *, reserve):
         return record
     if record.execution.backend_id is None and record.files.outputs.captured_at is None:
         return record
-    include_outputs = (record.failure_phase not in NO_EXECUTION_FAILURES
+    include_outputs = (record.failure_phase != FailurePhase.LAUNCH
                        and record.file_failure_phase != FailurePhase.DISCOVERY)
     requests, versions, result_paths, directories = _historical_files(
         record.files, include_outputs=include_outputs,
@@ -114,12 +114,10 @@ def retrieve_result_files(record, *, reserve):
         transfers, errors = {}, dict.fromkeys((entry.local_path for entry, _ in requests), exc)
     for path in directories:
         Path(path).relative_to(mapping.local_root)
-    updates = {path: {"availability": ("failed", str(error))}
-               for path, error in errors.items() if path in result_paths}
+    updates = {path: ("failed", str(error)) for path, error in errors.items() if path in result_paths}
 
     def mark(members, state, message=None, *, version=None):
-        facts = {"availability": (state, message)}
-        updates.update((member.local_path, facts) for member in members if member.local_path in result_paths)
+        updates.update((member.local_path, (state, message)) for member in members if member.local_path in result_paths)
 
     verification = {path: transfers.pop(path) for path in tuple(transfers) if transfers[path][0] is None}
     reservation = FileReservation(
@@ -136,9 +134,9 @@ def retrieve_result_files(record, *, reserve):
                 try:
                     ensure_directories((path,), root=mapping.local_root)
                 except (OSError, ValueError) as exc:
-                    updates[path] = {"availability": ("failed", str(exc))}
+                    updates[path] = "failed", str(exc)
                 else:
-                    updates[path] = {"availability": ("available", None)}
+                    updates[path] = "available", None
             for path, (_, expected, aliases) in verification.items():
                 try:
                     if directory_entry_path(path) != path or expected is None:

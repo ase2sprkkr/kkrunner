@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Optional, Any
 
 from kkrunner.backends.contracts import SubmissionNotStarted as SubmissionNotStarted
@@ -27,7 +28,7 @@ class ExecutionOutcome:
     input_file: Optional[str] = None
     return_code: Optional[int] = None
     state: RunState = RunState.UNKNOWN
-    include_error: bool = field(default=True, kw_only=True)
+    include_error: bool = True
 
     @property
     def output_file(self):
@@ -55,9 +56,12 @@ class ExecutionSpec:
     Declaring an input file does not add its name to ``argv`` or redirect stdin.
 
     A specification describes a new submission; restored runs do not have one.
+    Its local mapping root is frozen at construction; the remote root is
+    resolved only when preparing the remote submission.
     """
 
     argv: tuple[str, ...]
+    directory: str
     files: FileManifest = FileManifest()
     mpi_argv: tuple[str, ...] | None = None
     mpi: MpiSpec = MpiSpec()
@@ -65,12 +69,18 @@ class ExecutionSpec:
     # Generic executors preserve stdin unless the caller explicitly opts out.
     mpi_uses_stdin: bool = True
 
-    directory: str = field(kw_only=True)
-    mapping: FileMapping = field(default=FileMapping(), kw_only=True)
-    stdin: Any = field(default=None, kw_only=True, repr=False)
-    stdout: Any = field(default=None, kw_only=True, repr=False)
-    stderr: Any = field(default=None, kw_only=True, repr=False)
-    flush_handles: tuple = field(default=(), kw_only=True, repr=False)
+    mapping: FileMapping = FileMapping()
+    stdin: Any = field(default=None, repr=False)
+    stdout: Any = field(default=None, repr=False)
+    stderr: Any = field(default=None, repr=False)
+    flush_handles: tuple = field(default=(), repr=False)
+
+    def __post_init__(self):
+        if not isinstance(self.mapping, FileMapping):
+            raise TypeError("ExecutionSpec.mapping must be a FileMapping")
+        root = str(Path(self.mapping.local_root or Path.home()).expanduser().resolve())
+        if root != self.mapping.local_root:
+            object.__setattr__(self, "mapping", replace(self.mapping, local_root=root))
 
     @classmethod
     def from_declarations(cls, argv, *, directory=".", mapping=FileMapping(),
@@ -79,8 +89,6 @@ class ExecutionSpec:
                           input_sync=FileSyncPolicy.CHANGED, output_sync=FileSyncPolicy.CHANGED,
                           mpi_argv=None, mpi=None, mpi_uses_stdin=True):
         """Create one canonical declaration manifest; retain live resources separately."""
-        if not isinstance(mapping, FileMapping):
-            raise TypeError("ExecutionSpec.mapping must be a FileMapping")
         if type(mpi_uses_stdin) is not bool:
             raise TypeError("mpi_uses_stdin must be bool")
         if argv is None:
@@ -92,10 +100,6 @@ class ExecutionSpec:
             return parts
 
         directory = normalized_local_path(directory)
-        if mapping.local_root is not None:
-            root = os.path.join(os.getcwd(), os.path.expanduser(mapping.local_root))
-            if root != mapping.local_root:
-                mapping = replace(mapping, local_root=root)
         mpi = MpiSpec(**mpi) if isinstance(mpi, dict) else MpiSpec.from_value(mpi)
         input_files, output_files, cache_files = (tuple(sequence(values))
                                                    for values in (input_files, output_files, cache_files))

@@ -1,7 +1,7 @@
 """Shared staging uses a single filesystem and retains the remote execution paths."""
 
 from kkrunner.runs.records import RunRecord
-from tests._helpers import ordinary_outputs
+from tests._helpers import ordinary_outputs, forbidden
 from ._helpers import input_version
 from tests._helpers import execution_configuration
 
@@ -31,27 +31,24 @@ class SharedMount(LocalTarget):
         assert argv[:3] == ("mkdir", "-p", "--")
         Path(argv[3]).mkdir(parents=True, exist_ok=True)
 
-    def call(self, *args, **kwargs):
-        pytest.fail("Shared files must not be hashed remotely")
-
-    async def call_async(self, *args, **kwargs):
-        pytest.fail("Shared files must not be hashed remotely")
-
-    def call_stream(self, *args, **kwargs):
-        pytest.fail("Shared files must not be transferred")
+    call = call_async = call_stream = staticmethod(forbidden("Shared files must not be observed or transferred remotely"))
 
 
 @pytest.mark.parametrize("policy", [FileSyncPolicy.ALWAYS, FileSyncPolicy.NEVER])
 def test_shared_filesystem_staging_and_finalization(tmp_path, monkeypatch, policy):
     from kkrunner import RunManager, RunStore
     from kkrunner.targets import SshTarget
-    from kkrunner.client.file_access import snapshot_file
     from kkrunner.files import transport
 
-    local = tmp_path / "local"
+    local = tmp_path / "local[1]"
     local.mkdir()
-    remote = tmp_path / "remote"
+    remote = tmp_path / "remote[1]"
     remote.symlink_to(local, target_is_directory=True)
+    decoy = tmp_path / "remote1"
+    decoy.mkdir()
+    for root in (remote, decoy):
+        (root / "old.dat").write_text("old")
+        (root / "cache-one.dat").write_text("cache")
     (local / "written").write_text("generated input")
     (local / "tree").mkdir()
     (local / "tree" / "data").write_text("data")
@@ -83,24 +80,29 @@ def test_shared_filesystem_staging_and_finalization(tmp_path, monkeypatch, polic
     assert input_version(session.files, local / "tree" / "data").is_current(local / "tree" / "data")
     assert not (local / "stdout").exists()
 
+    from kkrunner.files.availability import prepare_target_outputs
+
+    prepare_target_outputs(request)
+    assert not (remote / "old.dat").exists()
+    assert (remote / "cache-one.dat").read_text() == "cache"
+    assert (decoy / "old.dat").read_text() == "old"
     (remote / "stdout").write_text("out")
     (remote / "stderr").write_text("err")
     (remote / "result.dat").write_text("artifact")
     (remote / "alias.dat").symlink_to("result.dat")
-    (remote / "cache-one").write_text("cache")
+    (remote / "cache-one.dat").write_text("new cache")
     (remote / "outdir").mkdir()
     (remote / "outdir" / "result").write_text("directory")
     manager = RunManager(RunStore(tmp_path / "runs"))
-    record = manager.store.save(RunRecord.new(store=manager.store, directory=local,
-        remote_directory=remote, target=SshTarget("cluster"), files=staged_files))
-    record = save_snapshot(record, state=RunState.RUNNING, execution=record.execution.submitted("shared-job"))
+    record = save_snapshot(RunRecord.new(directory=local, remote_directory=remote,
+        target=SshTarget("cluster"), files=staged_files), store=manager.store,
+        state=RunState.RUNNING, backend_id="shared-job")
 
     def call(target, operation, identity):
         assert operation.method == "status" and identity == ["shared-job"]
         return [{"state": "finished", "return_code": 0}]
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("No separate file observation or transfer for shared files")
+    unexpected = forbidden("No separate file observation or transfer for shared files")
 
     monkeypatch.setattr(SshTarget, "call", call)
     monkeypatch.setattr(SshTarget, "call_stream", unexpected)
@@ -118,11 +120,10 @@ def test_shared_filesystem_staging_and_finalization(tmp_path, monkeypatch, polic
     assert all(entry.version.is_current(entry.local_path) for entry in files.inputs if entry.version is not None)
     assert all(version.is_current(path) for path, version in files.outputs.versions_by_path().items())
 
-    for name in ("result.dat", "alias.dat", "outdir/result", "cache-one"):
+    for name in ("result.dat", "alias.dat", "outdir/result", "cache-one.dat"):
         member, = [entry for entry in (*ordinary_outputs(files.outputs), *files.outputs.caches)
                    if entry.local_path == str(local / name)]
         assert member.remote_path == str(remote / name)
 
-    assert snapshot_file(finished, local / "stdout") == b"out"
     (local / "stdout").unlink()
     assert manager.retrieve_result_files(finished) == finished

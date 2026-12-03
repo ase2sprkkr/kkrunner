@@ -107,14 +107,14 @@ async def test_failed_control_close_still_retires_invocation(outcome, caplog):
 
 @pytest.mark.parametrize("acceptance, outcome, forward", [
     (True, "accepted", False), (True, "rejected", False), (True, "pending", False),
-    (False, "finished", False), (False, "failed", True), (False, "pending", True),
+    (False, "unobserved", False), (False, "failed", True), (False, "pending", True),
 ])
 @async_test
 async def test_interrupted_wait_preserves_only_received_outcomes(acceptance, outcome, forward):
     from kkrunner.client.output import OutputObservers
 
     release, retry = asyncio.Event(), asyncio.Event()
-    facts = {"state": "finished", "return_code": 0}
+    facts = {"state": "finished", "return_code": 0, "output_pending": None} if outcome == "unobserved" else {"state": "finished", "return_code": 0}
     started = {"state": "running", "remote_id": "accepted"}
     rejected = {"state": "failed", "failure_phase": "launch"}
     failure = OSError("native failure")
@@ -149,12 +149,12 @@ async def test_interrupted_wait_preserves_only_received_outcomes(acceptance, out
                 completion=completion if forward else None))
             retry.set()
             assert await asyncio.wait_for(second, 2) == ((started, None) if acceptance else decode_reply(facts))
-            assert await call.wait() == decode_reply(facts)
-            await call.close()
-            await call.close()
+            receipt = await call.wait()
+            assert receipt == decode_reply(facts)
+            assert await call.close() is receipt
             retire.assert_awaited()
             assert await call.wait(acceptance=True) == (started, None)
-            assert await call.wait() == decode_reply(facts)
+            assert await call.wait() is receipt
         elif outcome == "failed":
             with pytest.raises(OSError) as caught:
                 await waiter
@@ -162,7 +162,10 @@ async def test_interrupted_wait_preserves_only_received_outcomes(acceptance, out
         else:
             expected = ((started, None) if outcome == "accepted" else
                         ({}, decode_reply(rejected)[0]) if outcome == "rejected" else decode_reply(facts))
-            assert await waiter == expected
+            receipt = await waiter
+            assert receipt == expected
+            if not acceptance:
+                assert await call.close() is receipt
         assert not completion.done()
     finally:
         completion.cancel()

@@ -8,62 +8,11 @@ from tests._helpers import execution_configuration, configured_run
 import os
 import subprocess
 import sys
-import time
 
 import pytest
 
 from kkrunner import ExecutionSpec, RunState
 from kkrunner.backends import DirectBackend
-@pytest.mark.parametrize("use_pidfd, cancel", [(False, False), (True, False), (False, True), (True, True)])
-def test_detached_native_wait_returns_exit_code_without_worker(tmp_path, monkeypatch, use_pidfd, cancel):
-    from kkrunner.backends.implementations.direct.process import wait_detached_process
-
-    if use_pidfd:
-        if not sys.platform.startswith("linux") or not hasattr(os, "pidfd_open"):
-            pytest.skip("pidfd is Linux-specific")
-        try:
-            fd = os.pidfd_open(os.getpid())
-        except OSError:
-            pytest.skip("pidfd unavailable on this kernel")
-        os.close(fd)
-    else:
-        monkeypatch.delattr(os, "pidfd_open", raising=False)
-
-    async def exercise():
-        child = subprocess.Popen([sys.executable, "-c",
-            "import time; time.sleep(10)" if cancel else "import time; time.sleep(.2); raise SystemExit(7)"])
-        try:
-            if use_pidfd:
-                loop = asyncio.get_running_loop()
-                readers = []
-                original = loop.add_reader
-
-                def add_reader(fd, *args):
-                    readers.append(fd)
-                    return original(fd, *args)
-
-                monkeypatch.setattr(loop, "add_reader", add_reader)
-            waiter = asyncio.create_task(wait_detached_process(child))
-            if cancel:
-                await asyncio.sleep(0)
-                waiter.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await waiter
-                assert child.poll() is None
-            else:
-                assert await asyncio.wait_for(waiter, 5) == 7
-            if use_pidfd:
-                assert len(readers) == 1
-                with pytest.raises(OSError):
-                    os.fstat(readers[0])
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait()
-
-    asyncio.run(exercise())
-
-
 @pytest.mark.parametrize("operation, detached, store_stdout, store_stderr", [
     ("run", True, True, True), ("submit", True, True, True), ("exited", True, True, True),
     *(("run", False, out, err) for out in (False, True) for err in (False, True)),
@@ -124,55 +73,70 @@ def test_direct_accepts_owned_input_streams(tmp_path, monkeypatch, operation, de
             assert "".join(observed["err"]) == "error\n"
 
 
-@pytest.mark.parametrize("operation, queued", [("run", False), ("submit", False), ("run", True)])
+@pytest.mark.parametrize("operation, queued", [
+    ("run", False), ("submit", False), ("run", True),
+    pytest.param("peer", False, marks=pytest.mark.skipif(not sys.platform.startswith("linux"),
+        reason="Independent native cancellation needs Linux identity")),
+])
 def test_detached_direct_cancel_during_acceptance_preserves_native_outcome(tmp_path, monkeypatch, operation, queued):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    from tests.test_cancellation import _join_cancel
+    from tests.test_cancellation import _join_cancel, _queued_cancel
+    from kkrunner import RunManager, RunStore, RunFileState
+    from kkrunner.runs import DuplicateSubmissionError, RunRecord
 
+    peer = operation == "peer"
+    manager = RunManager(RunStore(tmp_path / "records")) if peer else False
+    other_manager = RunManager(RunStore(manager.store.directory)) if peer else None
     if operation == "submit" and sys.platform not in ("linux", "darwin"):
         pytest.skip("Explicit wait requires a verifiable process identity")
     run = configured_run(execution_configuration(DirectBackend),
         ExecutionSpec.from_declarations(
-            (sys.executable, "-c", "import time; time.sleep(20)"), directory=tmp_path),
-        detached=True,
+            (sys.executable, "-c", "import time; print('partial', flush=True); time.sleep(20)"), directory=tmp_path,
+            output_file="output" if peer else None),
+        tracked=manager, detached=True,
+        process_result=(lambda _: pytest.fail("Cancelled calculation must not be processed")) if peer else None,
     )
-    entered, release, waiting = Event(), Event(), Event()
+    entered, release = Event(), Event()
     requests, calls = [], []
-    submit, cancel, wait_for = run._submit_native, run._cancel_native, run._control_lock.wait_for
+    submit, cancel = run._send_submission, run._request_cancel
 
     def delayed_submit(*args, **kwargs):
         entered.set()
         assert release.wait(5)
         return submit(*args, **kwargs)
 
-    def observe_gate(*args, **kwargs):
-        waiting.set()
-        return wait_for(*args, **kwargs)
-
     def cancel_native(*args, **kwargs):
         calls.append(True)
         return cancel(*args, **kwargs)
 
     if queued:
-        monkeypatch.setattr(run, "_submit_native", delayed_submit)
-        monkeypatch.setattr(run._control_lock, "wait_for", observe_gate)
-    monkeypatch.setattr(run, "_cancel_native", cancel_native)
+        monkeypatch.setattr(run, "_send_submission", delayed_submit)
+    monkeypatch.setattr(run, "_request_cancel", cancel_native)
 
     def accepted(current):
         assert current.backend_id is not None
-        requests.append(current.cancel())
-        assert current.state == RunState.CANCELLED
+        if peer:
+            cancelled = pool.submit(other_manager.cancel, current.id).result(timeout=5)
+            assert cancelled.state == RunState.CANCELLED and cancelled.is_active
+            assert cancelled.file_state in (RunFileState.WAITING, RunFileState.FINALIZING)
+            assert other_manager.store.runs(active=True) == (cancelled,)
+            with pytest.raises(DuplicateSubmissionError):
+                other_manager.reserve(RunRecord.new(directory=tmp_path, files=current.record.files))
+            requests.append(cancelled)
+        else:
+            requests.append(current.cancel())
+            assert current.state == RunState.CANCELLED
 
     try:
         with ThreadPoolExecutor(max_workers=3) as pool:
-            future = pool.submit(getattr(run, operation), on_submitted=accepted)
+            future = pool.submit(run.run if peer else getattr(run, operation), on_submitted=accepted)
             cancellation = other = None
             try:
                 if queued:
                     assert entered.wait(5)
-                    cancellation = pool.submit(run.cancel)
-                    assert waiting.wait(5) and not cancellation.done()
+                    cancellation = _queued_cancel(pool, run, monkeypatch)
+                    assert not cancellation.done()
                     other = _join_cancel(pool, run, monkeypatch)
                     assert not other.done()
             finally:
@@ -183,10 +147,15 @@ def test_detached_direct_cancel_during_acceptance_preserves_native_outcome(tmp_p
             reply = cancellation.result(timeout=5) if queued else requests[0]
             if other is not None:
                 assert other.result(timeout=5) == reply
-        assert len(requests) == len(calls) == 1
+        assert len(requests) == 1 and len(calls) == int(not peer)
         assert requests[0] in (None, reply)
         assert reply.state == run.state == RunState.CANCELLED
-        assert result.return_code == reply.return_code
+        if peer:
+            final = other_manager.store.get(run.id)
+            assert final.state == RunState.CANCELLED and final.file_state == RunFileState.DONE
+            assert final.return_code is not None and not other_manager.store.runs(active=True)
+        else:
+            assert result.return_code == reply.return_code
         assert run._native_scope is None
     finally:
         if (sys.platform.startswith("linux") and run.backend_id is not None

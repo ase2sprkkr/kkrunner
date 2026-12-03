@@ -1,29 +1,20 @@
-from kkrunner import MemoryRunStore
-from kkrunner.files import FileEntry, FileManifest, FileVersion
-from kkrunner.targets import SshTarget
-from kkrunner.execution import FailurePhase
-from tests._helpers import selected_outputs
-from kkrunner.runs import observation as run_observation
-from kkrunner.files import FileMapping
-from kkrunner.files.manifest import FileSyncPolicy
-from kkrunner.runs.records import RunRecord
-from kkrunner.files import OutputFiles
 from dataclasses import replace
 
 import pytest
-from ._helpers import save_snapshot
 
-from kkrunner.execution import ExecutionStatus
-from kkrunner import RunFileState
-from kkrunner import RunState, RunStore
+from kkrunner import MemoryRunStore, RunFileState, RunState, RunStore
+from kkrunner.execution import ExecutionStatus, FailurePhase
+from kkrunner.files import FileEntry, FileManifest, FileMapping, FileVersion, OutputFiles
+from kkrunner.files.manifest import FileSyncPolicy
+from kkrunner.runs import observation as run_observation
 from kkrunner.runs.manager import RunManager
+from kkrunner.runs.records import RunRecord
+from kkrunner.targets import SshTarget
+from ._helpers import save_snapshot, selected_outputs
 
 
-@pytest.mark.parametrize("memory", [False, True])
-def test_stale_native_replies_preserve_latest_evidence(tmp_path, monkeypatch, memory):
-    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
-    record = store.save(RunRecord.new(store=store, directory=tmp_path))
-    submitting = save_snapshot(record, state=RunState.SUBMITTING)
+def test_stale_native_replies_preserve_latest_evidence(tmp_path, monkeypatch, store):
+    record = submitting = save_snapshot(RunRecord.new(directory=tmp_path), store=store, state=RunState.SUBMITTING)
     running = submitting.update_native(ExecutionStatus(RunState.RUNNING), backend_id="123")
     assert submitting.update_native(ExecutionStatus(RunState.QUEUED)) == running
     running.update_native(ExecutionStatus(RunState.RUNNING, file_error="producer diagnostic"))
@@ -36,20 +27,14 @@ def test_stale_native_replies_preserve_latest_evidence(tmp_path, monkeypatch, me
     assert current.file_message == "producer diagnostic"
     resumed = current.update_native(ExecutionStatus(RunState.RUNNING))
     assert resumed.file_message is None
-    resumed = resumed.update_files(file_state=RunFileState.WAITING)
-    peer = store if memory else RunStore(store.directory)
-    reference = peer.get(resumed.id)
-    queued = reference.update_native(ExecutionStatus(RunState.QUEUED))
-    assert queued.state == RunState.QUEUED
-    assert resumed.update_native(ExecutionStatus(RunState.RUNNING)) == queued
-    assert resumed.update_native(ExecutionStatus(RunState.UNKNOWN, message="connection lost")) == queued
-    resumed = queued.update_native(ExecutionStatus(RunState.RUNNING))
+    peer = RunStore(store.directory) if store.durable else store
     reference = peer.get(resumed.id)
     with store.observation_lock(resumed):
         released = resumed.update_files(file_state=RunFileState.FAILED, file_message="file lifecycle failed")
     queued = reference.update_native(ExecutionStatus(RunState.QUEUED))
     assert (queued.state, queued.file_state, queued.file_message) == (RunState.QUEUED, released.file_state, released.file_message)
     assert resumed.update_native(ExecutionStatus(RunState.RUNNING)) == queued
+    assert resumed.update_native(ExecutionStatus(RunState.UNKNOWN, message="connection lost")) == queued
     resumed = queued.update_native(ExecutionStatus(RunState.RUNNING))
     with pytest.raises(RuntimeError, match="not finished"):
         RunManager(store).retrieve_result_files(resumed)
@@ -64,9 +49,9 @@ def test_stale_native_replies_preserve_latest_evidence(tmp_path, monkeypatch, me
                     {"failure_phase": FailurePhase.EXECUTION}, {"message": "new diagnostic"}):
         latest = replace(before, **changes)
         assert latest.update_native(ExecutionStatus(RunState.UNKNOWN), before=before) is latest
-    latest = before.update_files(file_state=RunFileState.WAITING)
+    latest = before.update_files(file_state=RunFileState.FAILED, file_message="file lifecycle failed")
     queued = latest.update_native(ExecutionStatus(RunState.QUEUED), before=before)
-    assert queued.state == RunState.QUEUED and queued.file_state == RunFileState.WAITING
+    assert queued.state == RunState.QUEUED and queued.file_state == RunFileState.FAILED
 
 
 _EXIT_CASES = [
@@ -96,6 +81,10 @@ _EXIT_CASES = [
 @pytest.mark.parametrize("storage, initial, observed, expected", [
     *(("local", *case) for case in _EXIT_CASES),
     ("memory", *_EXIT_CASES[0]), ("disk", *_EXIT_CASES[7]),
+    *(("local", ExecutionStatus(RunState.FINISHED, 0, output_pending=True),
+       ExecutionStatus(RunState.UNKNOWN, file_error=error) if error is not None else
+       ExecutionStatus(RunState.FINISHED, 0), (RunState.FINISHED, 0))
+      for error in (None, "publisher disconnected", "")),
 ])
 def test_native_exit_evidence_is_merged_independently_of_storage(tmp_path, storage, initial, observed, expected):
     record = RunRecord.new(directory=tmp_path, processing_required=True)
@@ -106,11 +95,19 @@ def test_native_exit_evidence_is_merged_independently_of_storage(tmp_path, stora
     running = record.update_native(ExecutionStatus(RunState.RUNNING), backend_id="native")
     ended = running.update_native(initial)
     # The later reply was requested before the first exit was known.
-    merged = ended.update_native(observed, before=running) if store is None else running.update_native(observed)
+    merged = (ended.update_native(observed, before=ended if initial.output_pending else running)
+              if store is None else running.update_native(observed))
     assert (merged.state, merged.return_code) == expected
     assert merged.execution == ended.execution
     assert merged.files == ended.files
-    assert merged.file_state == ended.file_state == RunFileState.FINALIZING
+    assert merged.file_state == RunFileState.FINALIZING
+    if initial.output_pending:
+        assert ended.file_state == RunFileState.WAITING
+        assert merged.file_message == observed.file_error
+        assert merged.update_native(ExecutionStatus(RunState.FINISHED, output_pending=True), before=ended) == merged
+        assert merged.update_native(ExecutionStatus(RunState.FINISHED, file_error="late error"), before=ended) == merged
+    else:
+        assert ended.file_state == RunFileState.FINALIZING
     if initial.message is not None:
         assert merged.message == initial.message
     if expected[0] == RunState.CANCELLED:
@@ -121,25 +118,8 @@ def test_native_exit_evidence_is_merged_independently_of_storage(tmp_path, stora
         assert store.get(record.id) == merged
 
 
-@pytest.mark.parametrize("error", [None, "publisher disconnected", ""])
-def test_stale_replies_cannot_reverse_producer_decision(tmp_path, error):
-    running = RunRecord.new(directory=tmp_path).update_native(
-        ExecutionStatus(RunState.RUNNING), backend_id="native")
-    pending = running.update_files(file_state=RunFileState.WAITING).update_native(
-        ExecutionStatus(RunState.FINISHED, return_code=0, output_pending=True))
-    status = (ExecutionStatus(RunState.UNKNOWN, file_error=error) if error is not None
-              else ExecutionStatus(RunState.FINISHED, return_code=0))
-    decided = pending.update_native(status)
-    assert decided.file_state == RunFileState.FINALIZING
-    assert decided.file_message == error
-    assert decided.update_native(ExecutionStatus(RunState.FINISHED, output_pending=True), before=pending) == decided
-    assert decided.update_native(ExecutionStatus(RunState.FINISHED, file_error="late error"), before=pending) == decided
-
-
-@pytest.mark.parametrize("memory", [False, True])
-def test_store_preserves_captured_identity_and_timestamps_on_restore(tmp_path, monkeypatch, memory):
+def test_store_preserves_captured_identity_and_timestamps_on_restore(tmp_path, monkeypatch, store):
     from kkrunner.runs import records
-    from kkrunner.runs.files import _update_file_availabilities
 
     path = tmp_path / "out"
     path.write_text("unchanged")
@@ -150,7 +130,6 @@ def test_store_preserves_captured_identity_and_timestamps_on_restore(tmp_path, m
     files = FileManifest(outputs=OutputFiles(declarations=(
         FileEntry(path, availability_state="available", version=version),
     ), stdout_index=0))
-    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
     record = store.save(RunRecord.new(directory=tmp_path, files=files))
     requested = files.with_outputs(files.outputs.publish_results({str(path): {"version": updated}}))
     refreshed = record.update_files(files=requested)
@@ -165,13 +144,13 @@ def test_store_preserves_captured_identity_and_timestamps_on_restore(tmp_path, m
     monkeypatch.setattr(records, "_now", lambda: timestamp)
     available = {str(path): ("available", None)}
     unavailable = {str(path): ("failed", "unavailable")}
-    assert _update_file_availabilities(completed, available) == completed
-    failed = _update_file_availabilities(completed, unavailable)
+    assert completed.publish_restored_files(available) == completed
+    failed = completed.publish_restored_files(unavailable)
     assert failed.updated_at == timestamp
     assert failed.files.outputs.stdout.availability_state == "failed"
     monkeypatch.setattr(records, "_now", lambda: "2099-01-02T00:00:00+00:00")
-    assert _update_file_availabilities(completed, unavailable) == failed
-    restored = _update_file_availabilities(failed, available)
+    assert completed.publish_restored_files(unavailable) == failed
+    restored = failed.publish_restored_files(available)
     for current in (failed, restored):
         assert current.files.outputs.versions_by_path() == completed.files.outputs.versions_by_path()
         assert current.files.outputs.stdout.version.fingerprint == updated.fingerprint
@@ -181,11 +160,9 @@ def test_store_preserves_captured_identity_and_timestamps_on_restore(tmp_path, m
     assert store.get(record.id) == restored
 
 
-@pytest.mark.parametrize("memory", [False, True])
-def test_native_acceptance_binds_identity_on_authoritative_configuration(tmp_path, memory):
+def test_native_acceptance_binds_identity_on_authoritative_configuration(tmp_path, store):
     from kkrunner.runs import WorkingDirectory
 
-    store = MemoryRunStore() if memory else RunStore(tmp_path / "runs")
     record = RunManager(store).reserve(RunRecord.new(directory=tmp_path,
         target=SshTarget("cluster"), remote_directory="/home/user/work",
         files=FileManifest(mapping=FileMapping(tmp_path, "/home/user/work", filesystem_id="fs"))))
