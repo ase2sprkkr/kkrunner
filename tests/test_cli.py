@@ -139,3 +139,77 @@ def test_explicit_slurm_status_reuses_shared_polling(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == expected
 
 
+@pytest.mark.parametrize("confirmation, deleted", [(None, False), ("no", False), ("yes", True), ("auto", True), ("noninteractive", False)])
+def test_store_archive(tmp_path, monkeypatch, confirmation, deleted):
+    from zipfile import ZipFile
+    from kkrunner_cli.client import main
+    import sys
+
+    source = tmp_path / "runs"
+    source.mkdir()
+    (source / ".active-layout").write_text("old")
+    (source / "active").mkdir()
+    (source / "active" / "old.json").write_text("unreadable")
+    destination = tmp_path / "backup.zip"
+    args = ["--store", str(source), "store", "archive", str(destination)]
+    if confirmation is None:
+        from kkrunner_cli import store
+
+        with pytest.raises(SystemExit) as exc:
+            main(args[:2] + ["store", "check"])
+        assert exc.value.code == 1
+        with pytest.raises(SystemExit):
+            main(args + ["--yes"])
+        assert not destination.exists()
+        existing = tmp_path / "existing.zip"
+        existing.write_bytes(b"existing")
+        for rejected in (existing, source / "inside.zip"):
+            with pytest.raises(SystemExit):
+                main(args[:-1] + [str(rejected), "--delete", "--yes"])
+        assert existing.read_bytes() == b"existing"
+        def fail(*args):
+            raise OSError("write failed")
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_write_tree", fail)
+            with pytest.raises(SystemExit):
+                main(args + ["--delete", "--yes"])
+        assert not destination.exists()
+        assert (source / "active/old.json").read_text() == "unreadable"
+    if confirmation is not None:
+        args.append("--delete")
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: confirmation != "noninteractive"))
+        monkeypatch.setattr("builtins.input", lambda: confirmation)
+    if confirmation == "auto":
+        args.append("--yes")
+    if confirmation == "noninteractive":
+        with pytest.raises(SystemExit):
+            main(args)
+    else:
+        assert main(args)["deleted"] is deleted
+    assert source.exists() is not deleted
+    with ZipFile(destination) as archive:
+        assert archive.read(".active-layout") == b"old"
+        assert archive.read("active/old.json") == b"unreadable"
+
+
+def test_store_check_and_forget(tmp_path, monkeypatch, capsys):
+    from kkrunner import RunStore, RunManager
+    from kkrunner_cli.client import main
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    store = RunStore()
+    manager = RunManager(store)
+    record = manager.reserve(RunRecord.new(store=store, directory=tmp_path))
+    broken = store.directory / "active" / "broken.json"
+    broken.write_text("invalid json")
+    with pytest.raises(SystemExit) as exc:
+        main(["store", "check"])
+    assert exc.value.code == 1
+    assert "broken.json" in capsys.readouterr().out
+    main(["store", "forget", broken.name, "--force"])
+    assert not broken.exists()
+    assert main(["store", "check"])["active"] == [{"id": record.id, "state": record.state.value}]
+    with pytest.raises(SystemExit):
+        main(["store", "forget", record.id])
+    main(["store", "forget", record.id, "--force"])
+    assert main(["store", "check"])["active"] == []
