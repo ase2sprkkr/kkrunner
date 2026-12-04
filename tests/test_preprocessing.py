@@ -37,7 +37,7 @@ def test_failed_preparation_never_submits_and_releases_confirmed_reservation(tmp
     output = SimpleNamespace(name=str(tmp_path / "out"), flush=Mock(), close=Mock()) if remote or stage == "flush" else "out"
     spec = ExecutionSpec.from_declarations(("true",), directory=tmp_path, output_file=output,
         error_file=output if stage == "flush" else None, input_files=(FileSpec("generated.inp", write=True),),
-        mapping=FileMapping(tmp_path, "/remote") if remote else None)
+        mapping=FileMapping(tmp_path, "/remote") if remote else FileMapping())
     error = {"callback": ValueError, "after_save": KeyboardInterrupt,
              "error_save": RuntimeError, "cancel_save": asyncio.CancelledError}.get(stage, OSError)("preparation interrupted")
     entered, release = Event(), Event()
@@ -195,8 +195,9 @@ def test_preprocessing_recovery_and_scoped_reservations(tmp_path, monkeypatch, m
         assert owner.runs() == (settled,)
         assert not (disk if owner is memory else memory).runs() and not other.store.runs()
         assert foreign.store.get(unrelated.id) == unrelated
-    monkeypatch.setattr(availability, "sync_file_data",
-                        lambda *a: pytest.fail("Reservation synchronized files"))
+    from kkrunner.files import versions
+    monkeypatch.setattr(versions, "observe_file_contents",
+                        lambda *a, **k: pytest.fail("Reservation observed file contents"))
     for fails in ((False, True) if mode == "disk" and not cancelled else (False,)):
         from contextlib import nullcontext
         with pytest.raises(ValueError, match="bad input") if fails else nullcontext():

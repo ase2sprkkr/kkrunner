@@ -109,7 +109,7 @@ async def test_psij_follow_keeps_native_outcome_independent_of_output(monkeypatc
     identity = handle("native-123", executor_name="pbs", url="remote")
 
     def create(options):
-        assert options == {"kind": "psij", "native_id": "native-123", "executor_name": "pbs", "url": "remote"}
+        assert options == {"native_id": "native-123", "executor_name": "pbs", "url": "remote"}
         return SimpleNamespace(Job=lambda: native), SimpleNamespace(attach=attach)
 
     def attach(job, native_id):
@@ -289,7 +289,12 @@ def test_submit_preserves_native_identity_and_initial_status(monkeypatch, tmp_pa
         return PSIJ, executor
 
     monkeypatch.setattr(operations, "_create_executor", create)
-    request = local_execution_request(spec)
+    from kkrunner.client.file_session import prepare_submission
+    from kkrunner.runs.records import RunRecord
+
+    record = RunRecord.new(directory=tmp_path, files=spec.files)
+    request, _ = prepare_submission(record, spec=spec, sync=False)
+    assert stale.read_bytes() == b"stale"
     request["backend_options"] = {"executor_name": "pbs", "url": "remote"}
     if initial in ("prepare_error", "submit_error"):
         if initial == "prepare_error":
@@ -300,10 +305,11 @@ def test_submit_preserves_native_identity_and_initial_status(monkeypatch, tmp_pa
             PsijBackend.submit(request)
         assert isinstance(caught.value, SubmissionNotStarted) is (initial == "prepare_error")
         assert len(executor.submitted) == int(initial == "submit_error")
+        assert stale.exists() is (initial == "prepare_error")
         return
     identity, status = confirm_submission(PsijBackend.submit(request))
     native, = executor.submitted
-    assert decode_psij_handle(identity) == {"kind": "psij", "native_id": "123", "executor_name": "pbs", "url": "remote"}
+    assert decode_psij_handle(identity) == {"native_id": "123", "executor_name": "pbs", "url": "remote"}
     assert native.callback is None
     assert native.spec.directory == str(tmp_path)
     assert native.spec.stdout_path == str(tmp_path / "run.out")
@@ -339,6 +345,6 @@ def test_submit_preserves_native_identity_and_initial_status(monkeypatch, tmp_pa
         executor.attached[-1][0].cancel.assert_called_once_with()
         identities.append("123")
     assert calls == [{"executor_name": "pbs", "url": "remote"}] + [
-        {"kind": "psij", "native_id": native_id, "executor_name": "pbs", "url": "remote"}
+        {"native_id": native_id, "executor_name": "pbs", "url": "remote"}
         for native_id in identities]
     assert [native_id for _, native_id in executor.attached] == [i for i in identities if i == "123"]

@@ -70,19 +70,25 @@ def test_shared_filesystem_staging_and_finalization(tmp_path, monkeypatch, polic
     with pytest.raises(FileNotFoundError, match="Shared input file does not exist"):
         file_session_module.prepare_submission(session.record, spec=spec)
     (local / "in").write_text("input")
+    (local / "cache-old").write_text("before")
     request, staged_files = file_session_module.prepare_submission(session.record, spec=spec)
     session = attached_file_fixture(session.target, staged_files)
     assert request["directory"] == str(remote)
-    assert [str(remote / "in"), "file"] in request["protected_declarations"]
     assert request["output_file"] == str(remote / "stdout")
     assert request["argv"][-1] == str(remote / "in")
     assert input_version(session.files, local / "in").is_current(local / "in")
     assert input_version(session.files, local / "tree" / "data").is_current(local / "tree" / "data")
     assert not (local / "stdout").exists()
+    from kkrunner.files.fingerprints import file_fingerprint
+    caches = {entry.local_path: entry.version for entry in staged_files.input_members if entry.cache_only}
+    assert set(caches) == {str(local / name) for name in ("cache-old", "cache-one.dat")}
+    assert all(version.digest is None and version.fingerprint == file_fingerprint(path)
+               for path, version in caches.items())
 
-    from kkrunner.files.availability import prepare_target_outputs
-
-    prepare_target_outputs(request)
+    # Staging only prepares the cleanup request; native launch executes it.
+    assert (remote / "old.dat").read_text() == "old"
+    from kkrunner.files.queries import clear_target_outputs
+    clear_target_outputs(request["output_cleanup"])
     assert not (remote / "old.dat").exists()
     assert (remote / "cache-one.dat").read_text() == "cache"
     assert (decoy / "old.dat").read_text() == "old"
