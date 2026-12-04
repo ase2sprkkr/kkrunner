@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -39,4 +40,4 @@ class FileFingerprint(NamedTuple):
 
 def file_fingerprint(path: str | Path) -> FileFingerprint:
     """Return a cheap fingerprint for ``path`` based on one ``stat()`` call."""
-    return FileFingerprint.from_stat(Path(path).stat())
+    return FileFingerprint.from_stat(os.stat(path))

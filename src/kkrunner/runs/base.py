@@ -145,7 +145,18 @@ class ExecutionSpec:
         mapped = {entry.local_path: target for target, entry in selected.items()} if remote else {}
 
         def arguments(argv):
-            return [mapped.get(file_path(arg, directory.local), arg) for arg in argv] if mapped else list(argv)
+            if not mapped:
+                return list(argv)
+            result = []
+            for arg in argv:
+                name = file_path(arg, directory.local)
+                if name not in mapped and os.path.isabs(arg):
+                    try:
+                        name = files.mapping.local_name(name)
+                    except (ValueError, OSError, RuntimeError):
+                        pass  # An ordinary command argument need not be a mapped file.
+                result.append(mapped.get(name, arg))
+            return result
 
         stdin = files.stdin
         stdout, stderr = files.outputs.stdout, files.outputs.stderr

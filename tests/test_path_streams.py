@@ -3,6 +3,7 @@ from tests._helpers import wait_until, released_call
 
 from tests._helpers import execution_configuration, configured_run
 
+import os
 import sys
 
 import pytest
@@ -24,11 +25,10 @@ def test_direct_merged_named_output(tmp_path, monkeypatch, detached, borrowed_ro
     path.parent.mkdir()
     path.write_bytes(b"old\n")
     alias = tmp_path / "previous"
-    alias.hardlink_to(path)
+    os.link(path, alias)
     symlink = borrowed_role == "symlink"
     original = path
     if symlink:
-        import os
         from kkrunner.files.streams import open_new_output
 
         path = path.with_name("link")

@@ -57,6 +57,9 @@ assert committed.file_state == RunFileState.POSTPROCESSED
 local, remote = root / "local", root / "remote"
 local.mkdir()
 remote.mkdir()
+alias = root / "local-alias"
+alias.symlink_to(local, target_is_directory=True)
+(alias / "input.txt").write_text("44")
 class LoopbackSshTransport(SshTarget):
     """Run SSH target commands locally using the real operation protocol."""
 
@@ -71,10 +74,12 @@ class LoopbackSshTransport(SshTarget):
 target = LoopbackSshTransport()
 run = Run.create(
     ExecutionSpec.from_declarations(
-        [sys.executable, "-c", "print(44)"],
-        directory=local,
+        [sys.executable, "-c", "import sys; from pathlib import Path; print(Path(sys.argv[1]).read_text())",
+         str(alias / "input.txt")],
+        directory=alias,
+        input_file="input.txt",
         output_file="remote.out",
-        mapping=FileMapping(local_root=local, remote_root=remote),
+        mapping=FileMapping(local_root=alias, remote_root=remote),
     ), backend=DirectBackend, target=target, tracked=False)
 assert run.run().return_code == 0
 assert (local / "remote.out").read_text() == "44\n"

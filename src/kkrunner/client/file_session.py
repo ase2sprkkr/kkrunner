@@ -31,20 +31,24 @@ def map_submission(target, files, directory, mapping):
     if files.input_declarations is None or files.outputs.declarations is None or files.outputs.failed_declarations:
         raise ValueError("Submission mapping requires unmaterialized declarations")
     mapping = mapping.resolve(target)
+    local_name = cache(mapping.local_name)
     mapped_path = cache(mapping.map_local)
 
     def mapped(entry):
         if entry.local_path is None:
             return entry
-        path = mapped_path(entry.local_path)
-        return entry if path == entry.remote_path else replace(entry, remote_path=path)
+        local = local_name(entry.local_path)
+        return replace(entry, local_path=local, remote_path=mapped_path(local))
 
     outputs = files.outputs
     files = replace(files, mapping=mapping, input_declarations=tuple(map(mapped, files.input_declarations)),
+                    input_path=local_name(files.input_path) if files.input_path else None,
+                    stdin_path=local_name(files.stdin_path) if files.stdin_path else None,
                     outputs=replace(outputs, declarations=tuple(map(mapped, outputs.declarations)),
                                     caches=tuple(map(mapped, outputs.caches)),
                                     uncollected=tuple(map(mapped, outputs.uncollected))))
-    return replace(directory, remote=mapped_path(directory.local)), files
+    local = local_name(directory.local)
+    return replace(directory, local=local, remote=mapped_path(local)), files
 
 
 def _flush_declared_handles(spec):

@@ -118,6 +118,19 @@ class FileMapping:
         if self.local_root is None or str(Path(self.local_root).resolve()) != self.local_root:
             raise ValueError(f"Recorded local root is no longer canonical: {self.local_root}")
 
+    def local_name(self, path):
+        """Use the frozen root spelling, preserving member names below it."""
+        name, root = Path(path), Path(self.local_root)
+        if name.is_relative_to(root):
+            return str(name)
+        # A platform or user alias may name the root (e.g. /var on macOS).
+        # Resolve only the prefix entering the workspace, never its members.
+        for parent in reversed((name, *name.parents)):
+            resolved = parent.resolve()
+            if resolved.is_relative_to(root):
+                return str(resolved / name.relative_to(parent))
+        raise ValueError(f"Local path {path} is outside mapped root {root}; specify local_root/remote_root explicitly")
+
     def map_local(self, path, *, resolve=True):
         """Map a local name; prepared members retain their lexical location."""
         relative = relative_local_path(path, self.local_root) if resolve else Path(path).relative_to(self.local_root)

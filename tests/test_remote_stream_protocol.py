@@ -195,7 +195,7 @@ async def test_ssh_control_remains_independent_of_producer_output(tmp_path, monk
             assert code == 0, diagnostics.decode(errors="replace")
             return
 
-        kind, _, facts = await asyncio.wait_for(anext(frames), 10)
+        kind, _, facts = await asyncio.wait_for(frames.__anext__(), 10)
         assert kind == "started"
         remote_id = facts["remote_id"]
         process.stdin.close()

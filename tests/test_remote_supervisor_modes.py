@@ -113,7 +113,7 @@ async def test_initial_observer_subscription_and_process_ownership(
             reader, writer = await asyncio.open_unix_connection(sock=connection)
             frames = receive(reader)
             try:
-                kind, _, reply = await asyncio.wait_for(anext(frames), 5)
+                kind, _, reply = await asyncio.wait_for(frames.__anext__(), 5)
                 assert kind == "started" and reply["remote_id"] == _remote_id(spec)
                 if loss is None:
                     received = {"out": bytearray(), "err": bytearray()}

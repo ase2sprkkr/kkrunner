@@ -358,7 +358,7 @@ def test_literal_and_pattern_cleanup_and_discovery_keep_distinct_roles(tmp_path,
 
     exact = [[str(source), "file"]]
     alias = tmp_path / "alias.out"
-    alias.hardlink_to(source)
+    os.link(source, alias)
     reject(exact, [[str(alias), "file"]], "conflicts with input/cache")
     reject([[str(tmp_path / "input*.dat"), "pattern"]] * 2, [[str(alias), "file"]], "conflicts with input/cache")
     alias.unlink()
