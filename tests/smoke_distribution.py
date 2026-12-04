@@ -74,8 +74,9 @@ class LoopbackSshTransport(SshTarget):
 target = LoopbackSshTransport()
 run = Run.create(
     ExecutionSpec.from_declarations(
-        [sys.executable, "-c", "import sys; from pathlib import Path; print(Path(sys.argv[1]).read_text())",
-         str(alias / "input.txt")],
+        [sys.executable, "-c", "import sys; from pathlib import Path; "
+         "assert Path(sys.argv[1]).resolve() == Path.cwd().resolve() / 'input.txt'; "
+         "print(Path(sys.argv[1]).read_text())", str(alias / "input.txt")],
         directory=alias,
         input_file="input.txt",
         output_file="remote.out",
